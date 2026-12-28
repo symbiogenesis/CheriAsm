@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cheriasm"
+version = "0.1.0"
+description = "Table-driven CHERI-RISC-V assembler and fixed-address ELF64 tools"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/symbiogenesis/CheriAsm"
+
+[project.scripts]
+cheriasm = "cheriasm.__main__:main"
+
+[tool.setuptools]
+packages = ["cheriasm"]
