@@ -28,6 +28,7 @@ class AssemblyTests(unittest.TestCase):
             ("cspecialrw cx1, mtcc, cx2", 0x03C100DB),
             ("csrr t0, mstatus", 0x300022F3),
             ("fence iorw, rw", 0x0F30000F),
+            (".equ RSET, 3\nfence IORW, RSET", 0x0F30000F),
             ("vadd.vv v1, v2, v3", 0x022180D7),
             ("vadd.vv v1, v2, v3, v0.t", 0x002180D7),
             ("beq ra, sp, . + 128", 0x08208063),
@@ -144,6 +145,11 @@ end:
                 "factor": (5, ".data"),
             },
         )
+
+    def test_missing_alignment_instruction_identifies_directive(self) -> None:
+        isa = dialect.Dialect({"add": self.isa.table["add"]})
+        with self.assertRaisesRegex(dialect.AsmError, r"pad\.s:2: \.align: no instruction addi"):
+            asm.Assembler(".word 0\n.align 4", "pad.s", isa=isa).assemble()
 
     def test_diagnostics_identify_source_line(self) -> None:
         for line, reason in (

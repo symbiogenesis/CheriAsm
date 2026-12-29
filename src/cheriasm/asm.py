@@ -364,13 +364,19 @@ class Assembler:
             )
         )
 
+    def _encode_word(self, item: AssemblyItem, mnemonic: str, operands: list[int], pc: int) -> int:
+        try:
+            return self.isa.encode(mnemonic, operands, pc)
+        except AsmError as error:
+            raise self._error(item.line, f"{item.text}: {error}") from None
+
     def _encode_item(self, item: AssemblyItem) -> bytes | None:
         if item.kind in ("label", "equ"):
             return None
         if item.kind == "align" and item.section == ".text" and item.size:
             if item.address % 4 or item.size % 4:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
-            word = self.isa.encode("addi", [0, 0, 0], item.address)
+            word = self._encode_word(item, "addi", [0, 0, 0], item.address)
             for address in range(item.address, item.address + item.size, 4):
                 self._record(item, address, "addi", word)
             return word.to_bytes(4, "little") * (item.size // 4)
@@ -388,11 +394,8 @@ class Assembler:
         out = bytearray()
         pc = item.address
         for mnemonic, operands in self._expand(item, pc):
-            try:
-                word = self.isa.encode(mnemonic, operands, pc)
-                out += word.to_bytes(4, "little")
-            except AsmError as exc:
-                raise self._error(item.line, f"{item.text}: {exc}") from None
+            word = self._encode_word(item, mnemonic, operands, pc)
+            out += word.to_bytes(4, "little")
             self._record(item, pc, mnemonic, word)
             pc += 4
         return bytes(out)
@@ -781,11 +784,11 @@ _FENCE_BITS = {"i": 8, "o": 4, "r": 2, "w": 1}
 
 
 def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
-    text = text.strip().lower()
-    if not text:
+    ordering = text.strip().lower()
+    if not ordering:
         return 0b1111
-    if all(c in _FENCE_BITS for c in text):
-        return sum(_FENCE_BITS[c] for c in dict.fromkeys(text))
+    if all(c in _FENCE_BITS for c in ordering):
+        return sum(_FENCE_BITS[c] for c in set(ordering))
     return asm._eval(text, item, item.address)
 
 
