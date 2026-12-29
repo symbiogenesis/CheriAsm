@@ -325,16 +325,24 @@ def matches_encoding(row: Row, word: int) -> bool:
     return True
 
 
+def _operand_text(value: int) -> str:
+    """Keep diagnostics below Python's integer-to-decimal conversion limit."""
+    bits = value.bit_length()
+    return str(value) if bits <= 128 else f"({bits} bits)"
+
+
 def _fit(slot: Slot, value: int) -> int:
     """Validate alignment and range, returning the masked bit pattern."""
     label = KINDS.get(slot.kind) or slot.name
     if slot.align > 1 and value % slot.align:
-        raise AsmError(f"{label} {value} is not a multiple of {slot.align}")
+        raise AsmError(f"{label} {_operand_text(value)} is not a multiple of {slot.align}")
     scaled = value // slot.align
     bits = slot.width - (slot.align.bit_length() - 1)
     low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if slot.signed else (0, (1 << bits) - 1)
     if not low <= scaled <= high:
-        raise AsmError(f"{label} {value} is outside [{low * slot.align}, {high * slot.align}]")
+        raise AsmError(
+            f"{label} {_operand_text(value)} is outside [{low * slot.align}, {high * slot.align}]"
+        )
     return value & ((1 << slot.width) - 1)
 
 

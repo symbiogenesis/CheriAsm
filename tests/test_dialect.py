@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import override
 
-from cheriasm import dialect
+from cheriasm import asm, dialect
 
 
 class DialectTests(unittest.TestCase):
@@ -67,6 +67,21 @@ class DialectTests(unittest.TestCase):
         self.assertFalse(dialect.matches_encoding(isa.table["branch"], 0b01))
         with self.assertRaisesRegex(dialect.AsmError, "when"):
             isa.encode("branch", (102,), 100)
+
+    def test_huge_operand_diagnostics_keep_source_context(self) -> None:
+        isa = self.load_table()
+        for operand, reason in (
+            ("1 << 15000", r"\(15001 bits\) is outside"),
+            ("(1 << 15000) + 1", r"\(15001 bits\) is not a multiple"),
+            ("4", r"4 is outside \[-4, 2\]"),
+        ):
+            with (
+                self.subTest(operand=operand),
+                self.assertRaisesRegex(
+                    dialect.AsmError, rf"bad\.s:1: branch: displacement {reason}"
+                ),
+            ):
+                asm.Assembler(f"branch {operand}", "bad.s", isa=isa, text_base=0).assemble()
 
     def test_encoder_rejects_wrong_arity_and_boolean_inputs(self) -> None:
         isa = self.load_table()
