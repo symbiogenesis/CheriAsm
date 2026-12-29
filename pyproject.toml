@@ -25,7 +25,7 @@ dev = [
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
-fanout = ["gitfanout @ git+https://github.com/symbiogenesis/GitFanout.git@c242b5d59d5bf426ec9dbea54e576ab88323b9c7"]
+fanout = ["gitfanout @ git+https://github.com/symbiogenesis/GitFanout.git@b0de8d067b032a59b52879cac183161238d9f35b"]
 
 [tool.uv.dependency-groups]
 fanout = { requires-python = ">=3.15" }
