@@ -60,7 +60,8 @@ assert isa.encode("cgettag", [1, 2], 0) == 0xFE4100DB
 unit = asm.Assembler("_start: nop\n.align 4\nret", "sample.s", isa=isa, section_limit=4096)
 sections, symbols, entry = unit.assemble()
 binary = image.elf_bytes(sections, symbols, entry, global_symbols={"_start"})
-assert image.read_fixed_loads(binary).entry == entry
+loads = image.read_fixed_loads(binary)
+assert loads.executable_image().word(loads.entry) == unit.sites[0].word
 for site in unit.sites:
     print(site.site_id, hex(site.address), site.opcode, site.source)
 ```
@@ -80,13 +81,19 @@ for site in unit.sites:
   Data alignment emits zeros. Pass a positive `section_limit` to cap each section in bytes
   and bound expressions to 128 bits. The assembler rejects missing operands,
   malformed literals and out-of-range PC-relative targets with line numbers.
-  Invalid instructions raise `dialect.AsmError`.
+  Catch `dialect.AsmError` to read the diagnostic in `error.detail`, the unit
+  name in `error.source` and the one-based line in `error.line`. The line is
+  `None` for unit-wide errors. Direct encoder errors set both location fields
+  to `None`. Use `str(error)` for the formatted diagnostic.
 - [ELF tools](src/cheriasm/image.py) write little-endian RISC-V executables
   with absolute symbols and one load segment per retained section.
   All symbols are global by default. An explicit `global_symbols` set
   makes the others local. Pass the assembler's `global_symbols` set
   to honor explicit `.globl` and `.global` declarations. `read_fixed_loads` checks disjoint, fully
-  initialized segments with equal physical and virtual addresses.
+  initialized segments with equal physical and virtual addresses. Call
+  `loads.executable_image()` once to look up instructions across all executable
+  segments without copying their bytes. Its `word(pc)` method returns `None`
+  unless a complete, aligned word lies in one executable segment.
   `read_only_section` checks that a single read-only load carries the named
   section's bytes. The caller owns placement and the target memory map.
 
@@ -114,9 +121,14 @@ uv run --locked python scripts/sync.py <consumer-tools-directory> --revision <co
 
 The script supports commits from before the move to `src/`. In the consumer's
 tools directory, commit `cheriasm/` and `cheriasm-pin.json` together. Run
-`cheriasm.pin.verify(tools)` to check membership and SHA-256 digests offline.
-The second command above also compares the pin to the Git blobs. Review the pin
-and the consumer's generated table independently. Include both in build receipts.
+`cheriasm.pin.verify(tools)` to check membership and SHA-256 digests offline
+and get the revision. The second command above also compares the pin to the
+Git blobs.
+
+For offline bundles and build receipts, `cheriasm.pin.verified_paths(tools)`
+performs the same offline checks and returns the pin path followed by every
+package path in filename order, including `py.typed` when present. Review and
+include the consumer's generated table separately.
 
 ## Origins and license
 
