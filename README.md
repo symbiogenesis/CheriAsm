@@ -181,20 +181,27 @@ does not change either table. The [example table](examples/dialect-table.json)
 is the 933-row [FreeHold snapshot](https://github.com/symbiogenesis/FreeHold/blob/de67f5ac0fcf4daa7cd99696ee892c2ac9d9134e/tools/generated/dialect-table.json)
 with SHA-256 `1ee4e6d6bd072110987cfb65ad5f39b5a619a1f0c7866cf2aa84f54375387c04`.
 
-To vendor the engine for offline builds, use a trusted clone and a full
-reviewed Git commit ID. After the [checkout setup](#try-it), run these
-commands from the repository root.
+HoldFast and FreeHold track only `tools/cheriasm-pin.json` for the engine.
+The pin records the repository, a full Git commit ID and the SHA-256 of each
+package file. To update or check it, run these commands from a trusted
+CheriAsm checkout with Python and Git. No package installation is required.
 
 ```console
-uv run --locked python scripts/sync.py <consumer-tools-directory> --revision <commit>
-uv run --locked python scripts/sync.py <consumer-tools-directory> --revision <commit> --check
+python scripts/sync.py <consumer-tools-directory> --revision <commit> --pin-only
+python scripts/sync.py <consumer-tools-directory> --revision <commit> --pin-only --check
 ```
 
-The script supports commits from before the move to `src/`. In the consumer's
-tools directory, commit `cheriasm/` and `cheriasm-pin.json` together. Run
-`cheriasm.pin.verify(tools)` to check membership and SHA-256 digests offline
-and get the revision. The second command above also compares the pin to the
-Git blobs.
+The consumer runners prepare an ignored `tools/cheriasm/` cache from the
+commit's Git objects. They check a sibling CheriAsm clone first and fetch the
+pinned commit from GitHub if necessary. Set `CHERIASM_REPO` to select a local
+clone explicitly or `CHERIASM_OFFLINE=1` to prevent a remote fetch. A warm
+cache is verified offline. When updating the pin, use a fresh worktree or
+clear the old cache after reviewing any local changes.
+
+Omit `--pin-only` to export or check a complete offline directory, including
+the package. Both modes support commits from before the move to `src/`.
+`cheriasm.pin.verify(tools)` checks membership and SHA-256 digests offline
+and returns the revision.
 
 For offline bundles and build receipts, `cheriasm.pin.verified_paths(tools)`
 performs the same offline checks and returns the pin path followed by every

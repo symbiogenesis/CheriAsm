@@ -203,6 +203,40 @@ class DistributionTests(unittest.TestCase):
                     pin.verified_paths(copy)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
+    def test_pin_only_works_without_an_install_or_a_cached_package(self) -> None:
+        revision = sync.git("rev-parse", "HEAD").decode().strip()
+        command = [
+            sys.executable,
+            "-I",
+            str(ROOT / "scripts/sync.py"),
+            str(self.directory),
+            "--revision",
+            revision,
+            "--pin-only",
+        ]
+        subprocess.run(command, cwd=self.directory, check=True)
+        manifest = self.directory / "cheriasm-pin.json"
+        self.assertEqual(list(self.directory.iterdir()), [manifest])
+        original = manifest.read_bytes()
+        data = json.loads(original)
+        self.assertEqual(data["revision"], revision)
+        self.assertIn("py.typed", data["files"])
+        sync.sync(self.directory, revision, check=True, pin_only=True)
+
+        manifest.write_bytes(b"{}\n")
+        with self.assertRaisesRegex(ValueError, "Git blobs"):
+            sync.sync(self.directory, revision, check=True, pin_only=True)
+        self.assertEqual(manifest.read_bytes(), b"{}\n")
+        sync.sync(self.directory, revision, pin_only=True)
+        sync.sync(self.directory, revision)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(pin.verify(self.directory), revision)
+        module = self.directory / "cheriasm/asm.py"
+        module.write_bytes(b"local change")
+        sync.sync(self.directory, revision, pin_only=True)
+        self.assertEqual(module.read_bytes(), b"local change")
+
+    @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
     def test_snapshot_checks_membership_and_git_blobs(self) -> None:
         revision = sync.git("rev-parse", "HEAD").decode().strip()
         sync.sync(self.directory, revision)
