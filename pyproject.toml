@@ -19,6 +19,44 @@ Repository = "https://github.com/symbiogenesis/CheriAsm"
 [project.scripts]
 cheriasm = "cheriasm.__main__:main"
 
+[dependency-groups]
+dev = [
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 packages = ["cheriasm"]
+
+[tool.setuptools.package-data]
+cheriasm = ["py.typed"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.analysis]
+respect-type-ignore-comments = false
+
+[tool.ty.environment]
+python-platform = "all"
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.ruff]
+line-length = 100
+src = ["src", "."]
+
+[tool.ruff.lint]
+select = [
+    "A", "ANN", "B", "BLE", "C4", "DTZ", "E", "EXE", "F", "FA", "FLY",
+    "FURB", "G", "I", "ICN", "ISC003", "LOG", "PERF", "PGH", "PIE", "PLC",
+    "PLE", "PLW", "PTH", "RET", "RSE", "RUF", "S", "SIM", "T10", "T20",
+    "UP", "W", "YTT",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# These commands use argument lists with known executables and no shell.
+"scripts/sync.py" = ["S603"]
+"tests/test_distribution.py" = ["S603"]

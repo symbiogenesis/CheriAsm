@@ -7,27 +7,46 @@ segments. The implementation uses the Python standard library.
 
 ## Try it
 
-With Python 3.12 or later, activate a virtual environment and run these
-commands from the repository root. The editable install picks up changes
-in [`src/cheriasm/`](src/cheriasm/) as you work.
+From a checkout, use [uv](https://docs.astral.sh/uv/) to create the development
+environment and install the package in editable mode. The checkout selects
+Python 3.15 by default. The package supports Python 3.12 and later.
 
 ```console
-python -m pip install -e .
-python -m cheriasm examples/copy.s --table examples/dialect-table.json -o copy.elf
-python -m unittest discover -s tests -v
+uv sync --locked
+uv run --locked cheriasm examples/copy.s --table examples/dialect-table.json -o copy.elf
 ```
 
-To work offline without installing, set `PYTHONPATH` to the absolute path
-of this checkout's `src/` directory and skip the first command.
+For offline use without installing the package, set `PYTHONPATH` to the absolute
+path of this checkout's `src/` directory and use `python -m cheriasm` with the same
+arguments.
 
 The example takes the address of a string, loads its first byte and returns
 through the capability link register. It illustrates the calling convention
 and needs a caller to run. The CLI limits each section to 16 MiB by default.
 Use `--section-limit` to choose another byte limit.
 
-Use `python -m pip install .` to install the `cheriasm` command and Python
-package. Keep the table you want to use alongside your project. The wheel
-contains the engine and accepts an explicit table path on every invocation.
+You can also use `python -m pip install .` to install the `cheriasm` command and
+Python package. The wheel includes a `py.typed` marker for type checkers.
+Keep the table alongside your project and pass its path on every invocation.
+
+## Development checks
+
+Run these commands from the repository root. The development tools are locked
+in [`uv.lock`](uv.lock) and add no runtime dependencies.
+
+```console
+uv lock --check
+uv run --locked ruff format --check
+uv run --locked ruff check
+uv run --locked ty check
+uv run --locked python -X dev -W error -m unittest discover -s tests -v
+```
+
+Ruff checks annotations, imports, API usage and common correctness issues.
+Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
+Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml).
+To run the tests on another supported version without changing the development
+environment, use `uv run --locked --isolated --python 3.12 python -X dev -W error -m unittest discover -s tests`.
 
 ## Use the library
 
@@ -38,8 +57,7 @@ from cheriasm import asm, dialect, image
 isa = dialect.load(Path("examples/dialect-table.json"))
 assert isa.encode("cgettag", [1, 2], 0) == 0xFE4100DB
 
-unit = asm.Assembler("_start: nop\n.align 4\nret", "sample.s",
-                     isa=isa, section_limit=4096)
+unit = asm.Assembler("_start: nop\n.align 4\nret", "sample.s", isa=isa, section_limit=4096)
 sections, symbols, entry = unit.assemble()
 binary = image.elf_bytes(sections, symbols, entry, global_symbols={"_start"})
 assert image.read_fixed_loads(binary).entry == entry
@@ -58,7 +76,9 @@ for site in unit.sites:
   `externals` for another placement. It resolves forward references, detects
   cyclic constants and refuses unsettled layouts after eight rounds. Text
   alignment emits whole 32-bit no-ops with source sites. Data alignment
-  emits zeros. Pass `section_limit` for bounded sections and expressions.
+  emits zeros. Pass a positive `section_limit` to cap each section in bytes
+  and bound expressions to 128 bits. The assembler rejects missing operands,
+  malformed literals and out-of-range PC-relative targets with line numbers.
   Invalid instructions raise `dialect.AsmError`.
 - [ELF tools](src/cheriasm/image.py) write little-endian RISC-V executables
   with absolute symbols and one load segment per retained section.
@@ -87,8 +107,8 @@ reviewed Git commit ID. After the [checkout setup](#try-it), run these
 commands from the repository root.
 
 ```console
-python scripts/sync.py <consumer-tools-directory> --revision <commit>
-python scripts/sync.py <consumer-tools-directory> --revision <commit> --check
+uv run --locked python scripts/sync.py <consumer-tools-directory> --revision <commit>
+uv run --locked python scripts/sync.py <consumer-tools-directory> --revision <commit> --check
 ```
 
 The script supports commits from before the move to `src/`. In the consumer's

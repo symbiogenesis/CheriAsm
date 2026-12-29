@@ -1,3 +1,4 @@
 # SPDX-License-Identifier: Apache-2.0
 include examples/*.s examples/*.json
 include scripts/sync.py
+include uv.lock
