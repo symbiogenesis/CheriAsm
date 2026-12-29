@@ -181,9 +181,11 @@ class ImageTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 image.read_only_section(self.raw, name)
         raw = bytearray(self.raw)
-        # Redirect the load to the text bytes while preserving the section table.
-        text_offset = PROGRAM.unpack_from(raw, HEADER.size)[2]
-        struct.pack_into("<Q", raw, HEADER.size + 2 * PROGRAM.size + 8, text_offset)
+        # A different file offset is valid if the loaded bytes still agree.
+        struct.pack_into("<Q", raw, HEADER.size + 2 * PROGRAM.size + 8, len(raw))
+        raw.extend(self.ro.data)
+        self.assertEqual(image.read_only_section(bytes(raw), ".rodata"), data)
+        raw[-1] ^= 1
         with self.assertRaisesRegex(ValueError, "substitutes"):
             image.read_only_section(bytes(raw), ".rodata")
 
@@ -213,6 +215,22 @@ class ImageTests(unittest.TestCase):
         struct.pack_into("<I", duplicate, shoff + SECTION.size, ro_name)
         with self.assertRaisesRegex(ValueError, "exactly one"):
             image.read_only_section(bytes(duplicate), ".rodata")
+
+    def test_executable_image_reuses_only_executable_loads_in_address_order(self) -> None:
+        later = image.FixedSection(".more", 0x4000, b"\x73\0\0\xff", executable=True)
+        raw = image.elf_bytes([later, *self.sections], self.symbols, later.addr)
+        loads = image.read_fixed_loads(raw)
+        program = loads.executable_image()
+        self.assertEqual(
+            program.regions, ((self.text.addr, self.text.data), (later.addr, later.data))
+        )
+        self.assertIs(program.regions[0][1], loads.segments[0].data)
+        self.assertIs(program.regions[1][1], loads.segments[-1].data)
+        self.assertEqual(program.word(self.text.addr), 0x13)
+        self.assertEqual(program.word(loads.entry), 0xFF000073)
+        for pc in (0x1008, self.ro.addr, self.data.addr, 0x3FFC):
+            with self.subTest(pc=pc):
+                self.assertIsNone(program.word(pc))
 
     def test_instruction_lookup_respects_region_boundaries(self) -> None:
         program = image.ExecutableImage(((0x1000, self.text.data), (0x1010, b"\x73\0\0\0\xff")))

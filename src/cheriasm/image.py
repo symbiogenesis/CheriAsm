@@ -34,6 +34,7 @@ _ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 _PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
 _SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
 _SYMBOL = struct.Struct("<IBBHQQ")
+_REGION_ADDRESS = itemgetter(0)
 EHDR_SIZE, PHDR_SIZE = _ELF_HEADER.size, _PROGRAM_HEADER.size
 SHDR_SIZE, SYM_SIZE = _SECTION_HEADER.size, _SYMBOL.size
 _SHN_LORESERVE = 0xFF00
@@ -134,6 +135,12 @@ class FixedElfLoads:
     entry: int
     segments: tuple[LoadSegment, ...]
 
+    def executable_image(self) -> "ExecutableImage":
+        """Reuse the executable segments in the address order established by read_fixed_loads."""
+        return ExecutableImage(
+            tuple((seg.address, seg.data) for seg in self.segments if seg.flags == PF_R | PF_X)
+        )
+
 
 def read_fixed_loads(raw: bytes, *, allow_empty_loads: bool = False) -> FixedElfLoads:
     """Read disjoint, fully initialized physical loads, omitting allowed empty loads."""
@@ -168,7 +175,7 @@ class ExecutableImage:
     regions: tuple[tuple[int, bytes], ...]
 
     def word(self, pc: int) -> int | None:
-        index = bisect_right(self.regions, pc, key=itemgetter(0))
+        index = bisect_right(self.regions, pc, key=_REGION_ADDRESS)
         if not index or pc % 4:
             return None
         base, data = self.regions[index - 1]
@@ -490,7 +497,7 @@ def read_only_section(blob: bytes, name: str) -> Section:
         ):
             raise ValueError(f"ELF {name} needs a complete read-only, non-executable load segment")
         start = program.offset + address - physical
-        if view[start : start + size] != data:
+        if start != section.offset and view[start : start + size] != data:
             raise ValueError(f"ELF load segment substitutes {name} bytes")
         loaded = True
     if not loaded:
