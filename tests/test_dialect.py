@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise the table schema and agreement between encoding and matching."""
+
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import override
+
+from cheriasm import dialect
+
+
+class DialectTests(unittest.TestCase):
+    @override
+    def setUp(self) -> None:
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "table.json"
+        self.slot: dict[str, object] = {
+            "kind": "sym",
+            "name": "target",
+            "width": 3,
+            "signed": True,
+            "align": 2,
+            "pieces": [[1, 0, 2, 1]],
+        }
+
+    def load_table(self, **fields: object) -> dialect.Dialect:
+        row = {
+            "ctor": "BRANCH",
+            "site": "branch.sail",
+            "word": 0,
+            "mask": 0xFFFF_FFFC,
+            "signature": ["sym"],
+            "slots": [self.slot],
+            "guard": "",
+            "requires": [],
+            **fields,
+        }
+        table = {"header": {"version": 1, "admitted": 1}, "rows": {"branch": row}}
+        self.path.write_text(json.dumps(table), encoding="utf-8")
+        return dialect.load(self.path)
+
+    def test_malformed_fields_have_instruction_context(self) -> None:
+        for fields in (
+            {"ctor": 1},
+            {"site": None},
+            {"guard": []},
+            {"requires": {}},
+            {"requires": [["ne", "target", [False]]]},
+            {"slots": [{**self.slot, "pieces": [[1, False, 2, 1]]}]},
+            {"slots": [{**self.slot, "pieces": [[1, 0, 2]]}]},
+            {"slots": [{**self.slot, "signed": 1}]},
+            {"slots": {}, "signature": "", "mask": 0xFFFF_FFFF},
+        ):
+            with (
+                self.subTest(fields=fields),
+                self.assertRaisesRegex(ValueError, "invalid instruction branch"),
+            ):
+                self.load_table(**fields)
+
+    def test_signed_target_guard_uses_displacement_in_both_directions(self) -> None:
+        isa = self.load_table(guard="target == -2", requires=[["in", "target", [-2]]])
+        word = isa.encode("branch", (98,), 100)
+        self.assertEqual(word, 0b11)
+        self.assertTrue(dialect.matches_encoding(isa.table["branch"], word))
+        self.assertFalse(dialect.matches_encoding(isa.table["branch"], 0b01))
+        with self.assertRaisesRegex(dialect.AsmError, "when"):
+            isa.encode("branch", (102,), 100)
+
+    def test_encoder_rejects_wrong_arity_and_boolean_inputs(self) -> None:
+        isa = self.load_table()
+        with self.assertRaisesRegex(dialect.AsmError, "operands"):
+            isa.encode("branch", [], 0)
+        with self.assertRaisesRegex(dialect.AsmError, "integer"):
+            isa.encode("branch", [False], 0)
+        with self.assertRaisesRegex(dialect.AsmError, "integer"):
+            isa.encode("branch", [0], False)
+        self.assertFalse(dialect.matches_encoding(isa.table["branch"], False))
