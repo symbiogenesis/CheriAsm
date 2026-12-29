@@ -50,34 +50,49 @@ environment, use `uv run --locked --isolated --python 3.12 python -X dev -W erro
 
 ## GitFanout
 
-The optional `fanout` group installs [GitFanout](https://github.com/symbiogenesis/GitFanout)
-with uv. Use Python 3.15 or newer and Git 2.48 or newer for this workflow.
-From a clean local `main`, list the worktrees and create a worker.
+Run [GitFanout](https://github.com/symbiogenesis/GitFanout) with Git 2.48 or
+newer and Python 3.15 or newer. The commands below install only the locked
+`fanout` group in a temporary environment, leaving the project's `.venv`
+untouched. Run `worktree list` once while online to populate uv's cache.
+For offline worktree commands, add `--offline` after `uv run`.
+
+From clean local `main`, preview the worker path, branch and base.
 
 ```console
-uv run --locked --python 3.15 --group fanout gitfanout worktree list --json
-uv run --locked --python 3.15 --group fanout gitfanout worktree create docs --base HEAD --json
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree list --json
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree create docs --base HEAD --dry-run --json
 ```
 
-Commit the changes in the worker and stop editing it. Back on `main`, replace
-`<worker-path>` with the absolute path from the creation result. This merges
-the commits, runs the tests and retires the worker and its branch on success.
+The preview reserves nothing. Use its full `base` commit for `<base>` and
+the absolute `path` from creation for `<worker-path>`. Verify the assignment
+before editing.
 
 ```console
-uv run --locked --python 3.15 --group fanout gitfanout complete docs-update --worktree "<worker-path>" --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree create docs --base <base> --json
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree verify "<worker-path>" --base <base> --exact --json
 ```
 
-If completion stops, inspect the journal, resolve any conflicts or failed
-checks and commit repairs on `main`. Resume with the original check arguments.
+Commit in the worker and stop using it. Back on `main`, choose a fresh batch
+name. `complete` merges the commits, runs the project tests in a separate
+environment and retires the worker and branch on success. Use
+`--host-worktree` for a locked checkout or one its owner will keep.
 
 ```console
-uv run --locked --python 3.15 --group fanout gitfanout status docs-update --json
-uv run --locked --python 3.15 --group fanout gitfanout finish docs-update --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout complete docs-update --worktree "<worker-path>" --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout status docs-update --json
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree list --json
+```
+
+If completion stops, inspect the journal, resolve conflicts or failed checks
+and commit repairs on `main`. Resume with the same batch name and check.
+
+```console
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout finish docs-update --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
 ```
 
 To update GitFanout, replace the full commit ID in the `fanout` group in
 [pyproject.toml](pyproject.toml), run `uv lock` and review [uv.lock](uv.lock).
-Commit both files together.
+Run `uv lock --check` and the worktree preview, then commit both files together.
 
 ## License checks
 
