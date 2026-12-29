@@ -32,12 +32,12 @@ dev = [
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
-fanout = [{ name = "gitfanout", marker = "python_full_version >= '3.15'", git = "https://github.com/symbiogenesis/GitFanout.git?rev=c242b5d59d5bf426ec9dbea54e576ab88323b9c7" }]
+fanout = [{ name = "gitfanout", marker = "python_full_version >= '3.15'", git = "https://github.com/symbiogenesis/GitFanout.git?rev=b0de8d067b032a59b52879cac183161238d9f35b" }]
 
 [[package]]
 name = "gitfanout"
 version = "0.1.0"
-source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=c242b5d59d5bf426ec9dbea54e576ab88323b9c7#c242b5d59d5bf426ec9dbea54e576ab88323b9c7" }
+source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=b0de8d067b032a59b52879cac183161238d9f35b#b0de8d067b032a59b52879cac183161238d9f35b" }
 
 [[package]]
 name = "markguard"
