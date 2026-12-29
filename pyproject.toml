@@ -60,3 +60,6 @@ select = [
 # These commands use argument lists with known executables and no shell.
 "scripts/sync.py" = ["S603"]
 "tests/test_distribution.py" = ["S603"]
+# MarkGuard runs Git and FSFE REUSE by name with fixed arguments and no shell.
+"tools/markguard/__main__.py" = ["S603", "S607"]
+"tools/markguard/audit.py" = ["S603", "S607"]
