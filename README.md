@@ -50,6 +50,37 @@ Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml
 To run the tests on another supported version without changing the development
 environment, use `uv run --locked --isolated --python 3.12 python -X dev -W error -m unittest discover -s tests`.
 
+## GitFanout
+
+The optional `fanout` group installs [GitFanout](https://github.com/symbiogenesis/GitFanout)
+with uv. Use Python 3.15 or newer and Git 2.48 or newer for this workflow.
+From a clean local `main`, list the worktrees and create a worker.
+
+```console
+uv run --locked --python 3.15 --group fanout gitfanout worktree list --json
+uv run --locked --python 3.15 --group fanout gitfanout worktree create docs --base HEAD --json
+```
+
+Commit the changes in the worker and stop editing it. Back on `main`, replace
+`<worker-path>` with the absolute path from the creation result. This merges
+the commits, runs the tests and retires the worker and its branch on success.
+
+```console
+uv run --locked --python 3.15 --group fanout gitfanout complete docs-update --worktree "<worker-path>" --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+```
+
+If completion stops, inspect the journal, resolve any conflicts or failed
+checks and commit repairs on `main`. Resume with the original check arguments.
+
+```console
+uv run --locked --python 3.15 --group fanout gitfanout status docs-update --json
+uv run --locked --python 3.15 --group fanout gitfanout finish docs-update --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+```
+
+To update GitFanout, replace the full commit ID in the `fanout` group in
+[pyproject.toml](pyproject.toml), run `uv lock` and review [uv.lock](uv.lock).
+Commit both files together.
+
 ## License checks
 
 [REUSE.toml](REUSE.toml) assigns copyright and the Apache license.
