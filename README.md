@@ -50,11 +50,23 @@ environment, use `uv run --locked --isolated --python 3.12 python -X dev -W erro
 
 ## GitFanout
 
-Run [GitFanout](https://github.com/symbiogenesis/GitFanout) with Git 2.48 or
+Run [GitFanout](https://github.com/symbiogenesis/GitFanout) with Git 2.53 or
 newer and Python 3.15 or newer. The commands below install only the locked
 `fanout` group in a temporary environment, leaving the project's `.venv`
-untouched. Run `worktree list` once while online to populate uv's cache.
-For offline worktree commands, add `--offline` after `uv run`.
+untouched. Run `worktree list` once per pin and platform to populate uv's
+cache. After that, add `--offline` after `uv run` for offline worktree commands.
+
+If the pinned commit exists only in a trusted local GitFanout clone, use
+that clone for the first run. In PowerShell or Bash, replace
+`file:///absolute/path/to/GitFanout` with the clone's absolute file URI
+(such as `file:///C:/source/GitFanout`). Run from the CheriAsm checkout root.
+
+```console
+git -c 'url.file:///absolute/path/to/GitFanout.insteadOf=https://github.com/symbiogenesis/GitFanout.git' -c 'alias.uv=!uv' uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree list --json
+```
+
+The alias and URL rewrite apply to this invocation only. The lock keeps the
+GitHub URL and full commit. uv may still need network access for build tools.
 
 From clean local `main`, preview the worker path, branch and base.
 
@@ -84,7 +96,10 @@ uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree 
 ```
 
 If completion stops, inspect the journal, resolve conflicts or failed checks
-and commit repairs on `main`. Resume with the same batch name and check.
+and commit repairs on `main`. With Git 2.56 or newer, you can use
+`git add --resolved -- <paths>` to stage reviewed conflict resolutions.
+On earlier supported versions, use `git add -- <paths>`. Resume with the
+same batch name and check.
 
 ```console
 uv run --locked --isolated --python 3.15 --only-group fanout gitfanout finish docs-update --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
@@ -92,7 +107,9 @@ uv run --locked --isolated --python 3.15 --only-group fanout gitfanout finish do
 
 To update GitFanout, replace the full commit ID in the `fanout` group in
 [pyproject.toml](pyproject.toml), run `uv lock` and review [uv.lock](uv.lock).
-Run `uv lock --check` and the worktree preview, then commit both files together.
+For an unpublished commit, use the same `git -c` options shown above before
+`uv lock`. Run `uv lock --check` and the worktree preview, then commit both
+files together.
 
 ## License checks
 
