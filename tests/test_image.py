@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from typing import override
 
 from cheriasm import image
 
@@ -15,36 +16,48 @@ SYMBOL = struct.Struct("<IBBHQQ")
 
 
 class ImageTests(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         self.text = image.FixedSection(".text", 0x1000, b"\x13\0\0\0\x67\x80\0\0", executable=True)
         self.data = image.Section(".data", 0x3008, bytearray(b"abc"), writable=True)
         self.ro = image.FixedSection(".rodata", 0x2000, b"plan")
         self.sections = [self.text, self.data, self.ro]
-        self.symbols = {"start": (".text", 0x1004), "tohost": (".data", 0x3008), "end": (".text", 0x1008)}
+        self.symbols = {
+            "start": (".text", 0x1004),
+            "tohost": (".data", 0x3008),
+            "end": (".text", 0x1008),
+        }
         self.raw = image.elf_bytes(self.sections, self.symbols, 0x1004)
 
     def test_file_layout_and_physical_loads(self) -> None:
-        ident, kind, machine, version, entry, phoff, shoff, flags, *sizes = HEADER.unpack_from(self.raw)
+        ident, kind, machine, version, entry, phoff, shoff, flags, *sizes = HEADER.unpack_from(
+            self.raw
+        )
         self.assertEqual(ident, b"\x7fELF\x02\x01\x01" + bytes(9))
         self.assertEqual((kind, machine, version, entry, phoff, flags), (2, 243, 1, 0x1004, 64, 0))
         self.assertEqual(sizes, [64, 56, 3, 64, 7, 6])
         self.assertEqual(len(self.raw), shoff + 7 * SECTION.size)
-        self.assertEqual(self.raw[shoff:shoff + SECTION.size], bytes(64))
-        for i, (section, prot, align) in enumerate(zip(self.sections, (5, 6, 4), (16, 8, 16), strict=True)):
+        self.assertEqual(self.raw[shoff : shoff + SECTION.size], bytes(64))
+        for i, (section, prot, align) in enumerate(
+            zip(self.sections, (5, 6, 4), (16, 8, 16), strict=True)
+        ):
             program = PROGRAM.unpack_from(self.raw, phoff + i * PROGRAM.size)
             size, addr, offset = len(section.data), section.addr, program[2]
             self.assertEqual(program, (1, prot, offset, addr, addr, size, size, align))
             self.assertEqual(offset % 16, 0)
-            self.assertEqual(self.raw[offset:offset + size], section.data)
+            self.assertEqual(self.raw[offset : offset + size], section.data)
             header = SECTION.unpack_from(self.raw, shoff + (i + 1) * SECTION.size)
             self.assertEqual(header[1:6], (1, (6, 3, 2)[i], addr, offset, size))
         loads = image.read_fixed_loads(self.raw)
         self.assertEqual(loads.entry, entry)
-        self.assertEqual(loads.segments, (
-            image.LoadSegment(0x1000, 5, self.text.data),
-            image.LoadSegment(0x2000, 4, self.ro.data),
-            image.LoadSegment(0x3008, 6, b"abc"),
-        ))
+        self.assertEqual(
+            loads.segments,
+            (
+                image.LoadSegment(0x1000, 5, self.text.data),
+                image.LoadSegment(0x2000, 4, self.ro.data),
+                image.LoadSegment(0x3008, 6, b"abc"),
+            ),
+        )
 
     def test_symbol_binding_order_and_indices(self) -> None:
         for exports, order, first_global in (
@@ -60,17 +73,23 @@ class ImageTests(unittest.TestCase):
                 self.assertEqual(symtab[5:], (4 * SYMBOL.size, 5, first_global, 8, SYMBOL.size))
                 strings = SECTION.unpack_from(raw, shoff + symtab[6] * SECTION.size)
                 self.assertEqual(strings[1], 3)
-                names = raw[strings[4]:strings[4] + strings[5]]
+                names = raw[strings[4] : strings[4] + strings[5]]
                 self.assertEqual(SYMBOL.unpack_from(raw, symtab[4]), (0, 0, 0, 0, 0, 0))
                 for i, name in enumerate(order, start=1):
-                    offset, info, other, index, value, size = SYMBOL.unpack_from(raw, symtab[4] + i * SYMBOL.size)
+                    offset, info, other, index, value, size = SYMBOL.unpack_from(
+                        raw, symtab[4] + i * SYMBOL.size
+                    )
                     self.assertEqual(names[offset:].split(b"\0", 1)[0], name.encode())
                     self.assertEqual((info, other, size), (0x10 if i >= first_global else 0, 0, 0))
-                    self.assertEqual((index, value), (2 if name == "tohost" else 1, self.symbols[name][1]))
+                    self.assertEqual(
+                        (index, value), (2 if name == "tohost" else 1, self.symbols[name][1])
+                    )
                 with tempfile.TemporaryDirectory() as tmp:
                     path = Path(tmp) / "out.elf"
                     reversed_symbols = dict(reversed(self.symbols.items()))
-                    image.write_elf(path, self.sections, reversed_symbols, 0x1004, global_symbols=exports)
+                    image.write_elf(
+                        path, self.sections, reversed_symbols, 0x1004, global_symbols=exports
+                    )
                     self.assertEqual(path.read_bytes(), raw)
 
     def test_empty_sections_survive_only_for_symbols(self) -> None:
@@ -81,7 +100,9 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(HEADER.unpack_from(named)[10], 4)
         with self.assertRaisesRegex(ValueError, "extent"):
             image.read_fixed_loads(named)
-        self.assertEqual(image.read_fixed_loads(named, allow_empty_loads=True), image.read_fixed_loads(self.raw))
+        self.assertEqual(
+            image.read_fixed_loads(named, allow_empty_loads=True), image.read_fixed_loads(self.raw)
+        )
 
     def test_invalid_names_and_symbol_references(self) -> None:
         for name in (".text", ".symtab", ".strtab", ".shstrtab", "a\0b"):
@@ -89,6 +110,47 @@ class ImageTests(unittest.TestCase):
                 image.elf_bytes([self.text, image.FixedSection(name, 0x5000, b"x")], {}, 0x1000)
         with self.assertRaisesRegex(ValueError, "no emitted section"):
             image.elf_bytes([self.text], {"absent": (".missing", 0x6000)}, 0x1000)
+
+    def test_elf64_address_bounds(self) -> None:
+        for invalid in (-1, 1 << 64, True):
+            with self.subTest(invalid=invalid):
+                with self.assertRaisesRegex(ValueError, "entry"):
+                    image.elf_bytes([self.text], {}, invalid)
+                with self.assertRaisesRegex(ValueError, "symbol"):
+                    image.elf_bytes([self.text], {"start": (".text", invalid)}, 0)
+                with self.assertRaisesRegex(ValueError, "section"):
+                    image.elf_bytes([image.FixedSection(".bad", invalid, b"x")], {}, 0)
+
+        last = (1 << 64) - 1
+        raw = image.elf_bytes([image.FixedSection(".last", last, b"x")], {}, last)
+        self.assertEqual(image.read_fixed_loads(raw).segments[0].address, last)
+        self.assertEqual(image.read_only_section(raw, ".last").data, b"x")
+        with self.assertRaisesRegex(ValueError, "wraps"):
+            image.elf_bytes([image.FixedSection(".last", last, b"xx")], {}, last)
+
+    def test_bad_program_table_rejected_by_both_readers(self) -> None:
+        for offset in (0, HEADER.size - 1, len(self.raw)):
+            with self.subTest(offset=offset):
+                raw = bytearray(self.raw)
+                struct.pack_into("<Q", raw, 32, offset)  # e_phoff
+                with self.assertRaisesRegex(ValueError, "program header table"):
+                    image.read_fixed_loads(bytes(raw))
+                with self.assertRaisesRegex(ValueError, "program header table"):
+                    image.read_only_section(bytes(raw), ".rodata")
+
+    def test_program_table_without_loads(self) -> None:
+        raw = bytearray(self.raw)
+        for index in range(len(self.sections)):
+            struct.pack_into("<I", raw, HEADER.size + index * PROGRAM.size, 0)  # PT_NULL
+        for allow_empty in (False, True):
+            with (
+                self.subTest(allow_empty=allow_empty),
+                self.assertRaisesRegex(ValueError, "no load segments"),
+            ):
+                image.read_fixed_loads(bytes(raw), allow_empty_loads=allow_empty)
+        marker = image.FixedSection(".marker", 0, b"")
+        empty = image.elf_bytes([marker], {"label": (marker.name, 0)}, 0)
+        self.assertEqual(image.read_fixed_loads(empty, allow_empty_loads=True).segments, ())
 
     def test_load_validation(self) -> None:
         with self.assertRaisesRegex(ValueError, "truncated"):
@@ -125,8 +187,35 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "substitutes"):
             image.read_only_section(bytes(raw), ".rodata")
 
+    def test_empty_load_and_zero_filled_tail(self) -> None:
+        marker = image.FixedSection(".marker", self.ro.addr + 1, b"")
+        raw = image.elf_bytes([self.ro, marker], {"mark": (marker.name, marker.addr)}, 0)
+        self.assertEqual(image.read_only_section(raw, ".rodata").data, self.ro.data)
+
+        # Turning the marker into a zero-filled byte now changes the loaded data.
+        changed = bytearray(raw)
+        struct.pack_into("<Q", changed, HEADER.size + PROGRAM.size + 40, 1)  # p_memsz
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            image.read_only_section(bytes(changed), ".rodata")
+
+    def test_invalid_section_names(self) -> None:
+        with self.assertRaisesRegex(ValueError, "NUL"):
+            image.read_only_section(self.raw, ".rodata\0.symtab")
+        shoff = HEADER.unpack_from(self.raw)[6]
+        strings = SECTION.unpack_from(self.raw, shoff + 6 * SECTION.size)
+        raw = bytearray(self.raw)
+        raw[strings[4] + strings[5] - 1] = 1
+        with self.assertRaisesRegex(ValueError, "string table"):
+            image.read_only_section(bytes(raw), ".rodata")
+
+        duplicate = bytearray(self.raw)
+        ro_name = SECTION.unpack_from(self.raw, shoff + 3 * SECTION.size)[0]
+        struct.pack_into("<I", duplicate, shoff + SECTION.size, ro_name)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            image.read_only_section(bytes(duplicate), ".rodata")
+
     def test_instruction_lookup_respects_region_boundaries(self) -> None:
-        program = image.ExecutableImage(((0x1000, self.text.data), (0x1010, b"\x73\0\0\0\xFF")))
+        program = image.ExecutableImage(((0x1000, self.text.data), (0x1010, b"\x73\0\0\0\xff")))
         self.assertEqual(program.word(0x1000), 0x13)
         self.assertEqual(program.word(0x1004), 0x8067)
         self.assertEqual(program.word(0x1010), 0x73)
