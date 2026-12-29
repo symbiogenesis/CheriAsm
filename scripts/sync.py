@@ -11,10 +11,11 @@ from tempfile import NamedTemporaryFile
 
 from cheriasm.pin import REPOSITORY, verify
 
+ROOT = Path(__file__).resolve().parents[1]
+
 
 def git(*args: str) -> bytes:
-    return subprocess.check_output(["git", "--no-replace-objects", *args],
-                                   cwd=Path(__file__).resolve().parent)
+    return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT)
 
 
 def _replace(path: Path, data: bytes) -> None:

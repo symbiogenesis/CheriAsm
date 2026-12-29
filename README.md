@@ -87,8 +87,8 @@ reviewed Git commit ID. After the [checkout setup](#try-it), run these
 commands from the repository root.
 
 ```console
-python sync.py <consumer-tools-directory> --revision <commit>
-python sync.py <consumer-tools-directory> --revision <commit> --check
+python scripts/sync.py <consumer-tools-directory> --revision <commit>
+python scripts/sync.py <consumer-tools-directory> --revision <commit> --check
 ```
 
 The script supports commits from before the move to `src/`. In the consumer's

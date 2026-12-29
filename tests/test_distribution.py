@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import sync
 from cheriasm import asm, dialect, image, pin
+from scripts import sync
 
 ROOT = Path(__file__).resolve().parents[1]
 TABLE = ROOT / "examples" / "dialect-table.json"
