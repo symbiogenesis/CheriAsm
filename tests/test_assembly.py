@@ -5,6 +5,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar, override
 
 from cheriasm import asm, dialect, image
 
@@ -12,9 +13,10 @@ TABLE = Path(__file__).resolve().parents[1] / "examples" / "dialect-table.json"
 
 
 class AssemblyTests(unittest.TestCase):
-    isa: dialect.Dialect
+    isa: ClassVar[dialect.Dialect]
 
     @classmethod
+    @override
     def setUpClass(cls) -> None:
         cls.isa = dialect.load(TABLE)
 
@@ -50,8 +52,12 @@ class AssemblyTests(unittest.TestCase):
                     self.isa.encode(name, bad, 0)
 
     def test_purecap_relocation_and_return(self) -> None:
-        unit = asm.Assembler("la ct0, payload\nret\n.data\npayload: .byte 7", isa=self.isa,
-                             text_base=0x1000, data_base=0x1800)
+        unit = asm.Assembler(
+            "la ct0, payload\nret\n.data\npayload: .byte 7",
+            isa=self.isa,
+            text_base=0x1000,
+            data_base=0x1800,
+        )
         sections, symbols, entry = unit.assemble()
         self.assertEqual(entry, 0x1000)
         self.assertEqual(symbols, {"payload": (".data", 0x1800)})
@@ -70,6 +76,25 @@ class AssemblyTests(unittest.TestCase):
         with self.assertRaisesRegex(dialect.AsmError, "did not settle"):
             asm.Assembler(oscillating, isa=self.isa).assemble()
 
+    def test_la_requires_a_representable_displacement_after_layout(self) -> None:
+        # The two signed fields cover a range shifted down by half a page.
+        lower = -(1 << 31) - 2048
+        upper = (1 << 31) - 2049
+        for displacement in (lower, upper):
+            with self.subTest(displacement=displacement):
+                unit = asm.Assembler(f"la ct0, . + {displacement}", isa=self.isa, text_base=1 << 32)
+                self.assertEqual(len(unit.assemble()[0][0].data), 8)
+        for displacement in (lower - 1, upper + 1):
+            with (
+                self.subTest(displacement=displacement),
+                self.assertRaisesRegex(dialect.AsmError, "outside PC-relative range"),
+            ):
+                asm.Assembler(
+                    f"la ct0, . + {displacement}", isa=self.isa, text_base=1 << 32
+                ).assemble()
+        # The provisional target of zero is out of range, the actual label is not.
+        asm.Assembler("la ct0, end\nend:", isa=self.isa, text_base=1 << 32).assemble()
+
     def test_alignment_sites_and_data(self) -> None:
         for alignment in (".align 4", ".p2align 4", ".balign 16"):
             with self.subTest(alignment=alignment):
@@ -79,11 +104,15 @@ class AssemblyTests(unittest.TestCase):
                     asm.Site(f"pad#{i:05d}", asm.TEXT_BASE + 4 * i, "addi", 0x13, line, ".text")
                     for i, line in enumerate((1, 2, 2, 2))
                 ]
-                expected.append(asm.Site("pad#00004", asm.TEXT_BASE + 16, "cjalr", 0x8067, 3, ".text"))
+                expected.append(
+                    asm.Site("pad#00004", asm.TEXT_BASE + 16, "cjalr", 0x8067, 3, ".text")
+                )
                 for _ in range(2):
                     sections, _, _ = unit.assemble()
                     self.assertEqual(unit.sites, expected)
-                    self.assertEqual(sections[0].data, struct.pack("<5I", *(s.word for s in expected)))
+                    self.assertEqual(
+                        sections[0].data, struct.pack("<5I", *(s.word for s in expected))
+                    )
                     self.assertEqual(sections[1].data, b"a,b\0c\0" + bytes(10) + b"\x09")
 
     def test_forward_constants_reassignment_and_imports(self) -> None:
@@ -105,10 +134,16 @@ end:
         here = asm.DATA_BASE + 16
         self.assertEqual(sections[1].data, struct.pack("<4I2Q", 41, 3, 3, 7, here, 16))
         self.assertEqual(symbols, {"end": (".data", here + 16)})
-        self.assertEqual(unit.constants, {
-            "imported": (8, ""), "count": (7, ".data"), "here": (here, ".data"),
-            "total": (41, ".data"), "factor": (5, ".data"),
-        })
+        self.assertEqual(
+            unit.constants,
+            {
+                "imported": (8, ""),
+                "count": (7, ".data"),
+                "here": (here, ".data"),
+                "total": (41, ".data"),
+                "factor": (5, ".data"),
+            },
+        )
 
     def test_diagnostics_identify_source_line(self) -> None:
         for line, reason in (
@@ -126,14 +161,60 @@ end:
             (".space -1", "negative"),
             (".align 4, 1", "explicit fill"),
             (".balign 2", "whole 32-bit instructions"),
+            (".word 1,", "missing operand"),
+            (".word 1,,2", "missing operand"),
+            (".word (2", "unbalanced parenthesis"),
+            (".word 0x_", "invalid integer"),
+            (".word 1__2", "invalid integer"),
+            (".word " + "-" * 2000 + "1", "nested too deeply"),
+            ('.asciz "unterminated', "unterminated"),
+            ('.ascii "one" "two"', "quoted string"),
+            (".space 1, 2", "no fill value"),
+            (".data ignored", "takes no operands"),
+            (".globl 9", "symbol names"),
+            (".set ., 0", "takes a name"),
+            (".: nop", "location counter"),
+            (".half", "at least one value"),
+            (".asciz", "at least one string"),
         ):
-            with self.subTest(line=line), self.assertRaisesRegex(dialect.AsmError, rf"bad\.s:2: .*{reason}"):
-                asm.Assembler(f"start: .byte 0\n{line}", "bad.s", isa=self.isa, externals={"base": 8}).assemble()
+            with (
+                self.subTest(line=line),
+                self.assertRaisesRegex(dialect.AsmError, rf"bad\.s:2: .*{reason}"),
+            ):
+                asm.Assembler(
+                    f"start: .byte 0\n{line}", "bad.s", isa=self.isa, externals={"base": 8}
+                ).assemble()
+
+    def test_quoted_delimiters_and_integer_separators(self) -> None:
+        source = r""" .data
+.asciz "a\",#()//", "é" # ignored "
+.byte ',', '(', 01_2, 0x_f, 0b1_0
+"""
+        sections, _, _ = asm.Assembler(source, isa=self.isa).assemble()
+        self.assertEqual(sections[1].data, 'a",#()//\0é\0,('.encode() + bytes([12, 15, 2]))
+
+    def test_invalid_placement_and_limits(self) -> None:
+        for limit in (0, -1, True):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "section limit"):
+                asm.Assembler("nop", isa=self.isa, section_limit=limit)
+        for base in (-1, 1 << 64, False):
+            with self.subTest(base=base), self.assertRaisesRegex(ValueError, "section bases"):
+                asm.Assembler("nop", isa=self.isa, text_base=base)
+        with self.assertRaisesRegex(dialect.AsmError, "64-bit address"):
+            asm.Assembler("nop", isa=self.isa, text_base=(1 << 64) - 3).assemble()
 
     def test_resource_bounds(self) -> None:
-        sections, _, _ = asm.Assembler("nop\n.data\n.space 4", isa=self.isa, section_limit=4).assemble()
+        sections, _, _ = asm.Assembler(
+            "nop\n.data\n.space 4", isa=self.isa, section_limit=4
+        ).assemble()
         self.assertEqual([len(s.data) for s in sections], [4, 4])
-        for source in ("nop\nnop", ".space 5", ".align 3", ".word 1 << 129", ".word (1 << 127) * 2"):
+        for source in (
+            "nop\nnop",
+            ".space 5",
+            ".align 3",
+            ".word 1 << 129",
+            ".word (1 << 127) * 2",
+        ):
             with self.subTest(source=source), self.assertRaisesRegex(dialect.AsmError, "bounded"):
                 asm.Assembler(source, isa=self.isa, section_limit=4).assemble()
 
@@ -142,6 +223,8 @@ end:
             source = Path(tmp) / "input.s"
             elf = Path(tmp) / "output.elf"
             source.write_text("nop\n.data\n.half 7", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "output must differ"):
+                asm.assemble_file(source, source, isa=self.isa)
             sites: list[asm.Site] = []
             self.assertEqual(asm.assemble_file(source, elf, sites, isa=self.isa), 6)
             original = elf.read_bytes()
@@ -150,4 +233,6 @@ end:
             with self.assertRaisesRegex(dialect.AsmError, r"input\.s:2: no instruction"):
                 asm.assemble_file(source, elf, sites, isa=self.isa)
             self.assertEqual(elf.read_bytes(), original)
-            self.assertEqual(sites, [asm.Site("input#00000", asm.TEXT_BASE, "addi", 0x13, 1, ".text")])
+            self.assertEqual(
+                sites, [asm.Site("input#00000", asm.TEXT_BASE, "addi", 0x13, 1, ".text")]
+            )
