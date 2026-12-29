@@ -29,5 +29,5 @@ jobs:
       - run: uv run --locked python -X dev -W error -m unittest discover -s tests -v
       - run: uv build --no-sources
         if: matrix.python == '3.15'
-      - run: uv run --locked python -m tools.markguard verify-distribution dist/*.whl dist/*.tar.gz
+      - run: uv run --locked markguard verify-distribution dist/*.whl dist/*.tar.gz
         if: matrix.python == '3.15'
