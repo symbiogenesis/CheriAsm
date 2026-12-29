@@ -10,8 +10,6 @@ segments. The implementation uses the Python standard library.
 From a checkout, use [uv](https://docs.astral.sh/uv/) to create the development
 environment and install the package in editable mode. The checkout selects
 Python 3.15 by default. The package supports Python 3.12 and later.
-For development without access to the MarkGuard remote, see
-[License checks](#license-checks).
 
 ```console
 uv sync --locked
@@ -91,20 +89,9 @@ identical to that text.
 
 [MarkGuard](https://github.com/symbiogenesis/MarkGuard) is a development
 dependency pinned to a full Git commit in [pyproject.toml](pyproject.toml)
-and [uv.lock](uv.lock). To update it, change the commit in the `dev` group,
-run `uv lock`, review both files and rerun the checks.
-
-If the remote is unavailable and a sibling MarkGuard checkout contains the
-pinned commit, run this from the repository root in a fresh PowerShell session.
-Git will fetch that commit locally for this session only.
-
-```powershell
-$source = ([uri](Resolve-Path ../MarkGuard).Path).AbsoluteUri
-$env:GIT_CONFIG_COUNT = '1'
-$env:GIT_CONFIG_KEY_0 = "url.$source.insteadOf"
-$env:GIT_CONFIG_VALUE_0 = 'https://github.com/symbiogenesis/MarkGuard.git'
-uv sync --locked
-```
+and [uv.lock](uv.lock). `uv sync --locked` fetches that commit from GitHub.
+To update it, change the commit in the `dev` group, run `uv lock`, review
+both files and rerun the checks.
 
 The test suite runs the first check below in a Git checkout. For the optional
 audit, put FSFE `reuse` 6.3.0 with `charset-normalizer` on `PATH`.
