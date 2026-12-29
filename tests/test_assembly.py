@@ -146,6 +146,21 @@ end:
             },
         )
 
+    def test_source_map_is_optional_and_only_exposed_on_success(self) -> None:
+        unit = asm.Assembler("nop\n.align 8\nret", isa=self.isa)
+        expected = unit.assemble()
+        self.assertEqual(len(unit.sites), 65)
+        self.assertEqual(unit.assemble(record_sites=False), expected)
+        self.assertEqual(unit.sites, [])
+        self.assertEqual(unit.assemble(), expected)
+        self.assertEqual(len(unit.sites), 65)
+
+        bad = asm.Assembler(".equ n, 2048\nnop\naddi t0, t0, n", isa=self.isa)
+        with self.assertRaisesRegex(dialect.AsmError, "outside"):
+            bad.assemble()
+        self.assertEqual(bad.sites, [])
+        self.assertEqual(bad.constants, {})
+
     def test_missing_alignment_instruction_identifies_directive(self) -> None:
         isa = dialect.Dialect({"add": self.isa.table["add"]})
         with self.assertRaisesRegex(dialect.AsmError, r"pad\.s:2: \.align: no instruction addi"):

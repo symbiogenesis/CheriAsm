@@ -75,8 +75,9 @@ for site in unit.sites:
   and `0x80008000` by default. Supply `text_base`, `data_base` and
   `externals` for another placement. It resolves forward references, detects
   cyclic constants and refuses unsettled layouts after eight rounds. Text
-  alignment emits whole 32-bit no-ops with source sites. Data alignment
-  emits zeros. Pass a positive `section_limit` to cap each section in bytes
+  alignment emits whole 32-bit no-ops with source sites. To omit the source
+  map, use `unit.assemble(record_sites=False)`. The CLI skips this map.
+  Data alignment emits zeros. Pass a positive `section_limit` to cap each section in bytes
   and bound expressions to 128 bits. The assembler rejects missing operands,
   malformed literals and out-of-range PC-relative targets with line numbers.
   Invalid instructions raise `dialect.AsmError`.

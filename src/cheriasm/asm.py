@@ -219,10 +219,12 @@ class Assembler:
 
     # -- layout -------------------------------------------------------------
 
-    def assemble(self) -> tuple[list[image.Section], dict[str, tuple[str, int]], int]:
+    def assemble(
+        self, *, record_sites: bool = True
+    ) -> tuple[list[image.Section], dict[str, tuple[str, int]], int]:
         """Iterate layout before encoding because symbol-valued li can change width.
 
-        Fixed-size layouts settle in two rounds.
+        Set `record_sites=False` to omit the per-instruction source map.
         """
         self.sites = []
         self.constants = {}
@@ -256,18 +258,14 @@ class Assembler:
         self.strict = True
         self._evaluate_constants(constants)
         self._layout()
-        # Expose final assignments in source order, regardless of dependency order.
-        self.constants = {name: (value, "") for name, value in self.externals.items()}
-        for item in self.items:
-            if item.kind == "equ":
-                self.constants[item.text] = self.constant_values[item.line], item.section
         text = image.Section(".text", self.text_base, executable=True)
         data = image.Section(".data", self.data_base, writable=True)
         sections = {".text": text, ".data": data}
+        sites: list[Site] | None = [] if record_sites else None
 
         for item in self.items:
             section = sections[item.section]
-            blob = self._encode_item(item)
+            blob = self._encode_item(item, sites)
             if blob is None:
                 continue
             gap = item.address - (section.addr + len(section.data))
@@ -281,6 +279,13 @@ class Assembler:
                 section.data.extend(bytes(gap))
             section.data.extend(blob)
 
+        # Publish the source map and assignments only after every item encoded.
+        if sites is not None:
+            self.sites = sites
+        self.constants = {name: (value, "") for name, value in self.externals.items()}
+        for item in self.items:
+            if item.kind == "equ":
+                self.constants[item.text] = self.constant_values[item.line], item.section
         symbols = {name: (self.symbol_section[name], value) for name, value in self.symbols.items()}
         entry = self.symbols.get("_start", self.text_base)
         return [text, data], symbols, entry
@@ -352,10 +357,12 @@ class Assembler:
                 raise self._error(item.line, "section exceeds the 64-bit address space")
             cursor[item.section] = here + item.size
 
-    def _record(self, item: AssemblyItem, address: int, opcode: str, word: int) -> None:
-        self.sites.append(
+    def _record(
+        self, sites: list[Site], item: AssemblyItem, address: int, opcode: str, word: int
+    ) -> None:
+        sites.append(
             Site(
-                f"{self._stem}#{len(self.sites):05d}",
+                f"{self._stem}#{len(sites):05d}",
                 address,
                 opcode,
                 word,
@@ -370,15 +377,16 @@ class Assembler:
         except AsmError as error:
             raise self._error(item.line, f"{item.text}: {error}") from None
 
-    def _encode_item(self, item: AssemblyItem) -> bytes | None:
+    def _encode_item(self, item: AssemblyItem, sites: list[Site] | None) -> bytes | None:
         if item.kind in ("label", "equ"):
             return None
         if item.kind == "align" and item.section == ".text" and item.size:
             if item.address % 4 or item.size % 4:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
             word = self._encode_word(item, "addi", [0, 0, 0], item.address)
-            for address in range(item.address, item.address + item.size, 4):
-                self._record(item, address, "addi", word)
+            if sites is not None:
+                for address in range(item.address, item.address + item.size, 4):
+                    self._record(sites, item, address, "addi", word)
             return word.to_bytes(4, "little") * (item.size // 4)
         if item.kind in ("space", "align"):
             return b"\0" * item.size
@@ -396,7 +404,8 @@ class Assembler:
         for mnemonic, operands in self._expand(item, pc):
             word = self._encode_word(item, mnemonic, operands, pc)
             out += word.to_bytes(4, "little")
-            self._record(item, pc, mnemonic, word)
+            if sites is not None:
+                self._record(sites, item, pc, mnemonic, word)
             pc += 4
         return bytes(out)
 
@@ -912,7 +921,7 @@ def assemble_file(
     asm = Assembler(
         source.read_text(encoding="utf-8"), source.name, isa=isa, section_limit=section_limit
     )
-    sections, symbols, entry = asm.assemble()
+    sections, symbols, entry = asm.assemble(record_sites=sites is not None)
     image.write_elf(elf, sections, symbols, entry)
     if sites is not None:
         sites += asm.sites
