@@ -173,6 +173,35 @@ class DistributionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "package differs"):
             pin.verify(self.directory)
 
+    def test_verified_paths_copy_complete_snapshots(self) -> None:
+        revision = "a" * 40
+        modules = ("pin.py", "image.py", "dialect.py", "asm.py", "__main__.py", "__init__.py")
+        for version, names in (("old", modules), ("typed", ("py.typed", *modules))):
+            with self.subTest(version=version):
+                tools = self.directory / version
+                package = tools / "cheriasm"
+                (package / "__pycache__").mkdir(parents=True)
+                manifest = tools / "cheriasm-pin.json"
+                files: dict[str, str] = {}
+                for name in names:
+                    content = name.encode()
+                    (package / name).write_bytes(content)
+                    files[name] = hashlib.sha256(content).hexdigest()
+                data = {"repository": pin.REPOSITORY, "revision": revision, "files": files}
+                manifest.write_text(json.dumps(data), encoding="utf-8")
+
+                paths = pin.verified_paths(tools)
+                self.assertEqual(paths, (manifest, *(package / name for name in sorted(names))))
+                copy = tools / "copy"
+                for path in paths:
+                    target = copy / path.relative_to(tools)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(path.read_bytes())
+                self.assertEqual(pin.verify(copy), revision)
+                (copy / "cheriasm" / names[0]).write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "package differs"):
+                    pin.verified_paths(copy)
+
     @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
     def test_snapshot_checks_membership_and_git_blobs(self) -> None:
         revision = sync.git("rev-parse", "HEAD").decode().strip()

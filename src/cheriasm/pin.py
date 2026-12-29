@@ -22,6 +22,17 @@ def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def verify(tools: Path, *, expected: Mapping[str, object] | None = None) -> str:
     """Verify the package and optionally its pin against a Git snapshot, returning its revision."""
+    revision, _ = _verify(tools, expected)
+    return revision
+
+
+def verified_paths(tools: Path) -> tuple[Path, ...]:
+    """Verify the offline snapshot and return its pin followed by package files in name order."""
+    _, paths = _verify(tools, None)
+    return paths
+
+
+def _verify(tools: Path, expected: Mapping[str, object] | None) -> tuple[str, tuple[Path, ...]]:
     manifest = tools / "cheriasm-pin.json"
     package = tools / "cheriasm"
     if any(path.is_symlink() or path.is_junction() for path in (package, manifest)):
@@ -48,4 +59,4 @@ def verify(tools: Path, *, expected: Mapping[str, object] | None = None) -> str:
             found[path.name] = hashlib.file_digest(source, "sha256").hexdigest()
     if not REQUIRED_MODULES.issubset(found) or found != pin.get("files"):
         raise ValueError(f"CheriAsm package differs from {revision}")
-    return revision
+    return revision, (manifest, *(package / name for name in sorted(found)))
