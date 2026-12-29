@@ -76,7 +76,7 @@ class _Args(argparse.Namespace):
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("tools", type=Path)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--check", action="store_true")
