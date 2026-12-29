@@ -7,12 +7,18 @@ segments. The implementation uses the Python standard library.
 
 ## Try it
 
-With Python 3.12 or later, run these commands from this checkout.
+With Python 3.12 or later, activate a virtual environment and run these
+commands from the repository root. The editable install picks up changes
+in [`src/cheriasm/`](src/cheriasm/) as you work.
 
 ```console
+python -m pip install -e .
 python -m cheriasm examples/copy.s --table examples/dialect-table.json -o copy.elf
 python -m unittest discover -s tests -v
 ```
+
+To work offline without installing, set `PYTHONPATH` to the absolute path
+of this checkout's `src/` directory and skip the first command.
 
 The example takes the address of a string, loads its first byte and returns
 through the capability link register. It illustrates the calling convention
@@ -41,20 +47,20 @@ for site in unit.sites:
     print(site.site_id, hex(site.address), site.opcode, site.source)
 ```
 
-- [Dialect](cheriasm/dialect.py) reads version 1 tables, checks field
+- [Dialect](src/cheriasm/dialect.py) reads version 1 tables, checks field
   coverage and operand constraints, and adds the hand-written `fence` row.
   Each instance owns its table. You can work with multiple revisions in one
   process. For branch and jump operands, pass the absolute target and the
   instruction address. `matches_encoding` checks fixed bits and encoded
   operand restrictions. Runtime extension enablement remains a machine check.
-- [Assembler](cheriasm/asm.py) places `.text` and `.data` at `0x80000000`
+- [Assembler](src/cheriasm/asm.py) places `.text` and `.data` at `0x80000000`
   and `0x80008000` by default. Supply `text_base`, `data_base` and
   `externals` for another placement. It resolves forward references, detects
   cyclic constants and refuses unsettled layouts after eight rounds. Text
   alignment emits whole 32-bit no-ops with source sites. Data alignment
   emits zeros. Pass `section_limit` for bounded sections and expressions.
   Invalid instructions raise `dialect.AsmError`.
-- [ELF tools](cheriasm/image.py) write little-endian RISC-V executables
+- [ELF tools](src/cheriasm/image.py) write little-endian RISC-V executables
   with absolute symbols and one load segment per retained section.
   All symbols are global by default. An explicit `global_symbols` set
   makes the others local. Pass the assembler's `global_symbols` set
@@ -77,14 +83,16 @@ is the 933-row [FreeHold snapshot](https://github.com/symbiogenesis/FreeHold/blo
 with SHA-256 `1ee4e6d6bd072110987cfb65ad5f39b5a619a1f0c7866cf2aa84f54375387c04`.
 
 To vendor the engine for offline builds, use a trusted clone and a full
-reviewed Git commit ID. Run from the CheriAsm checkout.
+reviewed Git commit ID. After the [checkout setup](#try-it), run these
+commands from the repository root.
 
 ```console
 python sync.py <consumer-tools-directory> --revision <commit>
 python sync.py <consumer-tools-directory> --revision <commit> --check
 ```
 
-Commit `cheriasm/` and `cheriasm-pin.json` together. The consumer can run
+The script supports commits from before the move to `src/`. In the consumer's
+tools directory, commit `cheriasm/` and `cheriasm-pin.json` together. Run
 `cheriasm.pin.verify(tools)` to check membership and SHA-256 digests offline.
 The second command above also compares the pin to the Git blobs. Review the pin
 and the consumer's generated table independently. Include both in build receipts.

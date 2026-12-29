@@ -31,12 +31,16 @@ def sync(tools: Path, revision: str, *, check: bool = False) -> None:
     manifest = tools / "cheriasm-pin.json"
     if not tools.is_dir() or any(p.is_symlink() or p.is_junction() for p in (package, manifest)):
         raise ValueError("expected a tools directory and plain package and pin paths")
+    # Older revisions kept the package at the repository root.
+    source = "src/cheriasm"
+    if not git("ls-tree", "--name-only", revision, "--", source):
+        source = "cheriasm"
     blobs: dict[str, bytes] = {}
-    for entry in git("ls-tree", "-z", f"{revision}:cheriasm").decode().split("\0")[:-1]:
+    for entry in git("ls-tree", "-z", f"{revision}:{source}").decode().split("\0")[:-1]:
         info, name = entry.split("\t", 1)
         if not info.startswith("100644 blob ") or not re.fullmatch(r"[a-z_][a-z_0-9]*\.py", name):
             raise ValueError(f"unexpected package entry: {name}")
-        blobs[name] = git("cat-file", "blob", f"{revision}:cheriasm/{name}")
+        blobs[name] = git("cat-file", "blob", f"{revision}:{source}/{name}")
     if not {"__init__.py", "asm.py", "dialect.py", "image.py", "pin.py"} <= blobs.keys():
         raise ValueError("incomplete package")
     pin = {"repository": REPOSITORY, "revision": revision,

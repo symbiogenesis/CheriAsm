@@ -20,4 +20,5 @@ Repository = "https://github.com/symbiogenesis/CheriAsm"
 cheriasm = "cheriasm.__main__:main"
 
 [tool.setuptools]
+package-dir = {"" = "src"}
 packages = ["cheriasm"]

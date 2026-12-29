@@ -6,10 +6,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import cheriasm
 from cheriasm import asm, dialect, image
 
-TABLE = Path(cheriasm.__file__).resolve().parents[1] / "examples" / "dialect-table.json"
+TABLE = Path(__file__).resolve().parents[1] / "examples" / "dialect-table.json"
 
 
 class AssemblyTests(unittest.TestCase):
