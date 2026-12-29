@@ -1,6 +1,10 @@
 version = 1
 revision = 5
 requires-python = ">=3.12"
+resolution-markers = [
+    "python_full_version >= '3.15'",
+    "python_full_version < '3.15'",
+]
 
 [[package]]
 name = "cheriasm"
@@ -13,6 +17,12 @@ dev = [
     { name = "ruff" },
     { name = "ty" },
 ]
+fanout = [
+    { name = "gitfanout", marker = "python_full_version >= '3.15'" },
+]
+
+[package.group-requires-python]
+fanout = ">=3.15"
 
 [package.metadata]
 
@@ -22,6 +32,12 @@ dev = [
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
+fanout = [{ name = "gitfanout", marker = "python_full_version >= '3.15'", git = "https://github.com/symbiogenesis/GitFanout.git?rev=bbf05617e0a7756d884811449b87d813653fef7a" }]
+
+[[package]]
+name = "gitfanout"
+version = "0.1.0"
+source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=bbf05617e0a7756d884811449b87d813653fef7a#bbf05617e0a7756d884811449b87d813653fef7a" }
 
 [[package]]
 name = "markguard"

@@ -25,6 +25,10 @@ dev = [
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
+fanout = ["gitfanout @ git+https://github.com/symbiogenesis/GitFanout.git@bbf05617e0a7756d884811449b87d813653fef7a"]
+
+[tool.uv.dependency-groups]
+fanout = { requires-python = ">=3.15" }
 
 [tool.setuptools]
 package-dir = {"" = "src"}
