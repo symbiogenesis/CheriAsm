@@ -68,6 +68,18 @@ class DialectTests(unittest.TestCase):
         with self.assertRaisesRegex(dialect.AsmError, "when"):
             isa.encode("branch", (102,), 100)
 
+    def test_aligned_displacement_bounds(self) -> None:
+        for signed, low, high in ((True, -4, 2), (False, 0, 6)):
+            with self.subTest(signed=signed):
+                isa = self.load_table(slots=[{**self.slot, "signed": signed}])
+                for delta in range(low, high + 1, 2):
+                    self.assertEqual(isa.encode("branch", [100 + delta], 100), (delta >> 1) & 3)
+                for delta in (low - 2, high + 2):
+                    with self.assertRaisesRegex(dialect.AsmError, rf"outside \[{low}, {high}\]"):
+                        isa.encode("branch", [100 + delta], 100)
+                with self.assertRaisesRegex(dialect.AsmError, "not a multiple of 2"):
+                    isa.encode("branch", [100 + low + 1], 100)
+
     def test_huge_operand_diagnostics_keep_source_context(self) -> None:
         isa = self.load_table()
         for operand, reason in (

@@ -105,7 +105,16 @@ VREGISTERS: Final[dict[str, int]] = _vregisters()
 
 
 class AsmError(Exception):
-    """Assembly syntax, operand, or layout error."""
+    """Assembly diagnostic with optional source name and one-based line number."""
+
+    def __init__(self, detail: str, *, source: str | None = None, line: int | None = None) -> None:
+        self.detail = detail
+        self.source = source
+        self.line = line
+        location = source
+        if line is not None:
+            location = f"{source}:{line}" if source is not None else f"line {line}"
+        super().__init__(f"{location}: {detail}" if location is not None else detail)
 
 
 # ---------------------------------------------------------------------------
@@ -325,25 +334,24 @@ def matches_encoding(row: Row, word: int) -> bool:
     return True
 
 
-def _operand_text(value: int) -> str:
+def _operand_text(slot: Slot, value: int) -> str:
     """Keep diagnostics below Python's integer-to-decimal conversion limit."""
     bits = value.bit_length()
-    return str(value) if bits <= 128 else f"({bits} bits)"
+    text = str(value) if bits <= 128 else f"({bits} bits)"
+    return f"{KINDS.get(slot.kind) or slot.name} {text}"
 
 
 def _fit(slot: Slot, value: int) -> int:
     """Validate alignment and range, returning the masked bit pattern."""
-    label = KINDS.get(slot.kind) or slot.name
     if slot.align > 1 and value % slot.align:
-        raise AsmError(f"{label} {_operand_text(value)} is not a multiple of {slot.align}")
-    scaled = value // slot.align
-    bits = slot.width - (slot.align.bit_length() - 1)
-    low, high = (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if slot.signed else (0, (1 << bits) - 1)
-    if not low <= scaled <= high:
-        raise AsmError(
-            f"{label} {_operand_text(value)} is outside [{low * slot.align}, {high * slot.align}]"
-        )
-    return value & ((1 << slot.width) - 1)
+        raise AsmError(f"{_operand_text(slot, value)} is not a multiple of {slot.align}")
+    # The width includes the low bits fixed to zero by alignment.
+    span = 1 << slot.width
+    low = -(span // 2) if slot.signed else 0
+    high = low + span - slot.align
+    if not low <= value <= high:
+        raise AsmError(f"{_operand_text(slot, value)} is outside [{low}, {high}]")
+    return value & (span - 1)
 
 
 def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
@@ -384,7 +392,8 @@ class Dialect:
                 raise AsmError(f"{mnemonic} operand {slot.name} must be an integer")
             # A guard on a target applies to the encoded displacement.
             operand = given - pc if slot.kind == "sym" else given
-            _required(row, mnemonic, slot, operand)
+            if row.requires:
+                _required(row, mnemonic, slot, operand)
             value = _fit(slot, operand)
             for _word_hi, word_lo, src_hi, src_lo in slot.pieces:
                 run = (1 << (src_hi - src_lo + 1)) - 1

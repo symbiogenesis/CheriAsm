@@ -8,6 +8,8 @@ encode 32-bit words via dialect.py and emit fixed ELF64 via image.py.
 
 import operator
 import re
+import struct
+import sys
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -31,6 +33,7 @@ DATA_BASE = 0x8000_8000
 
 CANONICAL_BITS: Final = 32
 MASK64 = (1 << 64) - 1
+_WORD = struct.Struct("<I")
 
 _NAME = r"[A-Za-z_.$][A-Za-z_.$0-9]*"
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
@@ -128,9 +131,6 @@ class Assembler:
         # Final encoding requires every symbol to resolve.
         self.strict = False
         self._parse(source)
-        for item in self.items:
-            if item.kind == "equ":
-                self.constant_lines.setdefault(item.text, []).append(item.line)
 
     # -- parsing ------------------------------------------------------------
 
@@ -178,6 +178,7 @@ class Assembler:
         elif name in (".equ", ".set"):
             if len(args) != 2 or not re.fullmatch(_NAME, args[0]) or args[0] == ".":
                 raise self._error(lineno, f"{name} takes a name and a value")
+            self.constant_lines.setdefault(args[0], []).append(lineno)
             self.items.append(
                 AssemblyItem("equ", lineno, self.section, text=args[0], args=args[1:])
             )
@@ -215,7 +216,7 @@ class Assembler:
             raise self._error(lineno, f"no directive {name}")
 
     def _error(self, lineno: int, message: str) -> AsmError:
-        return AsmError(f"{self.name}:{lineno}: {message}")
+        return AsmError(message, source=self.name, line=lineno)
 
     # -- layout -------------------------------------------------------------
 
@@ -229,6 +230,7 @@ class Assembler:
         self.sites = []
         self.constants = {}
         definitions: dict[str, AssemblyItem] = {}
+        assignments: dict[int, AssemblyItem] = {}
         for item in self.items:
             if item.kind not in ("label", "equ"):
                 continue
@@ -243,49 +245,44 @@ class Assembler:
                     item.line, f"duplicate symbol {item.text} (first defined on line {first.line})"
                 )
             definitions[item.text] = item
+            if item.kind == "equ":
+                assignments[item.line] = item
 
-        constants = self._ordered_constants()
+        constants = self._ordered_constants(assignments) if assignments else []
         self.strict = False
-        for _ in range(8):
+        for iteration in range(8):
             previous = self.symbols.copy(), [item.address for item in constants]
             self._evaluate_constants(constants)
-            self._layout()
+            self._layout(first=iteration == 0)
             if previous == (self.symbols, [item.address for item in constants]):
                 break
         else:
-            raise AsmError(f"{self.name}: layout did not settle in eight rounds")
+            raise AsmError("layout did not settle in eight rounds", source=self.name)
 
         self.strict = True
         self._evaluate_constants(constants)
-        self._layout()
-        text = image.Section(".text", self.text_base, executable=True)
-        data = image.Section(".data", self.data_base, writable=True)
+        ends = self._layout()
+        # The settled layout gives exact sizes. Leave space and data padding zeroed.
+        text = image.Section(
+            ".text", self.text_base, bytearray(ends[".text"] - self.text_base), executable=True
+        )
+        data = image.Section(
+            ".data", self.data_base, bytearray(ends[".data"] - self.data_base), writable=True
+        )
         sections = {".text": text, ".data": data}
         sites: list[Site] | None = [] if record_sites else None
 
         for item in self.items:
-            section = sections[item.section]
-            blob = self._encode_item(item, sites)
-            if blob is None:
-                continue
-            gap = item.address - (section.addr + len(section.data))
-            # Reject negative gaps even under python -O. Empty padding would misplace the item.
-            if gap < 0:
-                raise self._error(
-                    item.line,
-                    f"layout moved backwards by {-gap} bytes placing {item.text or item.kind}",
-                )
-            if gap:
-                section.data.extend(bytes(gap))
-            section.data.extend(blob)
+            if item.kind in ("insn", "align", "data"):
+                self._encode_item(item, sections[item.section], sites)
 
         # Publish the source map and assignments only after every item encoded.
         if sites is not None:
             self.sites = sites
         self.constants = {name: (value, "") for name, value in self.externals.items()}
-        for item in self.items:
-            if item.kind == "equ":
-                self.constants[item.text] = self.constant_values[item.line], item.section
+        # Publish in source order so the last assignment wins, regardless of dependencies.
+        for item in assignments.values():
+            self.constants[item.text] = self.constant_values[item.line], item.section
         symbols = {name: (self.symbol_section[name], value) for name, value in self.symbols.items()}
         entry = self.symbols.get("_start", self.text_base)
         return [text, data], symbols, entry
@@ -297,8 +294,7 @@ class Assembler:
             return None
         return lines[max(0, bisect_left(lines, use_line) - 1)]
 
-    def _ordered_constants(self) -> list[AssemblyItem]:
-        definitions = {item.line: item for item in self.items if item.kind == "equ"}
+    def _ordered_constants(self, definitions: dict[int, AssemblyItem]) -> list[AssemblyItem]:
         order = TopologicalSorter[int]()
         for line, item in definitions.items():
             dependencies = [
@@ -318,7 +314,8 @@ class Assembler:
         for item in definitions:
             self.constant_values[item.line] = self._eval(item.args[0], item, item.address)
 
-    def _layout(self) -> None:
+    def _layout(self, *, first: bool = False) -> dict[str, int]:
+        """Place each item and return the end address of each section."""
         bases = {".text": self.text_base, ".data": self.data_base}
         cursor = bases.copy()
         for item in self.items:
@@ -327,7 +324,9 @@ class Assembler:
             if item.kind == "label":
                 self.symbols[item.text] = here
                 self.symbol_section[item.text] = item.section
-            elif item.kind == "insn":
+            elif item.kind == "insn" and (first or item.text in PSEUDO_INSTRUCTIONS):
+                # Check operand syntax on the first pass. Only pseudo-instructions
+                # can change width as labels move. Encoding resolves all operands again.
                 item.size = 4 * len(self._expand(item, here))
             elif item.kind == "space":
                 item.size = self._eval(item.args[0], item, here)
@@ -347,15 +346,18 @@ class Assembler:
                 if boundary <= 0:
                     raise self._error(item.line, "alignment must be positive")
                 item.size = (-here) % boundary
-            if self.section_limit is not None and not 0 <= item.size <= self.section_limit - (
-                here - bases[item.section]
-            ):
+            end = here + item.size
+            size = end - bases[item.section]
+            if self.section_limit is not None and (item.size < 0 or size > self.section_limit):
                 raise self._error(item.line, "assembly exceeds the bounded section size")
             if item.size < 0:
                 raise self._error(item.line, "negative item size")
-            if here > MASK64 or here + item.size > 1 << 64:
+            if here > MASK64 or end > 1 << 64:
                 raise self._error(item.line, "section exceeds the 64-bit address space")
-            cursor[item.section] = here + item.size
+            if size > sys.maxsize:
+                raise self._error(item.line, "section exceeds the host buffer size limit")
+            cursor[item.section] = end
+        return cursor
 
     def _record(
         self, sites: list[Site], item: AssemblyItem, address: int, opcode: str, word: int
@@ -377,37 +379,43 @@ class Assembler:
         except AsmError as error:
             raise self._error(item.line, f"{item.text}: {error}") from None
 
-    def _encode_item(self, item: AssemblyItem, sites: list[Site] | None) -> bytes | None:
-        if item.kind in ("label", "equ"):
-            return None
-        if item.kind == "align" and item.section == ".text" and item.size:
+    def _encode_item(
+        self, item: AssemblyItem, section: image.Section, sites: list[Site] | None
+    ) -> None:
+        out = section.data
+        offset = item.address - section.addr
+        if item.kind == "align":
+            if item.section != ".text" or not item.size:
+                return
             if item.address % 4 or item.size % 4:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
             word = self._encode_word(item, "addi", [0, 0, 0], item.address)
             if sites is not None:
                 for address in range(item.address, item.address + item.size, 4):
                     self._record(sites, item, address, "addi", word)
-            return word.to_bytes(4, "little") * (item.size // 4)
-        if item.kind in ("space", "align"):
-            return b"\0" * item.size
+            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (item.size // 4)
+            return
         if item.kind == "data":
             if item.payload is not None:
-                return item.payload
+                out[offset : offset + item.size] = item.payload
+                return
             width = _DATA_WIDTHS[item.text]
-            out = bytearray()
+            mask = (1 << (8 * width)) - 1
             for i, arg in enumerate(item.args):
                 value = self._eval(arg, item, item.address + i * width)
-                out += (value & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
-            return bytes(out)
-        out = bytearray()
+                out[offset : offset + width] = (value & mask).to_bytes(width, "little")
+                offset += width
+            return
         pc = item.address
-        for mnemonic, operands in self._expand(item, pc):
+        instructions = self._expand(item, pc)
+        if 4 * len(instructions) != item.size:
+            raise self._error(item.line, f"{item.text} changed size after layout")
+        for mnemonic, operands in instructions:
             word = self._encode_word(item, mnemonic, operands, pc)
-            out += word.to_bytes(4, "little")
+            _WORD.pack_into(out, pc - section.addr, word)
             if sites is not None:
                 self._record(sites, item, pc, mnemonic, word)
             pc += 4
-        return bytes(out)
 
     # -- instructions -------------------------------------------------------
 
@@ -647,6 +655,8 @@ def _unquoted(text: str) -> Iterator[tuple[int, str]]:
 
 def without_comment(text: str) -> str:
     """Discard line comments, preserving quoted strings and character constants."""
+    if '"' not in text and "'" not in text:
+        return text.partition("#")[0].partition("//")[0]
     for at, char in _unquoted(text):
         if char == "#" or text.startswith("//", at):
             return text[:at]
@@ -657,7 +667,17 @@ def split_operands(text: str) -> list[str]:
     """Split on commas outside parentheses and outside quotes."""
     if not text.strip():
         return []
-    out: list[str] = []
+    if '"' not in text and "'" not in text and "(" not in text and ")" not in text:
+        fields = text.split(",")
+    else:
+        fields = _operand_groups(text)
+    out = [field.strip() for field in fields]
+    if not all(out):
+        raise ValueError("missing operand")
+    return out
+
+
+def _operand_groups(text: str) -> Iterator[str]:
     depth = start = 0
     for at, char in _unquoted(text):
         if char == "(":
@@ -667,14 +687,11 @@ def split_operands(text: str) -> list[str]:
             if depth < 0:
                 raise ValueError("unbalanced parenthesis")
         elif char == "," and depth == 0:
-            out.append(text[start:at].strip())
+            yield text[start:at]
             start = at + 1
     if depth:
         raise ValueError("unbalanced parenthesis")
-    out.append(text[start:].strip())
-    if not all(out):
-        raise ValueError("missing operand")
-    return out
+    yield text[start:]
 
 
 def _unescape(text: str) -> str:

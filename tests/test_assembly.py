@@ -2,6 +2,7 @@
 """Exercise the assembly API against the example dialect."""
 
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -74,8 +75,11 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(symbols["target"], (".text", entry))
         self.assertEqual(len(sections[0].data), 16)
         oscillating = "li t0, 0x100000000 * ((tail >> 2) & 1)\ntail:"
-        with self.assertRaisesRegex(dialect.AsmError, "did not settle"):
-            asm.Assembler(oscillating, isa=self.isa).assemble()
+        with self.assertRaisesRegex(dialect.AsmError, "did not settle") as error:
+            asm.Assembler(oscillating, "loop.s", isa=self.isa).assemble()
+        self.assertEqual(error.exception.source, "loop.s")
+        self.assertIsNone(error.exception.line)
+        self.assertEqual(str(error.exception), f"loop.s: {error.exception.detail}")
 
     def test_la_requires_a_representable_displacement_after_layout(self) -> None:
         # The two signed fields cover a range shifted down by half a page.
@@ -146,6 +150,30 @@ end:
             },
         )
 
+    def test_interleaved_sections_use_final_offsets_and_zero_fill(self) -> None:
+        source = """\
+_start: beq zero, zero, done
+.data
+.byte 1
+.space 3
+.word ., .
+.text
+.zero 4
+done: ret
+.data
+.ascii "end"
+.balign 8
+.space 2
+"""
+        unit = asm.Assembler(source, isa=self.isa, text_base=0x100, data_base=0x200)
+        (text, data), symbols, entry = unit.assemble()
+        self.assertEqual(entry, 0x100)
+        self.assertEqual(symbols["done"], (".text", 0x108))
+        self.assertEqual(text.data, struct.pack("<3I", 0x463, 0, 0x8067))
+        self.assertEqual(data.data, struct.pack("<3I", 1, 0x204, 0x208) + b"end" + bytes(3))
+        self.assertEqual([site.address for site in unit.sites], [0x100, 0x108])
+        self.assertEqual(unit.assemble(record_sites=False), ([text, data], symbols, entry))
+
     def test_source_map_is_optional_and_only_exposed_on_success(self) -> None:
         unit = asm.Assembler("nop\n.align 8\nret", isa=self.isa)
         expected = unit.assemble()
@@ -165,6 +193,34 @@ end:
         isa = dialect.Dialect({"add": self.isa.table["add"]})
         with self.assertRaisesRegex(dialect.AsmError, r"pad\.s:2: \.align: no instruction addi"):
             asm.Assembler(".word 0\n.align 4", "pad.s", isa=isa).assemble()
+
+    def test_structured_diagnostics_preserve_display_text(self) -> None:
+        # A composite name can itself look like a line reference.
+        name = "harness:10: part.s"
+        for line, detail in (
+            (".word 1,,2", "missing operand"),
+            (".space -1", "negative item size"),
+            ("beq t1, t2, missing", "no symbol missing"),
+            ("addi a0, a1, 2048", "addi: imm 2048 is outside [-2048, 2047]"),
+        ):
+            with self.subTest(line=line):
+                with self.assertRaises(dialect.AsmError) as failure:
+                    asm.Assembler(f"nop\n{line}", name, isa=self.isa).assemble()
+                error = failure.exception
+                self.assertEqual((error.source, error.line, error.detail), (name, 2, detail))
+                self.assertEqual(str(error), f"{name}:2: {detail}")
+        with self.assertRaises(dialect.AsmError) as failure:
+            self.isa.encode("missing", [], 0)
+        error = failure.exception
+        self.assertEqual(
+            (error.source, error.line, error.detail), (None, None, "no instruction missing")
+        )
+        self.assertEqual(str(error), error.detail)
+
+    def test_operand_syntax_checked_before_sizing_later_items(self) -> None:
+        unit = asm.Assembler("addi a0, x99, 1\n.space 100", "bad.s", isa=self.isa, section_limit=8)
+        with self.assertRaisesRegex(dialect.AsmError, r"bad\.s:1: no register x99"):
+            unit.assemble()
 
     def test_diagnostics_identify_source_line(self) -> None:
         for line, reason in (
@@ -214,6 +270,16 @@ end:
         sections, _, _ = asm.Assembler(source, isa=self.isa).assemble()
         self.assertEqual(sections[1].data, 'a",#()//\0é\0,('.encode() + bytes([12, 15, 2]))
 
+    def test_operand_and_comment_delimiters(self) -> None:
+        for comment in (" # text // more", " // text # more", " # unmatched '"):
+            self.assertEqual(asm.without_comment("ret" + comment), "ret ")
+        self.assertEqual(asm.without_comment("li x1, 8 / 2"), "li x1, 8 / 2")
+        self.assertEqual(asm.split_operands(" a0,\tt0, -1 "), ["a0", "t0", "-1"])
+        self.assertEqual(asm.split_operands("a, (b, c), d"), ["a", "(b, c)", "d"])
+        for text in (",a", "a, ", "a,,b", "a, (b), "):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "missing operand"):
+                asm.split_operands(text)
+
     def test_invalid_placement_and_limits(self) -> None:
         for limit in (0, -1, True):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "section limit"):
@@ -223,6 +289,8 @@ end:
                 asm.Assembler("nop", isa=self.isa, text_base=base)
         with self.assertRaisesRegex(dialect.AsmError, "64-bit address"):
             asm.Assembler("nop", isa=self.isa, text_base=(1 << 64) - 3).assemble()
+        with self.assertRaisesRegex(dialect.AsmError, r"huge\.s:2: section exceeds the host"):
+            asm.Assembler(f".byte 0\n.space {sys.maxsize}", "huge.s", isa=self.isa).assemble()
 
     def test_resource_bounds(self) -> None:
         sections, _, _ = asm.Assembler(
