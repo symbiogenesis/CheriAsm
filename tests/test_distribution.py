@@ -8,6 +8,7 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import override
 
 from cheriasm import asm, dialect, image, pin
 from scripts import sync
@@ -17,6 +18,7 @@ TABLE = ROOT / "examples" / "dialect-table.json"
 
 
 class DistributionTests(unittest.TestCase):
+    @override
     def setUp(self) -> None:
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -39,43 +41,111 @@ class DistributionTests(unittest.TestCase):
         path = self.directory / "bad.json"
         row = json.loads(TABLE.read_bytes())["rows"]["add"]
         for field, value in (
-            ("word", 1 << 32), ("mask", 0), ("mask", 0xFFFFFFFF),
-            ("signature", ["reg"]), ("requires", [["ne", "missing", [0]]]),
+            ("word", 1 << 32),
+            ("mask", 0),
+            ("mask", 0xFFFFFFFF),
+            ("signature", ["reg"]),
+            ("requires", [["ne", "missing", [0]]]),
             ("requires", [["unknown", "rd", [0]]]),
             ("slots", [dict(row["slots"][0], align=3), *row["slots"][1:]]),
         ):
             with self.subTest(field=field, value=value):
-                raw = {"header": {"version": 1, "admitted": 1}, "rows": {"add": {**row, field: value}}}
+                raw = {
+                    "header": {"version": 1, "admitted": 1},
+                    "rows": {"add": {**row, field: value}},
+                }
                 path.write_text(json.dumps(raw), encoding="utf-8")
                 with self.assertRaisesRegex(ValueError, "invalid instruction add"):
                     dialect.load(path)
-        for invalid in ('{"header":{"version":1,"version":2}}',
-                        '{"header":{"version":2},"rows":{}}',
-                        '{"header":{"version":1,"admitted":1},"rows":{"fence":{}}}',
-                        '{"header":{"version":1,"admitted":1},"rows":{}}'):
+        for invalid in (
+            '{"header":{"version":1,"version":2}}',
+            '{"header":{"version":2},"rows":{}}',
+            '{"header":{"version":1,"admitted":1},"rows":{"fence":{}}}',
+            '{"header":{"version":1,"admitted":1},"rows":{}}',
+        ):
             path.write_text(invalid, encoding="utf-8")
             with self.assertRaises(ValueError):
                 dialect.load(path)
 
     def test_source_exports_and_quoted_comments(self) -> None:
-        unit = asm.Assembler('.globl a, b # c\n.global\td // e\n.data\na: .asciz "a,#//b" # c',
-                             isa=dialect.load(TABLE))
+        unit = asm.Assembler(
+            '.globl a, b # c\n.global\td // e\n.data\na: .asciz "a,#//b" # c',
+            isa=dialect.load(TABLE),
+        )
         self.assertEqual(unit.global_symbols, {"a", "b", "d"})
         self.assertEqual(unit.assemble()[0][1].data, b"a,#//b\0")
 
     def test_cli_writes_only_on_success(self) -> None:
         output = self.directory / "test.elf"
-        command = [sys.executable, "-B", "-m", "cheriasm", "examples/copy.s",
-                   "--table", str(TABLE), "-o", str(output)]
+        command = [
+            sys.executable,
+            "-B",
+            "-m",
+            "cheriasm",
+            "examples/copy.s",
+            "--table",
+            str(TABLE),
+            "-o",
+            str(output),
+        ]
         subprocess.run(command, cwd=ROOT, check=True)
         contents = output.read_bytes()
         loads = image.read_fixed_loads(contents)
         self.assertEqual(loads.segments[1].data, b"CheriAsm\0")
-        failed = subprocess.run([*command, "--section-limit", "4"], cwd=ROOT,
-                                text=True, capture_output=True, check=False)
+        failed = subprocess.run(
+            [*command, "--section-limit", "4"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
         self.assertEqual(failed.returncode, 2)
         self.assertIn("bounded section size", failed.stderr)
         self.assertEqual(output.read_bytes(), contents)
+
+    def test_sync_cli_rejects_short_revision_before_writing(self) -> None:
+        failed = subprocess.run(
+            [sys.executable, "scripts/sync.py", str(self.directory), "--revision", "abc1234"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn("full Git commit ID", failed.stderr)
+        self.assertNotIn("Traceback", failed.stderr)
+        self.assertFalse(any(self.directory.iterdir()))
+
+    def test_offline_pin_requires_complete_unambiguous_inventory(self) -> None:
+        package = self.directory / "cheriasm"
+        package.mkdir()
+        manifest = self.directory / "cheriasm-pin.json"
+        revision = "a" * 40
+        files: dict[str, str] = {}
+        for name in ("__init__.py", "asm.py", "dialect.py", "image.py", "pin.py", "py.typed"):
+            (package / name).touch()
+            files[name] = hashlib.sha256(b"").hexdigest()
+        data = {"repository": pin.REPOSITORY, "revision": revision, "files": files}
+        text = json.dumps(data)
+        manifest.write_text(text, encoding="utf-8")
+        self.assertEqual(pin.verify(self.directory), revision)
+
+        (package / "py.typed").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "package differs"):
+            pin.verify(self.directory)
+        (package / "py.typed").write_bytes(b"")
+        for key in ("revision", "asm.py"):
+            with self.subTest(key=key):
+                duplicate = text.replace(f'"{key}":', f'"{key}": "other", "{key}":')
+                manifest.write_text(duplicate, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "duplicate key"):
+                    pin.verify(self.directory)
+
+        (package / "asm.py").unlink()
+        del files["asm.py"]
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "package differs"):
+            pin.verify(self.directory)
 
     @unittest.skipUnless((ROOT / ".git").exists(), "requires a Git checkout")
     def test_snapshot_checks_membership_and_git_blobs(self) -> None:
