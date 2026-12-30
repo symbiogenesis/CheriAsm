@@ -74,9 +74,26 @@ table. Missing HoldFast support or a mismatch fails the command. Both
 encoders share the table and assembler, so agreement leaves the table and
 machine semantics unchecked.
 
-To assemble with HoldFast from a development checkout, pass the returned
-dialect to the existing assembler. The wheel and offline snapshots omit
-the development adapter.
+### Assemble an ELF with HoldFast
+
+Use the [checkout command](scripts/assemble_holdfast.py) to assemble your
+own source and table. It accepts the same source, table, output and
+`--section-limit` arguments as `cheriasm` and requires `--holdfast-root`.
+
+```console
+uv run --locked --python 3.15.3 python -B scripts/assemble_holdfast.py examples/copy.s --table examples/dialect-table.json -o copy.elf --holdfast-root ../HoldFast
+```
+
+The command uses the evaluated encoder by default. On Linux or in WSL,
+add `--prove` for a [proof replay](#replay-the-operand-proofs) before
+assembly, or `--native` to select the [compiled encoder](#compare-native-packing).
+Select one at a time. The proofs cover only the pure translation.
+Failure to load the requested encoder stops assembly. Use
+`scripts/check_holdfast.py` separately for comparisons with Python.
+
+For a Python caller in a development checkout, pass the returned dialect
+to the existing assembler. The wheel and offline snapshots omit the
+development adapter.
 
 ```python
 from pathlib import Path
