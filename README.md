@@ -3,7 +3,8 @@
 CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
-segments. The implementation uses the Python standard library.
+segments. HoldFast defines operand packing and the `li` and `la` plans.
+The Python host runs their generated bindings with the standard library.
 
 ## Try it
 
@@ -46,22 +47,48 @@ Ruff checks annotations, imports, API usage and common correctness issues.
 Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
 Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml).
 
-## HoldFast operand packing
+## HoldFast instruction planning and operand packing
 
-The optional [HoldFast encoder](scripts/encoding.hf) checks alignment and
-signed or unsigned range, converts negative operands to two's complement
-and inserts each bit slice into the instruction word. Python still loads
-and validates the table, checks guards, resolves PC-relative operands and
-passes the slot geometry to HoldFast. The CLI and pinned package use the
-standard-library Python encoder by default.
+The CLI, wheel and pinned packages use the same
+[generated host bindings](src/cheriasm/_encoding.py). A cold checkout
+needs only Python. The [encoder](scripts/encoding.hf) checks alignment
+and signed or unsigned range, converts negative operands to two's
+complement and inserts disjoint fields. Reversing the source and
+destination units reads back fields for guard checks.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/a16705d9bdc6b65fe7b5f6cc78e80e6c4aa28b6a)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/a16705d9bdc6b65fe7b5f6cc78e80e6c4aa28b6a/tools/README.md#native-tooling).
+The [immediate planner](scripts/immediate.hf) chooses the instruction
+sequence. For `li` it rounds signed low fields, folds trailing zeroes
+into each shift, skips zero addends and stops at a signed 32-bit base.
+Three reductions suffice for any 64-bit value. For `la` it checks the
+signed high and low displacement window before emitting the two parts.
+The adapter unpacks each 23-bit record into an opcode and its operands.
+It caches immutable `li` plans and computes slot geometry on first use.
+
+The host still parses tables and assembly, applies operand guards,
+resolves symbols and PC-relative targets, iterates layout and writes
+ELF files. Python also supplies package imports, the CLI, build tools
+and tests. The pure compiler supports natural numbers and Booleans.
+A standalone port also needs host interfaces for text, files and
+processes and replacements for both consumers' Python imports.
+
+### Regenerate or compare the bindings
+
+Edit the two HoldFast sources. The [generator](scripts/generate_holdfast.py)
+checks each module with HoldFast's `check_source` and passes the result
+to `toolchain.pure_host.emit`. It records the source digests in the
+generated module. Commit the regenerated module with the sources.
+Consumers verify the module through the same inventory as the rest
+of the package.
+
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/2645cd3cb732c54ca25a63a013f1cd805fb4be3b)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/2645cd3cb732c54ca25a63a013f1cd805fb4be3b/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
-From a CheriAsm checkout next to HoldFast, run
+From a CheriAsm checkout next to HoldFast, run the first command
+without `--check` to regenerate. Both commands below are read-only.
 
 ```console
+uv run --locked --python 3.15.3 python -B scripts/generate_holdfast.py --holdfast-root ../HoldFast --check
 uv run --locked --python 3.15.3 python -B scripts/check_holdfast.py --holdfast-root ../HoldFast
 ```
 
@@ -74,7 +101,7 @@ table. Missing HoldFast support or a mismatch fails the command. Both
 encoders share the table and assembler, so agreement leaves the table and
 machine semantics unchecked.
 
-### Assemble an ELF with HoldFast
+### Assemble an ELF with the evaluator or native encoder
 
 Use the [checkout command](scripts/assemble_holdfast.py) to assemble your
 own source and table. It accepts the same source, table, output and
@@ -84,12 +111,13 @@ own source and table. It accepts the same source, table, output and
 uv run --locked --python 3.15.3 python -B scripts/assemble_holdfast.py examples/copy.s --table examples/dialect-table.json -o copy.elf --holdfast-root ../HoldFast
 ```
 
-The command uses the evaluated encoder by default. On Linux or in WSL,
+The command evaluates the two HoldFast modules directly by default. On Linux or in WSL,
 add `--prove` for a [proof replay](#replay-the-operand-proofs) before
 assembly, or `--native` to select the [compiled encoder](#compare-native-packing).
-Select one at a time. The proofs cover only the pure translation.
+Select one at a time. The proofs cover only the pure packing translation.
+Native mode keeps the generated immediate planner.
 Failure to load the requested encoder stops assembly. Use
-`scripts/check_holdfast.py` separately for comparisons with Python.
+`scripts/check_holdfast.py` separately for comparisons with the generated bindings.
 
 For a Python caller in a development checkout, pass the returned dialect
 to the existing assembler. The wheel and offline snapshots omit the
@@ -149,7 +177,7 @@ python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --native --prov
 ```
 
 `--native` adds the [bounded HoldFast encoder](scripts/bounded.hf) to the
-Python and pure HoldFast comparisons. It lowers the `u64` functions to C,
+generated binding and evaluator comparisons. It lowers the `u64` functions to C,
 compiles them with [two exported functions](scripts/encoding_abi.c), and
 loads the library through `ctypes`. The temporary directory is removed
 after loading. The adapter rejects arguments outside the unsigned 64-bit
@@ -166,7 +194,7 @@ calling convention outside the proofs.
 
 ### Qualify operand packing against both consumer tables
 
-Use trusted local [FreeHold](https://github.com/symbiogenesis/FreeHold/tree/525b14350cb4685059db6ece48d818fd2a310a0b)
+Use trusted local [FreeHold](https://github.com/symbiogenesis/FreeHold/tree/f9c3bc128c582def379ec8912f04f56a49ece950)
 and HoldFast checkouts with the Linux or WSL prerequisites above. From CheriAsm run
 
 ```console
@@ -182,11 +210,20 @@ bundled example table.
 
 The command performs the fresh [proof replay](#replay-the-operand-proofs)
 and [native build](#compare-native-packing). On each table it compares
-Python, evaluated HoldFast and compiled HoldFast. It exercises every row
+the generated bindings, direct evaluator and compiled packing functions.
+It checks the generated module byte for byte. It exercises every row
 and varies one slot at a time, covering individual encoded bits, bounds,
-misalignment and explicit guard values. It reads back each accepted word
-bit by bit against the table and compares complete ELF bytes and executable
-entries for [copy.s](examples/copy.s) and [packing.s](examples/packing.s).
+misalignment and explicit guard values. Refusal diagnostics must match.
+It reads back each accepted word bit by bit against the table and compares
+complete ELF bytes and executable entries for [copy.s](examples/copy.s), [packing.s](examples/packing.s)
+and [immediate.s](examples/immediate.s).
+
+A separate check replays `li` register arithmetic, reconstructs `la`
+displacements and compares the plans with the direct evaluator. The
+`li` sequence digest and the three complete ELF digests were captured
+with [the previous encoder](https://github.com/symbiogenesis/CheriAsm/tree/a7f56bf21582e847b714aa0778b107a7f7bd40a9).
+These fixed comparisons detect shared changes in instruction choice,
+layout or output bytes. Review intended changes before refreshing them.
 
 Two mandatory controls change source snapshots in memory. A stricter
 negative bound must reject the legal minimum and fail the existing Rocq
@@ -194,12 +231,14 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes JSON with the input, translation, native artifact
-and ELF digests, proof names, coverage and control results. Capture stdout
+A successful run writes `cheriasm-packing/2` JSON with the input,
+translation, native artifact and ELF digests, proof names, coverage
+and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host
 tools. The field sweep samples combinations of operands. All three paths
 share table parsing, guard and PC handling, the assembler and ELF writer.
-Native equivalence and execution under Sail remain outside the proofs.
+The host emitter, immediate plans, native equivalence and execution under
+Sail remain outside the proofs.
 
 ## GitFanout
 

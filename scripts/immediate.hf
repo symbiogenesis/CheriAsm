@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+module Immediate;
+
+// The lowest 23 bits describe the next instruction. A three-bit opcode
+// selects its form. The remaining 20 bits carry the immediate biased by
+// 2^19. Append in reverse execution order so the host can pop from the low end.
+public Nat Push(Nat tail, Nat opcode, Nat biased) => tail * 8_388_608 + biased * 8 + opcode;
+
+// Shift the low signed 12 bits from a biased 12-bit to a biased 20-bit field.
+public Nat Low(Nat rounded) => rounded % 4_096 + 522_240;
+
+// la always emits auipcc then cincoffsetimm. Shift the signed window by
+// 2^31 + 2^11, including the carry from rounding the high part.
+public Nat Pair(Nat adjusted) => Push(Push(0, 7, Low(adjusted)), 6, adjusted / 4_096);
+
+public Nat Address(bool negative, Nat magnitude)
+{
+    if (negative)
+    {
+        if (magnitude <= 2_147_485_696)
+        {
+            return Pair(2_147_485_696 - magnitude);
+        }
+        else
+        {
+            return 0;
+        }
+    }
+    else
+    {
+        if (magnitude < 2_147_481_600)
+        {
+            return Pair(2_147_485_696 + magnitude);
+        }
+        else
+        {
+            return 0;
+        }
+    }
+}
+
+// The low six bits track the total shift including the low 12 bits.
+// The remaining bits track the factor to divide out of the rounded high part.
+public Nat Strip(Nat high, Nat state, Nat factor, Nat count)
+{
+    let unit = state / 64 * factor;
+    if (unit != 0 && high % unit == 0)
+    {
+        return unit * 64 + state % 64 + count;
+    }
+    else
+    {
+        return state;
+    }
+}
+
+// Find all trailing zeroes in a nonzero 52-bit high part, including long
+// runs across multiple 12-bit chunks. Start with factor 1 and shift 12.
+public Nat Zeros(Nat high)
+{
+    let a = Strip(high, 76, 4_294_967_296, 32);
+    let b = Strip(high, a, 65_536, 16);
+    let c = Strip(high, b, 256, 8);
+    let d = Strip(high, c, 16, 4);
+    let e = Strip(high, d, 4, 2);
+    return Strip(high, e, 2, 1);
+}
+
+// Extend the reduced signed field back to a 64-bit bit pattern.
+public Nat Extend(Nat high, Nat unit)
+{
+    if (unit == 0)
+    {
+        return 0;
+    }
+    else
+    {
+        if (high >= 2_251_799_813_685_248)
+        {
+            let fill = Nat.SaturatingSub(18_446_744_073_709_551_616, 4_503_599_627_370_496 / unit);
+            return high / unit + fill;
+        }
+        else
+        {
+            return high / unit;
+        }
+    }
+}
+
+public Nat Shift(Nat tail, Nat rounded, Nat count)
+{
+    if (rounded % 4_096 == 2_048)
+    {
+        return Push(tail, 4, count + 524_288);
+    }
+    else
+    {
+        let add = Push(tail, 5, Low(rounded));
+        return Push(add, 4, count + 524_288);
+    }
+}
+
+// Keep the suffix above the remaining 64-bit constant. Once the constant
+// fits signed 32 bits, further steps leave the entire plan unchanged.
+public Nat Step(Nat state)
+{
+    let bits = state % 18_446_744_073_709_551_616;
+    if (bits < 2_147_483_648 || bits >= 18_446_744_071_562_067_968)
+    {
+        return state;
+    }
+    else
+    {
+        let rounded = (bits + 2_048) % 18_446_744_073_709_551_616;
+        let high = rounded / 4_096;
+        let shift = Zeros(high);
+        let rest = Extend(high, shift / 64);
+        let tail = Shift(state / 18_446_744_073_709_551_616, rounded, shift % 64);
+        return tail * 18_446_744_073_709_551_616 + rest;
+    }
+}
+
+// At most three reductions suffice because each removes at least 12 bits.
+// Use addiw from zero without lui when possible. Omit a zero addend after lui.
+public Nat Load(Nat bits)
+{
+    let state = Step(Step(Step(bits)));
+    let tail = state / 18_446_744_073_709_551_616;
+    let rounded = state % 18_446_744_073_709_551_616 + 2_048;
+    let high = (rounded / 4_096) % 1_048_576;
+    let biased = (high + 524_288) % 1_048_576;
+    if (high == 0)
+    {
+        return Push(tail, 2, Low(rounded));
+    }
+    else
+    {
+        if (rounded % 4_096 == 2_048)
+        {
+            return Push(tail, 1, biased);
+        }
+        else
+        {
+            return Push(Push(tail, 3, Low(rounded)), 1, biased);
+        }
+    }
+}

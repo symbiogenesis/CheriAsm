@@ -2,13 +2,16 @@
 """Bounded qualification for the three CheriAsm packing paths."""
 
 import hashlib
+import json
 import platform
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from cheriasm import asm, dialect, image
+from cheriasm import _encoding, asm, dialect, image
 from scripts import check_holdfast as hf
+from scripts import generate_holdfast as generate
 
 # Updating a table requires reviewing its changed rows and guard conventions.
 TABLES = {
@@ -17,9 +20,87 @@ TABLES = {
 }
 PC = 0x8000_18E0
 
+# Frozen before migration with CheriAsm a7f56bf21582e847b714aa0778b107a7f7bd40a9.
+PLAN_DIGEST = "a359b551b00987bb8a6fde12ab302995e909710fc8a27997ad2e8eadbe316c8e"
+ELF_DIGESTS = {
+    "copy.s": "79a0d055b62e27aafe1835423be452c2ec968eafafa7cec57ba3b083c995fc59",
+    "packing.s": "fdb53c35a10d85d23aaa847d44de8de618c916bd1873bcb70d630207938bf6c5",
+    "immediate.s": "ce969d1911039214a61f5e878f9b63e20a7219580bd160c4cc81fa86e4f330d8",
+}
+
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _immediates() -> list[int]:
+    # Each carry transition, the longest runs of zeroes and dense nonzero chunks.
+    values = {
+        (sign * (1 << bit)) + delta
+        for bit in range(65)
+        for sign in (-1, 1)
+        for delta in (-2049, -2048, -1, 0, 1, 2047, 2048)
+    }
+    values.update((1 << 256, -(1 << 201) + 2048))
+    values.update(int.from_bytes(hashlib.sha256(str(i).encode()).digest()[:8]) for i in range(512))
+    return sorted(values)
+
+
+def _replay(steps: list[asm.Instr]) -> int:
+    """Interpret just the register arithmetic emitted by li, independently of splitting."""
+    reg: int | None = None
+    for opcode, operands in steps:
+        match opcode, operands:
+            case "lui", [7, high] if -(1 << 19) <= high < 1 << 19:
+                reg = high * 4096
+            case "addiw", [7, src, low] if src in (0, 7) and -2048 <= low < 2048:
+                base = 0 if not src else reg
+                if base is None:
+                    raise ValueError("uninitialized addiw source")
+                reg = (base + low + 2**31) % 2**32 - 2**31
+            case "slli", [7, 7, shift] if reg is not None and 12 <= shift < 64:
+                reg <<= shift
+            case "addi", [7, 7, low] if reg is not None and -2048 <= low < 2048:
+                reg += low
+            case _:
+                raise ValueError(f"invalid instruction in li plan: {opcode} {operands}")
+    if reg is None:
+        raise ValueError("empty li plan")
+    return reg % 2**64
+
+
+def _check_immediates(call: Callable[..., int] | None = None) -> dict[str, int | str]:
+    plans = []
+    for value in _immediates():
+        steps: list[asm.Instr] = []
+        asm.materialize_immediate(7, value, steps)
+        if _replay(steps) != value % 2**64:
+            raise ValueError(f"li does not materialize {value}")
+        if call is not None and steps != list(asm._instructions(7, call("Load", value % 2**64))):
+            raise ValueError(f"li evaluator mismatch for {value}")
+        plans.append(steps)
+    digest = _digest(json.dumps(plans, separators=(",", ":")).encode())
+    if digest != PLAN_DIGEST:
+        raise ValueError("li instruction sequences changed")
+
+    lower, stop = -(1 << 31) - 2048, (1 << 31) - 2048
+    deltas = (lower - 1, lower, -2049, -2048, -1, 0, 2047, 2048, stop - 1, stop)
+    for delta in deltas:
+        args = delta < 0, abs(delta)
+        plan = _encoding.Address(*args)
+        if call is not None and plan != call("Address", *args):
+            raise ValueError(f"la evaluator mismatch for {delta}")
+        if bool(plan) != (lower <= delta < stop):
+            raise ValueError(f"unexpected la decision for {delta}")
+        if plan:
+            match list(asm._instructions(7, plan)):
+                case [("auipcc", [7, high]), ("cincoffsetimm", [7, 7, low])] if (
+                    -2048 <= low < 2048 and high * 4096 + low == delta
+                ):
+                    continue
+                case _:
+                    raise ValueError(f"invalid la plan for {delta}")
+    return {"li": len(plans), "la": len(deltas), "li_sha256": digest}
 
 
 def _load(name: str, data: bytes) -> dialect.Dialect:
@@ -86,16 +167,16 @@ def _sweep(
                 )
                 operands = baseline.copy()
                 operands[index] = value + PC if slot.kind == "sym" else value
-                words: list[int | None] = []
+                words: list[int | str] = []
                 for isa in (reference, pure, native):
                     try:
                         words.append(isa.encode(name, operands, PC))
-                    except dialect.AsmError:
-                        words.append(None)
+                    except dialect.AsmError as error:
+                        words.append(error.detail)
                 word = words[0]
-                if len(set(words)) != 1 or (word is not None) != permitted:
+                if len(set(words)) != 1 or isinstance(word, int) != permitted:
                     raise ValueError(f"{name} {operands}: permitted={permitted}, got {words}")
-                if word is None:
+                if isinstance(word, str):
                     refused += 1
                 else:
                     _read_back(row, word, operands)
@@ -169,8 +250,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     paths = {
         "FreeHold": freehold / table_path,
         "HoldFast": root / table_path,
-        "copy.s": hf.EXAMPLES / "copy.s",
-        "packing.s": hf.EXAMPLES / "packing.s",
+        **{name: hf.EXAMPLES / name for name in ELF_DIGESTS},
+        "_encoding.py": Path(_encoding.__file__),
         "asm.py": Path(asm.__file__),
         "dialect.py": Path(dialect.__file__),
         "image.py": Path(image.__file__),
@@ -178,6 +259,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             f"toolchain/{name}": root / "tools/toolchain" / name
             for name in (
                 "__init__.py",
+                "pure_host.py",
                 "sync_lowering.py",
                 "rocq_cache.py",
                 "solver_ledger.py",
@@ -186,7 +268,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         **{
             name: hf.SCRIPTS / name
             for name in (
-                "encoding.hf",
+                *generate.SOURCES,
+                "generate_holdfast.py",
                 "EncodingProofs.v",
                 "bounded.hf",
                 "encoding_abi.c",
@@ -197,8 +280,12 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     }
     data = {name: path.read_bytes() for name, path in paths.items()}
     tables = {name: _load(name, data[name]) for name in ("FreeHold", "HoldFast")}
+    generate.check(root, data, data["_encoding.py"])
     first = tables["FreeHold"]
-    pure, gallina = hf._prepare_pure(first, root, data["encoding.hf"])
+    pure, gallina = hf._prepare_pure(
+        first, root, data["encoding.hf"], immediate=data["immediate.hf"]
+    )
+    plans = _check_immediates(pure.plan)
     hf._prove(gallina, data["EncodingProofs.v"])
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
     results = {}
@@ -208,8 +295,10 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         count = hf.check(table, evaluated, data["copy.s"].decode(), native=compiled)
         sweep = _sweep(table, evaluated, compiled)
         images = {}
-        for program in ("copy.s", "packing.s"):
+        for program, expected in ELF_DIGESTS.items():
             images[program] = _check_elf(table, evaluated, compiled, data[program].decode())
+            if images[program] != expected:
+                raise ValueError(f"{name} {program} changed from the reviewed ELF")
         results[name] = {
             "rows": len(table.table),
             "comparison_cases": count,
@@ -221,7 +310,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/1",
+        "schema": "cheriasm-packing/2",
+        "immediate_plans": plans,
         "accepted": True,
         "python": platform.python_version(),
         "machine": platform.machine(),

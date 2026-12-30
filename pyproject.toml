@@ -59,6 +59,8 @@ select = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# Preserve the checked host emitter's exact spelling and layout.
+"src/cheriasm/_encoding.py" = ["E501", "RET505", "UP034"]
 # These commands use argument lists with known executables and no shell.
 "scripts/sync.py" = ["S603"]
 "scripts/check_holdfast.py" = ["S603"]

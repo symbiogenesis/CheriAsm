@@ -722,41 +722,36 @@ def _string(text: str, line: int, asm: Assembler) -> bytes:
 type PseudoInstructionExpander = Callable[[Assembler, AssemblyItem, int], list[Instr]]
 
 
-def _sign_extend_low_12_bits(value: int) -> int:
-    return ((value & 0xFFF) ^ 0x800) - 0x800
+# Decode the fixed-size instruction records from the HoldFast planner.
+_FORMS: Final = ("", "lui", "addiw", "addiw", "slli", "addi", "auipcc", "cincoffsetimm")
+
+
+def _instructions(rd: int, plan: int) -> Iterator[Instr]:
+    if not 0 < plan < 1 << (8 * 23):
+        raise ValueError("invalid HoldFast instruction plan")
+    while plan:
+        plan, record = divmod(plan, 1 << 23)
+        biased, tag = divmod(record, 8)
+        immediate = biased - (1 << 19)
+        if not tag:
+            raise ValueError("invalid HoldFast instruction tag")
+        if tag in (1, 6):
+            yield _FORMS[tag], [rd, immediate]
+        else:
+            yield _FORMS[tag], [rd, 0 if tag == 2 else rd, immediate]
 
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
-    """Append a `lui`/`addiw`/`slli`/`addi` sequence materializing 64-bit `value` into `rd`."""
-    value = ((value & MASK64) ^ (1 << 63)) - (1 << 63)  # to signed 64
-    if -(1 << 31) <= value < (1 << 31):
-        hi20 = ((value + 0x800) >> 12) & 0xFFFFF
-        lo12 = _sign_extend_low_12_bits(value)
-        if hi20:
-            # The model expects a signed 20-bit immediate for lui.
-            out.append(("lui", [rd, hi20 - (1 << 20) if hi20 >> 19 else hi20]))
-        if lo12 or not hi20:
-            out.append(("addiw", [rd, rd if hi20 else 0, lo12]))
-        return
-    lo12 = _sign_extend_low_12_bits(value)
-    high = ((value + 0x800) & MASK64) >> 12
-    trailing = (high & -high).bit_length() - 1
-    shift = 12 + trailing
-    high >>= trailing
-    high = (high ^ (1 << (63 - shift))) - (1 << (63 - shift))  # sign-extend
-    materialize_immediate(rd, high, out)
-    out.append(("slli", [rd, rd, shift]))
-    if lo12:
-        out.append(("addi", [rd, rd, lo12]))
+    """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
+    out.extend(_instructions(rd, dialect._load_plan(value & MASK64)))
 
 
 def _expand_li(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     if len(item.args) != 2:
         raise asm._error(item.line, "li takes a register and a value")
     rd = asm._register(item.args[0], item)
-    out: list[Instr] = []
-    materialize_immediate(rd, asm._eval(item.args[1], item, pc), out)
-    return out
+    bits = asm._eval(item.args[1], item, pc) & MASK64
+    return list(_instructions(rd, asm.isa._load_plan(bits)))
 
 
 def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
@@ -765,12 +760,13 @@ def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
         raise asm._error(item.line, "la takes a register and a symbol")
     cd = asm._register(item.args[0], item)
     delta = asm._eval(item.args[1], item, pc) - pc
-    hi20 = (delta + 0x800) >> 12
-    # A forward label can be zero during layout. Check the settled displacement
-    # before encoding to avoid silently dropping high address bits.
-    if asm.strict and not -(1 << 19) <= hi20 < 1 << 19:
-        raise asm._error(item.line, "la target outside PC-relative range")
-    return [("auipcc", [cd, hi20]), ("cincoffsetimm", [cd, cd, _sign_extend_low_12_bits(delta)])]
+    plan = asm.isa._address_plan(delta)
+    if not plan:
+        if asm.strict:
+            raise asm._error(item.line, "la target outside PC-relative range")
+        # A forward target can still be zero. Only the size matters during layout.
+        plan = asm.isa._address_plan(0)
+    return list(_instructions(cd, plan))
 
 
 def _require_operand_count(asm: Assembler, item: AssemblyItem, count: int) -> None:
