@@ -121,6 +121,32 @@ field geometry for each insertion. They leave the HoldFast translator and
 evaluator, Python adapter, instruction table and target execution outside
 the proof.
 
+### Compare native packing
+
+Use an LP64 Linux host or WSL with a trusted C11 compiler named `cc` on
+`PATH`, HoldFast's Python environment and its native parser. From CheriAsm,
+run both checks together with
+
+```console
+python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --native --prove
+```
+
+`--native` adds the [bounded HoldFast encoder](scripts/bounded.hf) to the
+Python and pure HoldFast comparisons. It lowers the `u64` functions to C,
+compiles them with [two exported functions](scripts/encoding_abi.c), and
+loads the library through `ctypes`. The temporary directory is removed
+after loading. The adapter rejects arguments outside the unsigned 64-bit
+range before conversion, so an oversized magnitude cannot wrap into a
+legal immediate. The comparison checks these refusals, instruction words
+and complete ELF bytes across all three paths.
+
+To use the compiled encoder directly, import `with_native` from
+`scripts.check_holdfast` and substitute `with_native(table, Path("../HoldFast"))`
+in the assembly example above. This is a host build. The native checks
+supply differential evidence only. `--prove` still covers the pure
+translation, leaving the bounded specialization, lowering, C compiler and
+calling convention outside the proofs.
+
 ## GitFanout
 
 Run [GitFanout](https://github.com/symbiogenesis/GitFanout) with Git 2.53 or

@@ -15,6 +15,16 @@ class HoldFastTests(unittest.TestCase):
         with TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, "missing HoldFast"):
             check_holdfast.with_holdfast(dialect.Dialect({}), Path(root))
 
+    def test_native_argument_conversion_rejects_wrapping(self) -> None:
+        check_holdfast._check_abi("Fit", (32, 1, False, False, 2**64 - 1))
+        for value in (-1, 2**64, 2**64 + 1, 2**128, False):
+            with self.subTest(value=value), self.assertRaisesRegex(dialect.AsmError, "u64"):
+                check_holdfast._check_abi("Fit", (32, 1, False, False, value))
+            with self.subTest(value=value), self.assertRaisesRegex(dialect.AsmError, "u64"):
+                check_holdfast._check_abi("Insert", (0, value, 1, 32, 128))
+        with self.assertRaisesRegex(ValueError, "Boolean"):
+            check_holdfast._check_abi("Fit", (32, 1, 1, False, 0))
+
     def test_split_jump_fields_detect_a_permuted_immediate(self) -> None:
         reference = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")
         row = reference.table["cjal"]
@@ -25,6 +35,8 @@ class HoldFastTests(unittest.TestCase):
         candidate = dialect.Dialect({**reference.table, "cjal": replace(row, slots=(rd, changed))})
         with self.assertRaisesRegex(ValueError, "cjal"):
             check_holdfast.check(reference, candidate, "ret")
+        with self.assertRaisesRegex(ValueError, "cjal"):
+            check_holdfast.check(reference, reference, "ret", native=candidate)
 
     def test_comparison_detects_changed_words_and_refusals(self) -> None:
         reference = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")

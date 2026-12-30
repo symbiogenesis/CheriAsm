@@ -61,4 +61,5 @@ select = [
 [tool.ruff.lint.per-file-ignores]
 # These commands use argument lists with known executables and no shell.
 "scripts/sync.py" = ["S603"]
+"scripts/check_holdfast.py" = ["S603"]
 "tests/test_distribution.py" = ["S603"]

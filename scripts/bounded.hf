@@ -1,0 +1,51 @@
+// SPDX-License-Identifier: Apache-2.0
+module BoundedEncoding;
+
+// The host passes a sign and an unsigned magnitude without truncation.
+// The slot span is at most 2^32 and doubles as the refusal sentinel.
+public u64 Fit(u64 span, u64 alignment, bool isSigned, bool negative, u64 magnitude)
+{
+    if (alignment != 0 && magnitude % alignment == 0)
+    {
+        if (negative)
+        {
+            if (isSigned && magnitude <= span / 2u64)
+            {
+                return span.SaturatingSub(magnitude);
+            }
+            else
+            {
+                return span;
+            }
+        }
+        else
+        {
+            if (magnitude < span && (!isSigned || magnitude < span / 2u64))
+            {
+                return magnitude;
+            }
+            else
+            {
+                return span;
+            }
+        }
+    }
+    else
+    {
+        return span;
+    }
+}
+
+// A validated row assigns only empty destination fields within a 32-bit word.
+public u64 Insert(u64 word, u64 value, u64 sourceUnit, u64 radix, u64 wordUnit)
+{
+    if (sourceUnit != 0 && radix != 0 && wordUnit != 0 && (word / wordUnit) % radix == 0)
+    {
+        let field = (value / sourceUnit) % radix;
+        return word.SaturatingAdd(field.SaturatingMul(wordUnit));
+    }
+    else
+    {
+        return 4_294_967_296u64;
+    }
+}
