@@ -1,0 +1,52 @@
+// SPDX-License-Identifier: Apache-2.0
+module Encoding;
+
+// A slot has span = 2^width and an alignment dividing that span.
+// Return span on refusal, otherwise the unsigned bit pattern in [0, span).
+public Nat Fit(Nat span, Nat alignment, bool isSigned, bool negative, Nat magnitude)
+{
+    if (alignment == 0 || magnitude % alignment != 0)
+    {
+        return span;
+    }
+    else
+    {
+        if (negative)
+        {
+            if (isSigned && magnitude <= span && magnitude <= span / 2)
+            {
+                return span - magnitude;
+            }
+            else
+            {
+                return span;
+            }
+        }
+        else
+        {
+            if (magnitude < span && (!isSigned || magnitude < span / 2))
+            {
+                return magnitude;
+            }
+            else
+            {
+                return span;
+            }
+        }
+    }
+}
+
+// Place one field of a fitted value. The units are 2^sourceLow and
+// 2^wordLow, and radix is 2^fieldWidth. A nonempty destination fails.
+public Nat Insert(Nat word, Nat value, Nat sourceUnit, Nat radix, Nat wordUnit)
+{
+    if (sourceUnit != 0 && radix != 0 && wordUnit != 0 && (word / wordUnit) % radix == 0)
+    {
+        let field = (value / sourceUnit) % radix;
+        return word + field * wordUnit;
+    }
+    else
+    {
+        return 4_294_967_296;
+    }
+}

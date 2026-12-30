@@ -375,6 +375,14 @@ class Dialect:
         """Return the expected operand-kind tuple for `mnemonic` in source order."""
         return self.table[mnemonic].signature
 
+    def _insert_operand(self, word: int, slot: Slot, operand: int) -> int:
+        """Place a resolved operand into the disjoint slices of a validated row."""
+        value = _fit(slot, operand)
+        for _word_hi, word_lo, src_hi, src_lo in slot.pieces:
+            run = (1 << (src_hi - src_lo + 1)) - 1
+            word |= ((value >> src_lo) & run) << word_lo
+        return word
+
     def encode(self, mnemonic: str, operands: Sequence[int], pc: int) -> int:
         """Encode `mnemonic` with resolved `operands` at `pc` into a 32-bit instruction word."""
         if mnemonic not in self.table:
@@ -392,10 +400,7 @@ class Dialect:
             operand = given - pc if slot.kind == "sym" else given
             if row.requires:
                 _required(row, mnemonic, slot, operand)
-            value = _fit(slot, operand)
-            for _word_hi, word_lo, src_hi, src_lo in slot.pieces:
-                run = (1 << (src_hi - src_lo + 1)) - 1
-                word |= ((value >> src_lo) & run) << word_lo
+            word = self._insert_operand(word, slot, operand)
         if not 0 <= word < (1 << 32):
             raise AssertionError(f"{mnemonic} encoded outside 32 bits: {word:#x}")
         return word
