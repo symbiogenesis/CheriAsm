@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: Apache-2.0
+module Pseudo;
+
+// Three operand selectors follow the opcode, four bits each. Selector 0
+// ends a pair. 1..3 encode constants. Higher selectors carry the one-based
+// input position and a register, CSR or target tag in the two low bits.
+public Nat Zero() => 1;
+public Nat One() => 2;
+public Nat MinusOne() => 3;
+public Nat Reg(Nat index) => index * 4;
+public Nat Csr(Nat index) => index * 4 + 1;
+public Nat Target(Nat index) => index * 4 + 2;
+public Nat Template(Nat opcode, Nat first, Nat second, Nat third) =>
+    opcode * 4_096 + first * 256 + second * 16 + third;
+
+// Opcode indices follow the host's spelling table. Resolve selectors in
+// output order, including the source reversal in bgt, ble, bgtu and bleu.
+public Nat ExpandNop() => Template(1, Zero(), Zero(), Zero());
+public Nat ExpandMv() => Template(1, Reg(1), Reg(2), Zero());
+public Nat ExpandNot() => Template(2, Reg(1), Reg(2), MinusOne());
+public Nat ExpandNeg() => Template(3, Reg(1), Zero(), Reg(2));
+public Nat ExpandSeqz() => Template(4, Reg(1), Reg(2), One());
+public Nat ExpandSnez() => Template(5, Reg(1), Zero(), Reg(2));
+public Nat ExpandCsrr() => Template(6, Reg(1), Csr(2), Zero());
+public Nat ExpandCsrw() => Template(7, Zero(), Csr(1), Reg(2));
+public Nat ExpandJ() => Template(8, Zero(), Target(1), 0);
+public Nat ExpandCall() => Template(8, One(), Target(1), 0);
+
+// Return via the backward-edge sentry with no link register write.
+public Nat ExpandRet() => Template(9, Zero(), One(), Zero());
+public Nat ExpandCjr() => Template(9, Zero(), Reg(1), Zero());
+public Nat ExpandBeqz() => Template(10, Reg(1), Zero(), Target(2));
+public Nat ExpandBnez() => Template(11, Reg(1), Zero(), Target(2));
+public Nat ExpandBlez() => Template(12, Zero(), Reg(1), Target(2));
+public Nat ExpandBgez() => Template(12, Reg(1), Zero(), Target(2));
+public Nat ExpandBltz() => Template(13, Reg(1), Zero(), Target(2));
+public Nat ExpandBgtz() => Template(13, Zero(), Reg(1), Target(2));
+public Nat ExpandBgt() => Template(13, Reg(2), Reg(1), Target(3));
+public Nat ExpandBle() => Template(12, Reg(2), Reg(1), Target(3));
+public Nat ExpandBgtu() => Template(14, Reg(2), Reg(1), Target(3));
+public Nat ExpandBleu() => Template(15, Reg(2), Reg(1), Target(3));
+
+// Repeated letters denote the same ordering bit. A bare fence orders all.
+public Nat Included(bool present, Nat value)
+{
+    if (present)
+    {
+        return value;
+    }
+    else
+    {
+        return 0;
+    }
+}
+
+public Nat Ordering(bool inputs, bool outputs, bool reads, bool writes)
+{
+    let bits = Included(inputs, 8) + Included(outputs, 4) + Included(reads, 2) + Included(writes, 1);
+    if (bits == 0)
+    {
+        return 15;
+    }
+    else
+    {
+        return bits;
+    }
+}

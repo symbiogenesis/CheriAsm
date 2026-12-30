@@ -25,6 +25,34 @@ class QualificationTests(unittest.TestCase):
             generate.check(Path.cwd(), {}, artifact + b"\n")
         qualification._check_immediates()
 
+    def test_elf_readers_preserve_results_and_refusal_order(self) -> None:
+        result = qualification._check_readers()
+        self.assertGreater(int(result["accepted"]), 0)
+        self.assertGreater(int(result["refused"]), 0)
+        with (
+            patch.object(_encoding, "Carrier", return_value=0),
+            self.assertRaisesRegex(ValueError, "ELF reader result changed"),
+        ):
+            qualification._check_readers()
+        with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
+            qualification._compare_readers(lambda *_: 0)
+
+    def test_fixed_pseudos_preserve_expansion_and_diagnostic_order(self) -> None:
+        qualification._check_pseudos()
+        with self.assertRaisesRegex(ValueError, "pseudoinstruction evaluator mismatch"):
+            qualification._check_pseudos(lambda *_: 0)
+        for invalid in (0, 0x123, 0x10000, 0x1117, 0x1440, 0x1180):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "HoldFast"):
+                asm._fixed(invalid)
+
+    def test_repeated_pseudoinstructions_have_distinct_operand_lists(self) -> None:
+        unit = asm.Assembler("", isa=dialect.Dialect({}))
+        for name, expected in (("nop", [0, 0, 0]), ("ret", [0, 1, 0])):
+            item = asm.AssemblyItem("insn", 1, ".text", text=name)
+            first = unit._expand(item, 0)
+            first[0][1].clear()
+            self.assertEqual(unit._expand(item, 4)[0][1], expected)
+
     def test_plan_mismatch_and_broken_register_dependencies_are_detected(self) -> None:
         with self.assertRaisesRegex(ValueError, "li evaluator mismatch"):
             qualification._check_immediates(lambda *_: _encoding.Load(1))

@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+module Elf;
+
+// ELF64 stores addresses in 64 bits. The exclusive end may equal 2^64.
+// Use mathematical addition even when the supplied segment would wrap.
+public bool ContainsExtent(Nat start, Nat size, Nat limit) => start + size <= limit;
+
+public bool ProgramTable(Nat stride, Nat count, Nat offset, Nat length) =>
+    stride == 56 && count > 0 && count < 65_535 &&
+    offset >= 64 && ContainsExtent(offset, stride * count, length);
+
+public bool SectionTable(Nat stride, Nat names, Nat count, Nat offset, Nat length) =>
+    stride == 64 && names > 0 && names < count && count < 65_280 &&
+    offset >= 64 && ContainsExtent(offset, stride * count, length);
+
+// Validate every PT_LOAD before enforcing fixed-image policy.
+public bool LoadExtent(Nat offset, Nat physical, Nat stored, Nat memory, Nat length) =>
+    stored <= memory && ContainsExtent(offset, stored, length) &&
+    ContainsExtent(physical, memory, 18_446_744_073_709_551_616);
+
+// 0 accepts, 1 reports the extent first, 2 reports permissions.
+public Nat FixedLoad(Nat physical, Nat mapped, Nat stored, Nat memory, Nat flags, bool allowEmpty)
+{
+    if (physical != mapped || stored != memory || (memory == 0 && !allowEmpty))
+    {
+        return 1;
+    }
+    else
+    {
+        if (flags == 4 || flags == 5 || flags == 6)
+        {
+            return 0;
+        }
+        else
+        {
+            return 2;
+        }
+    }
+}
+
+// Sorted nonempty segments may meet at an endpoint.
+public bool DisjointAfter(Nat earlier, Nat size, Nat later) => earlier + size <= later;
+
+// Check the three ELF section permission bits. Other metadata is independent.
+public bool ReadOnly(Nat kind, Nat size, Nat flags) => kind == 1 && size > 0 && flags % 8 == 2;
+
+// For a nonempty section, ignore a disjoint load (0), reject a second
+// overlapping load (1), or reject partial, zero-fill or mutable coverage (2).
+// A unique complete read-only load yields its file offset biased by 3.
+public Nat Carrier(Nat address, Nat size, Nat physical, Nat memory,
+                   Nat stored, Nat flags, Nat offset, bool loaded)
+{
+    if (memory == 0 || physical >= address + size || address >= physical + memory)
+    {
+        return 0;
+    }
+    else
+    {
+        if (loaded)
+        {
+            return 1;
+        }
+        else
+        {
+            if (physical <= address && physical + stored >= address + size && flags % 8 == 4)
+            {
+                return offset + (address - physical) + 3;
+            }
+            else
+            {
+                return 2;
+            }
+        }
+    }
+}
+
+public Nat AlignFile(Nat offset, bool section)
+{
+    if (section)
+    {
+        return (offset + 15) / 16 * 16;
+    }
+    else
+    {
+        return (offset + 7) / 8 * 8;
+    }
+}
+
+// Headers declare the greatest power of two dividing both a sixteen-byte
+// aligned file offset and the physical address, capped at sixteen.
+public Nat SectionAlignment(Nat address)
+{
+    if (address % 16 == 0)
+    {
+        return 16;
+    }
+    else
+    {
+        if (address % 8 == 0)
+        {
+            return 8;
+        }
+        else
+        {
+            if (address % 4 == 0)
+            {
+                return 4;
+            }
+            else
+            {
+                if (address % 2 == 0)
+                {
+                    return 2;
+                }
+                else
+                {
+                    return 1;
+                }
+            }
+        }
+    }
+}
