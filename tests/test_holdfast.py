@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check the opt-in encoding comparison without installing HoldFast."""
+
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from cheriasm import dialect
+from scripts import check_holdfast
+
+
+class HoldFastTests(unittest.TestCase):
+    def test_explicit_checkout_required(self) -> None:
+        with TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, "missing HoldFast"):
+            check_holdfast.with_holdfast(dialect.Dialect({}), Path(root))
+
+    def test_comparison_detects_changed_words_and_refusals(self) -> None:
+        reference = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")
+        row = reference.table["addi"]
+        rd, rs, immediate = row.slots
+        for changed in (
+            replace(row, word=row.word ^ 1),
+            replace(row, slots=(rd, rs, replace(immediate, signed=False))),
+        ):
+            candidate = dialect.Dialect({**reference.table, "addi": changed})
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "addi"):
+                check_holdfast.check(reference, candidate, "ret")

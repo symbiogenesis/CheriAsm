@@ -46,6 +46,47 @@ Ruff checks annotations, imports, API usage and common correctness issues.
 Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
 Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml).
 
+## HoldFast operand packing
+
+The optional [HoldFast encoder](scripts/encoding.hf) checks alignment and
+signed or unsigned range, converts negative operands to two's complement
+and inserts each bit slice into the instruction word. Python still loads
+and validates the table, checks guards, resolves PC-relative operands and
+passes the slot geometry to HoldFast. The CLI and pinned package use the
+standard-library Python encoder by default.
+
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/fd5e1735f4cf0bdedf55702de460873c8f197775)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/fd5e1735f4cf0bdedf55702de460873c8f197775/tools/README.md#native-tooling).
+The adapter imports the checkout's Python code and uses its pure evaluator
+internals. The linked revision was tested with Python 3.15.3 and WSL.
+From a CheriAsm checkout next to HoldFast, run
+
+```console
+uv run --locked --python 3.15.3 python -B scripts/check_holdfast.py --holdfast-root ../HoldFast
+```
+
+The [comparison](scripts/check_holdfast.py) exercises every bundled row,
+checks register, immediate and split branch boundaries including refusals,
+then compares the complete ELF bytes for [copy.s](examples/copy.s).
+Use `--source PATH` to compare another trusted assembly file with the same
+table. Missing HoldFast support or a mismatch fails the command. Both
+encoders share the table and assembler, so agreement leaves the table and
+machine semantics unchecked.
+
+To assemble with HoldFast from a development checkout, pass the returned
+dialect to the existing assembler. The wheel and offline snapshots omit
+the development adapter.
+
+```python
+from pathlib import Path
+from cheriasm import asm, dialect
+from scripts.check_holdfast import with_holdfast
+
+table = dialect.load(Path("examples/dialect-table.json"))
+isa = with_holdfast(table, Path("../HoldFast"))
+asm.assemble_file(Path("examples/copy.s"), Path("copy.elf"), isa=isa, section_limit=16 << 20)
+```
+
 ## GitFanout
 
 Run [GitFanout](https://github.com/symbiogenesis/GitFanout) with Git 2.53 or
