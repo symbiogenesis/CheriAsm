@@ -49,3 +49,131 @@ public u64 Insert(u64 word, u64 value, u64 sourceUnit, u64 radix, u64 wordUnit)
         return 4_294_967_296u64;
     }
 }
+
+// The immutable field vector holds triples of destination shift, source
+// shift and field width. Fit once, then insert all slices of the operand
+// before crossing the ABI again. The caller has validated the table.
+// Report an unrepresentable value as 2^32 and malformed geometry as 2^32+1.
+public u64 Pack(in Span<byte> fields, u64 word, u64 span, u64 alignment,
+                bool isSigned, bool negative, u64 magnitude)
+    ~> reads(fields), calls(Fit, Insert)
+{
+    if (!fields.CanRead || fields.Length == 0usize || fields.Length > 96usize ||
+        fields.Length % 3usize != 0usize || word >= 4_294_967_296u64 ||
+        span < 2u64 || span > 4_294_967_296u64 || alignment == 0u64 || alignment >= span)
+    {
+        return 4_294_967_297u64;
+    }
+    let value = Fit(span, alignment, isSigned, negative, magnitude);
+    if (value == span)
+    {
+        return 4_294_967_296u64;
+    }
+    var u64 bits = word;
+    let count = fields.Length / 3usize;
+    foreach (let i in 0usize..count)
+    {
+        let pos = i.SaturatingMul(3usize);
+        if (fields.CanRead && pos <= 93usize && pos + 3usize <= fields.Length)
+        {
+            let triple = fields.Slice(pos, 3usize);
+            let dst = usize.From(triple[0usize]);
+            let src = usize.From(triple[1usize]);
+            let width = usize.From(triple[2usize]);
+            if (width == 0usize || width > 32usize || src >= 32usize || dst >= 32usize ||
+                src.SaturatingAdd(width) > 32usize ||
+                dst.SaturatingAdd(width) > 32usize)
+            {
+                return 4_294_967_297u64;
+            }
+            let first = 1u64.ShiftLeft(src);
+            let radix = 1u64.ShiftLeft(width);
+            if (first.SaturatingMul(radix) > span)
+            {
+                return 4_294_967_297u64;
+            }
+            bits = Insert(bits, value, first, radix, 1u64.ShiftLeft(dst));
+            if (bits >= 4_294_967_296u64)
+            {
+                return 4_294_967_297u64;
+            }
+        }
+        else
+        {
+            return 4_294_967_297u64;
+        }
+    }
+    return bits;
+}
+
+// UTF-8 never places ASCII punctuation inside a multi-byte encoding.
+// Return the index of the first unquoted comment marker or top-level
+// comma, length for a complete group, or length plus 1 or 2 for errors.
+// The LP64 adapter supplies a readable slice of at most 2^63 - 1 bytes.
+public usize Scan(in Span<byte> data, bool comments)
+    ~> reads(data)
+    requires data.CanRead && data.Length <= 0x7FFFFFFFFFFFFFFFusize
+{
+    var usize depth = 0usize;
+    var u8 quote = 0u8;
+    var bool escaped = false;
+    foreach (let i in 0usize..data.Length)
+    {
+        let code = data[i];
+        if (quote != 0u8)
+        {
+            if (!escaped && code == quote)
+            {
+                quote = 0u8;
+            }
+            escaped = !escaped && code == 92u8;
+        }
+        else
+        {
+            if (code == 34u8 || code == 39u8)
+            {
+                quote = code;
+            }
+            else
+            {
+                if (comments)
+                {
+                    let following = i.SaturatingAdd(1usize);
+                    if (code == 35u8 || (code == 47u8 && following < data.Length &&
+                                         data[following] == 47u8))
+                    {
+                        return i;
+                    }
+                }
+                else
+                {
+                    if (code == 40u8)
+                    {
+                        depth = depth.SaturatingAdd(1usize);
+                    }
+                    if (code == 41u8)
+                    {
+                        if (depth == 0usize)
+                        {
+                            return data.Length + 1usize;
+                        }
+                        depth = depth - 1usize;
+                    }
+                    if (code == 44u8 && depth == 0usize)
+                    {
+                        return i;
+                    }
+                }
+            }
+        }
+    }
+    if (quote != 0u8)
+    {
+        return data.Length + 2usize;
+    }
+    if (depth != 0usize)
+    {
+        return data.Length + 1usize;
+    }
+    return data.Length;
+}

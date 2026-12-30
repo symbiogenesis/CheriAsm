@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+module Layout;
+
+// An accepted placement returns its exclusive end biased by seven. Both
+// a zero address and the exclusive end 2^64 are representable. An absent
+// section budget uses zero, since an explicit limit must be positive.
+public Nat Advance(Nat baseAddress, Nat here, Nat size, Nat budget, Nat hostLimit)
+{
+    let after = here + size;
+    if (budget != 0 && baseAddress + budget < after)
+    {
+        return 3;
+    }
+    else
+    {
+        if (here >= 18_446_744_073_709_551_616 || after > 18_446_744_073_709_551_616)
+        {
+            return 5;
+        }
+        else
+        {
+            if (baseAddress + hostLimit < after)
+            {
+                return 6;
+            }
+            else
+            {
+                return after + 7;
+            }
+        }
+    }
+}
+
+// The six low bits suffice for every accepted alignment exponent.
+public Nat Factor(Nat digits, Nat factor)
+{
+    if (digits % 2 == 1)
+    {
+        return factor;
+    }
+    else
+    {
+        return 1;
+    }
+}
+
+public Nat PowerOfTwo(Nat exponent) =>
+    Factor(exponent, 2) * Factor(exponent / 2, 4) * Factor(exponent / 4, 16) *
+    Factor(exponent / 8, 256) * Factor(exponent / 16, 65_536) *
+    Factor(exponent / 32, 4_294_967_296);
+
+// Align to any positive boundary, including a non-power-of-two .balign.
+public Nat Padding(Nat here, Nat boundary)
+{
+    if (boundary == 0)
+    {
+        return 0;
+    }
+    else
+    {
+        let remainder = here % boundary;
+        if (remainder == 0)
+        {
+            return 0;
+        }
+        else
+        {
+            return Nat.SaturatingSub(boundary, remainder);
+        }
+    }
+}
+
+public Nat PlaceAligned(Nat baseAddress, Nat here, bool exponent, bool negative,
+                        Nat magnitude, Nat budget, Nat budgetBits, Nat hostLimit)
+{
+    if (exponent)
+    {
+        if (budget != 0 && (negative || magnitude >= budgetBits))
+        {
+            return 0;
+        }
+        else
+        {
+            if (negative || magnitude >= 64)
+            {
+                return 1;
+            }
+            else
+            {
+                let width = Padding(here, PowerOfTwo(magnitude));
+                return Advance(baseAddress, here, width, budget, hostLimit);
+            }
+        }
+    }
+    else
+    {
+        if (negative || magnitude == 0)
+        {
+            return 2;
+        }
+        else
+        {
+            return Advance(baseAddress, here, Padding(here, magnitude), budget, hostLimit);
+        }
+    }
+}
+
+public Nat Place(Nat baseAddress, Nat here, bool negative, Nat size, Nat budget, Nat hostLimit)
+{
+    if (negative)
+    {
+        if (budget != 0)
+        {
+            return 3;
+        }
+        else
+        {
+            return 4;
+        }
+    }
+    else
+    {
+        return Advance(baseAddress, here, size, budget, hostLimit);
+    }
+}

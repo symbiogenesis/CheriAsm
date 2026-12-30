@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+module Scanner;
+
+// Store parenthesis depth in units of eight. The low digit is plain
+// text (0), a single or double quote (1 or 2), or one escaped character
+// in the corresponding quote (3 or 4). Return 5 for a delimiter, 6 for
+// an unmatched closing parenthesis and 7 for an unterminated literal.
+public Nat Quoted(Nat state, Nat code)
+{
+    let mode = state % 8;
+    if (mode >= 3)
+    {
+        return Nat.SaturatingSub(state, 2);
+    }
+    else
+    {
+        if ((mode == 1 && code == 39) || (mode == 2 && code == 34))
+        {
+            return Nat.SaturatingSub(state, mode);
+        }
+        else
+        {
+            if (code == 92)
+            {
+                return state + 2;
+            }
+            else
+            {
+                return state;
+            }
+        }
+    }
+}
+
+public Nat Punctuation(Nat state, Nat code, bool comments, bool nextSlash)
+{
+    if (comments)
+    {
+        if (code == 35 || (code == 47 && nextSlash))
+        {
+            return 5;
+        }
+        else
+        {
+            return state;
+        }
+    }
+    else
+    {
+        if (code == 40)
+        {
+            return state + 8;
+        }
+        else
+        {
+            if (code == 41)
+            {
+                if (state == 0)
+                {
+                    return 6;
+                }
+                else
+                {
+                    return Nat.SaturatingSub(state, 8);
+                }
+            }
+            else
+            {
+                if (code == 44 && state == 0)
+                {
+                    return 5;
+                }
+                else
+                {
+                    return state;
+                }
+            }
+        }
+    }
+}
+
+public Nat ScanStep(Nat state, Nat code, bool comments, bool nextSlash)
+{
+    if (state % 8 != 0)
+    {
+        return Quoted(state, code);
+    }
+    else
+    {
+        if (code == 39)
+        {
+            return state + 1;
+        }
+        else
+        {
+            if (code == 34)
+            {
+                return state + 2;
+            }
+            else
+            {
+                return Punctuation(state, code, comments, nextSlash);
+            }
+        }
+    }
+}
+
+public Nat ScanEnd(Nat state)
+{
+    if (state % 8 != 0)
+    {
+        return 7;
+    }
+    else
+    {
+        if (state != 0)
+        {
+            return 6;
+        }
+        else
+        {
+            return 5;
+        }
+    }
+}

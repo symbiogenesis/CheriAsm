@@ -4,6 +4,8 @@
 # immediate.hf sha256 4ac8186d930c8ae7b4aa3c058628d013b03f47e1d18ff66b34515991405a4ecc
 # elf.hf sha256 d7ec89da36b1b8ad394544d6496c0eabbba8cd368dfb98ca5fc05e3b2b8f9ffb
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
+# layout.hf sha256 dbc20c1486edad7e8aca2ba0be16419b228d3e2761a41329d04e1350f87de8d7
+# scanner.hf sha256 7fba807e08516d913066b3c875472c863930be5dc35c429127a4f3826c691928
 # fmt: off
 
 
@@ -319,3 +321,125 @@ def Ordering(inputs: bool, outputs: bool, reads: bool, writes: bool) -> int:
         return 15
     else:
         return bits
+
+
+def Advance(baseAddress: int, here: int, size: int, budget: int, hostLimit: int) -> int:
+    after = (here + size)
+    if ((budget != 0) and ((baseAddress + budget) < after)):
+        return 3
+    else:
+        if ((here >= 18446744073709551616) or (after > 18446744073709551616)):
+            return 5
+        else:
+            if ((baseAddress + hostLimit) < after):
+                return 6
+            else:
+                return (after + 7)
+
+
+def Factor(digits: int, factor: int) -> int:
+    if ((digits % 2) == 1):
+        return factor
+    else:
+        return 1
+
+
+def PowerOfTwo(exponent: int) -> int:
+    return (((((Factor(exponent, 2) * Factor((exponent // 2), 4)) * Factor((exponent // 4), 16)) * Factor((exponent // 8), 256)) * Factor((exponent // 16), 65536)) * Factor((exponent // 32), 4294967296))
+
+
+def Padding(here: int, boundary: int) -> int:
+    if (boundary == 0):
+        return 0
+    else:
+        remainder = (here % boundary)
+        if (remainder == 0):
+            return 0
+        else:
+            return max(0, boundary - remainder)
+
+
+def PlaceAligned(baseAddress: int, here: int, exponent: bool, negative: bool, magnitude: int, budget: int, budgetBits: int, hostLimit: int) -> int:
+    if exponent:
+        if ((budget != 0) and (negative or (magnitude >= budgetBits))):
+            return 0
+        else:
+            if (negative or (magnitude >= 64)):
+                return 1
+            else:
+                width = Padding(here, PowerOfTwo(magnitude))
+                return Advance(baseAddress, here, width, budget, hostLimit)
+    else:
+        if (negative or (magnitude == 0)):
+            return 2
+        else:
+            return Advance(baseAddress, here, Padding(here, magnitude), budget, hostLimit)
+
+
+def Place(baseAddress: int, here: int, negative: bool, size: int, budget: int, hostLimit: int) -> int:
+    if negative:
+        if (budget != 0):
+            return 3
+        else:
+            return 4
+    else:
+        return Advance(baseAddress, here, size, budget, hostLimit)
+
+
+def Quoted(state: int, code: int) -> int:
+    mode = (state % 8)
+    if (mode >= 3):
+        return max(0, state - 2)
+    else:
+        if (((mode == 1) and (code == 39)) or ((mode == 2) and (code == 34))):
+            return max(0, state - mode)
+        else:
+            if (code == 92):
+                return (state + 2)
+            else:
+                return state
+
+
+def Punctuation(state: int, code: int, comments: bool, nextSlash: bool) -> int:
+    if comments:
+        if ((code == 35) or ((code == 47) and nextSlash)):
+            return 5
+        else:
+            return state
+    else:
+        if (code == 40):
+            return (state + 8)
+        else:
+            if (code == 41):
+                if (state == 0):
+                    return 6
+                else:
+                    return max(0, state - 8)
+            else:
+                if ((code == 44) and (state == 0)):
+                    return 5
+                else:
+                    return state
+
+
+def ScanStep(state: int, code: int, comments: bool, nextSlash: bool) -> int:
+    if ((state % 8) != 0):
+        return Quoted(state, code)
+    else:
+        if (code == 39):
+            return (state + 1)
+        else:
+            if (code == 34):
+                return (state + 2)
+            else:
+                return Punctuation(state, code, comments, nextSlash)
+
+
+def ScanEnd(state: int) -> int:
+    if ((state % 8) != 0):
+        return 7
+    else:
+        if (state != 0):
+            return 6
+        else:
+            return 5

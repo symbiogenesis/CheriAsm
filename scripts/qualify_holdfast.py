@@ -5,9 +5,11 @@ import hashlib
 import json
 import platform
 import struct
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import replace
 from functools import cache
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -38,6 +40,127 @@ def _digest(data: bytes) -> str:
 
 # Frozen before the ELF migration with CheriAsm 35fc5ab5a83227835b190a42025d93deef872ec7.
 READER_DIGEST = "2e162cd51042051960540467990364474ea71f7dc182ac9b93deb54ec386243c"
+
+
+# Frozen on CheriAsm 53686483c3a77c04cb54fd34e4c65c72003443d1.
+LAYOUT_DIGEST = "d9fc82876fd4b4409b95c39956dc0f09301f08b94f1aad149cca3e7d9c59d47d"
+SCANNER_DIGEST = "9d87336a047981c9b2436dc338045e756d4e208edbe1e833de063010cd52f5da"
+
+
+def _check_layout() -> dict[str, int | str]:
+    """Compare complete placements and diagnostics without allocating any section bytes."""
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    isa = dialect.Dialect({})
+    bound = 1 << 64
+    values = [
+        -5,
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        16,
+        31,
+        32,
+        62,
+        63,
+        64,
+        65,
+        sys.maxsize - 1,
+        sys.maxsize,
+        sys.maxsize + 1,
+        bound - 1,
+        bound,
+        1 << 128,
+    ]
+    for base, limit, directive, value in product(
+        (0, 3, 32, bound - 3, bound - 1),
+        (None, 1, 31, 32, bound, 1 << 100),
+        (".space", ".zero", ".align", ".p2align", ".balign"),
+        values,
+    ):
+        source = f".data\n.byte 0\n.text\n{directive} {value}\nend:\n.data\n.balign 3"
+        unit = asm.Assembler(source, isa=isa, text_base=base, data_base=0, section_limit=limit)
+        try:
+            ends = unit._layout()
+            result = (ends, unit.symbols, [(item.address, item.size) for item in unit.items])
+            accepted += 1
+        except dialect.AsmError as exc:
+            result = str(exc)
+            refused += 1
+        digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != LAYOUT_DIGEST:
+        raise ValueError(f"layout result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
+def _scan_inputs() -> Iterator[str]:
+    for length in range(5):
+        yield from map("".join, product("x,#/()'\"\\ ", repeat=length))
+    yield from (
+        "a, (b,(c,d)), e, f",
+        "λ, '雪', \"π#//\", x // '",
+        "'\\'', \"\\\\\", # '",
+        "x \x00 // '",
+        "(((a, b), (c, d)))",
+        "(" * 256 + "'//', y" + ")" * 256 + ", x",
+        '"x\\' + "λ" * 1024 + '", a',
+        "a, b, 'x\\",
+    )
+
+
+def _check_scanner(scan: dialect.Scanner | None = None) -> dict[str, int | str]:
+    """Record split fields, comment-free prefixes and errors including diagnostic priority."""
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    for text in _scan_inputs():
+        for parse in (asm.without_comment, asm.split_operands):
+            try:
+                record = ("ok", parse(text, scan=scan))
+                accepted += 1
+            except ValueError as exc:
+                record = ("error", str(exc))
+                refused += 1
+            digest.update(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != SCANNER_DIGEST:
+        raise ValueError(f"scanner result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
+LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
+
+
+def _compare_assembly(
+    call: Callable[..., int],
+    run: Callable[[], dict[str, int | str]],
+    expected: set[str],
+) -> dict[str, int | str]:
+    """Compare each distinct assembly transition with its HoldFast evaluation."""
+    seen: set[str] = set()
+
+    @cache
+    def check(name: str, *args: int) -> int:
+        generated = getattr(_encoding, name)(*args)
+        evaluated = call(name, *args)
+        if type(generated) is not int or type(evaluated) is not int or generated != evaluated:
+            raise RuntimeError(f"assembly evaluator mismatch for {name}{args}")
+        seen.add(name)
+        return generated
+
+    class Compared:
+        def __getattr__(self, name: str) -> Callable[..., int]:
+            return lambda *args: check(name, *args)
+
+    with patch.object(asm, "_encoding", Compared()):
+        results = run()
+    if seen != expected:
+        raise ValueError(f"incomplete assembly coverage: {sorted(seen)}")
+    results["distinct_calls"] = check.cache_info().currsize
+    return results
 
 
 def _reader_inputs() -> Iterator[bytes]:
@@ -366,6 +489,35 @@ def _change(source: bytes, old: bytes, new: bytes) -> bytes:
     return source.replace(old, new)
 
 
+def _check_native_vector(native: hf._NativeDialect) -> int:
+    """Exercise the largest field vector and malformed shape refusals at the native boundary."""
+    full = bytes((0, 0, 32))
+    reversed_bits = bytes(value for i in range(32) for value in (31 - i, i, 1))
+    invalid = (1 << 32) + 1
+    cases = [
+        (full, 0, 0xFFFFFFFF, 0xFFFFFFFF),
+        (reversed_bits, 0, 0x80000003, 0xC0000001),
+        (full, 0, 0x100000000, 1 << 32),
+        (full, 1, 1, invalid),
+        (b"", 0, 0, invalid),
+        (full[:2], 0, 0, invalid),
+        (full + reversed_bits, 0, 0, invalid),
+        (bytes((0, 0, 0)), 0, 0, invalid),
+        (bytes((32, 0, 1)), 0, 0, invalid),
+        (bytes((0, 32, 1)), 0, 0, invalid),
+        (bytes((0, 0, 33)), 0, 0, invalid),
+        (bytes((31, 0, 2)), 0, 0, invalid),
+        (bytes((0, 31, 2)), 0, 0, invalid),
+    ]
+    for fields, word, magnitude, expected in cases:
+        actual = native.pack(fields, word, 1 << 32, 1, False, False, magnitude)
+        if actual != expected:
+            raise ValueError(
+                f"native field vector {fields!r} returned {actual}, expected {expected}"
+            )
+    return len(cases)
+
+
 def _controls(
     root: Path, reference: dialect.Dialect, pure: dialect.Dialect, inputs: dict[str, bytes]
 ) -> None:
@@ -429,6 +581,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
                 "generate_holdfast.py",
                 "EncodingProofs.v",
                 "ElfProofs.v",
+                "LayoutProofs.v",
                 "bounded.hf",
                 "encoding_abi.c",
                 "check_holdfast.py",
@@ -451,6 +604,17 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
     hf._prove(gallina, data["EncodingProofs.v"])
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
+    vectors = _check_native_vector(native)
+    layout, placement_translation = hf._evaluator(root, data["layout.hf"])
+    positions = _compare_assembly(layout, _check_layout, {"Place", "PlaceAligned"})
+    hf._prove(
+        placement_translation, data["LayoutProofs.v"], module="Layout", theorems=LAYOUT_THEOREMS
+    )
+    scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
+    scanning = _compare_assembly(scanner, _check_scanner, {"ScanStep", "ScanEnd"})
+    if native._scanner is None:
+        raise ValueError("native scanner unavailable")
+    native_scanning = _check_scanner(native._scanner)
     results = {}
     for name, table in tables.items():
         evaluated = replace(pure, table=table.table)
@@ -473,7 +637,12 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/3",
+        "schema": "cheriasm-packing/4",
+        "layout": positions,
+        "layout_theorems": LAYOUT_THEOREMS,
+        "scanner": scanning,
+        "native_scanner": native_scanning,
+        "native_vectors": vectors,
         "elf_readers": readers,
         "immediate_plans": plans,
         "fixed_pseudoinstructions": pseudos,
@@ -484,6 +653,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "artifacts_sha256": {
             "pure_gallina": _digest(gallina.encode()),
             "elf_gallina": _digest(elf_translation.encode()),
+            "layout_gallina": _digest(placement_translation.encode()),
+            "scanner_gallina": _digest(scan_translation.encode()),
             **artifacts,
         },
         "pure_theorems": hf.THEOREMS,

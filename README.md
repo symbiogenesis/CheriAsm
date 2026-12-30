@@ -3,9 +3,9 @@
 CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
-segments. HoldFast defines operand packing, pseudoinstruction plans and
-ELF layout and load checks. The Python host runs the generated bindings
-with the standard library.
+segments. HoldFast defines operand packing, pseudoinstruction plans, source
+scanning, section placement and ELF layout and load checks. The Python
+host runs the generated bindings with the standard library.
 
 ## Try it
 
@@ -73,6 +73,14 @@ operand a diagnostic names when both reversed branch sources are
 invalid. The ordering-set function handles repeated letters and the
 bare `fence` default.
 
+The [source scanner](scripts/scanner.hf) handles quote escapes, nested
+parentheses, operand delimiters and both comment forms. The host skips
+ordinary runs in one transition and uses built-in splits for simple lines.
+The [section planner](scripts/layout.hf) advances each section cursor,
+including byte and exponent alignment, with exact arithmetic. A successful
+result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
+preserve the diagnostic order for budgets, alignment and address limits.
+
 The [ELF policy](scripts/elf.hf) chooses section and table alignment,
 checks table and load extents and enforces the fixed-image permission
 rules. The writer shares each placement between both headers.
@@ -81,7 +89,7 @@ duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
 natural numbers, so the last byte of the 64-bit address space is usable.
 
-The host still parses tables and assembly, applies operand guards,
+The host still parses tables, directives and expressions, applies operand guards,
 resolves symbols and PC-relative targets, iterates layout, sorts
 segments, compares the loaded bytes and reads and writes ELF records.
 Python also supplies package imports, the CLI, build tools and tests.
@@ -134,7 +142,8 @@ It uses the generated bindings for fixed templates and ELF policy. On Linux or i
 add `--prove` for a [proof replay](#replay-the-operand-proofs) before
 assembly, or `--native` to select the [compiled encoder](#compare-native-packing).
 Select one at a time. The proofs cover only the pure packing translation.
-Native mode keeps the generated immediate planner.
+Native mode uses a compiled scanner for comments and operand groups. It keeps
+the generated immediate and section planners.
 Failure to load the requested encoder stops assembly. Use
 `scripts/check_holdfast.py` separately for comparisons with the generated bindings.
 
@@ -197,11 +206,15 @@ python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --native --prov
 
 `--native` adds the [bounded HoldFast encoder](scripts/bounded.hf) to the
 generated binding and evaluator comparisons. It lowers the `u64` functions to C,
-compiles them with [two exported functions](scripts/encoding_abi.c), and
+compiles them with [the ABI shim](scripts/encoding_abi.c), and
 loads the library through `ctypes`. The temporary directory is removed
 after loading. The adapter rejects arguments outside the unsigned 64-bit
 range before conversion, so an oversized magnitude cannot wrap into a
-legal immediate. The comparison checks these refusals, instruction words
+legal immediate. Each slot uses a cached vector of destination shifts,
+source shifts and widths. A single call fits the operand and inserts
+all of its slices, including scattered branch and jump fields. The
+scanner reads a bounded UTF-8 span and returns a byte offset or a
+diagnostic for the current group. The comparison checks refusals, words
 and complete ELF bytes across all three paths.
 
 To use the compiled encoder directly, import `with_native` from
@@ -237,6 +250,10 @@ It reads back each accepted word bit by bit against the table and compares
 complete ELF bytes and executable entries for [copy.s](examples/copy.s), [packing.s](examples/packing.s)
 and [immediate.s](examples/immediate.s).
 
+The native vector checks include a full 32-bit field, a 32-slice bit
+reversal and malformed shifts, widths, lengths and destination conflicts.
+The host validates table coverage before calling this interface.
+
 A separate check replays `li` register arithmetic, reconstructs `la`
 displacements and compares the plans with the direct evaluator. The
 `li` sequence digest and the three complete ELF digests were captured
@@ -248,6 +265,16 @@ The template checks compare each generated plan with its direct
 evaluation. They check instruction operands and first diagnostics
 against results from [the previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/35fc5ab5a83227835b190a42025d93deef872ec7)
 and exercise every named fence mask.
+
+The layout and scanner comparisons use [the previous
+assembler](https://github.com/symbiogenesis/CheriAsm/tree/53686483c3a77c04cb54fd34e4c65c72003443d1)
+as the source of frozen result digests. They compare distinct binding
+calls with pure evaluation and replay the scanner cases through the
+native adapter, including quoted Unicode, embedded NUL and long escapes.
+The [layout proofs](scripts/LayoutProofs.v) characterize successful
+advances, prove that positive alignments reach a multiple and show that
+the chosen padding is minimal. They cover the translated arithmetic.
+The parser, layout iteration and native scanner remain outside the proofs.
 
 The ELF checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
@@ -267,7 +294,7 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/3` JSON with the input,
+A successful run writes `cheriasm-packing/4` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host

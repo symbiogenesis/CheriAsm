@@ -19,14 +19,35 @@ class HoldFastTests(unittest.TestCase):
             check_holdfast.with_holdfast(dialect.Dialect({}), Path(root))
 
     def test_native_argument_conversion_rejects_wrapping(self) -> None:
-        check_holdfast._check_abi("Fit", (32, 1, False, False, 2**64 - 1))
+        check_holdfast._check_abi((0, 32, 1, False, False, 2**64 - 1))
         for value in (-1, 2**64, 2**64 + 1, 2**128, False):
             with self.subTest(value=value), self.assertRaisesRegex(dialect.AsmError, "u64"):
-                check_holdfast._check_abi("Fit", (32, 1, False, False, value))
+                check_holdfast._check_abi((0, 32, 1, False, False, value))
             with self.subTest(value=value), self.assertRaisesRegex(dialect.AsmError, "u64"):
-                check_holdfast._check_abi("Insert", (0, value, 1, 32, 128))
+                check_holdfast._check_abi((value, 32, 1, True, False, 0))
         with self.assertRaisesRegex(ValueError, "Boolean"):
-            check_holdfast._check_abi("Fit", (32, 1, 1, False, 0))
+            check_holdfast._check_abi((0, 32, 1, 1, False, 0))
+
+    def test_native_operand_is_one_vector_and_one_call(self) -> None:
+        isa = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")
+        _, slot = isa.table["cjal"].slots
+        fields = check_holdfast._geometry(slot)
+        self.assertEqual(len(fields), len(slot.pieces) * 3)
+        self.assertGreater(len(fields), 3)
+        self.assertIs(fields, check_holdfast._geometry(slot))
+
+        def spy(*args: object) -> int:
+            calls.append(args)
+            return 3
+
+        calls: list[tuple[object, ...]] = []
+        selected = check_holdfast._NativeDialect(isa.table, spy)
+        self.assertEqual(selected._insert_operand(3, slot, -2), 3)
+        self.assertEqual(calls, [(fields, 3, 1 << slot.width, 2, True, True, 2)])
+        for result, reason in ((1 << 32, "outside"), ((1 << 32) + 1, "bit slice")):
+            candidate = replace(selected, pack=lambda *_, result=result: result)
+            with self.assertRaisesRegex((dialect.AsmError, ValueError), reason):
+                candidate._insert_operand(3, slot, 1 << 21)
 
     def test_split_jump_fields_detect_a_permuted_immediate(self) -> None:
         reference = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")

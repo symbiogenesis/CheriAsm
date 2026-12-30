@@ -25,6 +25,35 @@ class QualificationTests(unittest.TestCase):
             generate.check(Path.cwd(), {}, artifact + b"\n")
         qualification._check_immediates()
 
+    def test_layout_limits_and_scanner_diagnostics(self) -> None:
+        for run, names in (
+            (qualification._check_layout, {"Place", "PlaceAligned"}),
+            (qualification._check_scanner, {"ScanStep", "ScanEnd"}),
+        ):
+            with self.subTest(names=names):
+                report = run()
+                self.assertGreater(int(report["accepted"]), 0)
+                self.assertGreater(int(report["refused"]), 0)
+                with self.assertRaisesRegex(RuntimeError, "assembly evaluator mismatch"):
+                    qualification._compare_assembly(lambda *_: -1, run, names)
+        with (
+            patch.object(_encoding, "PowerOfTwo", return_value=1),
+            self.assertRaisesRegex(ValueError, "layout result changed"),
+        ):
+            qualification._check_layout()
+        with (
+            patch.object(_encoding, "ScanEnd", return_value=5),
+            self.assertRaisesRegex(ValueError, "scanner result changed"),
+        ):
+            qualification._check_scanner()
+
+    def test_selected_scanner_is_used_for_both_comments_and_fields(self) -> None:
+        scan = Mock(side_effect=asm._groups)
+        isa = dialect.Dialect({}, _scanner=scan)
+        unit = asm.Assembler('.asciz "x,#", "y" // ignored', isa=isa)
+        self.assertEqual(unit.items[0].payload, b"x,#\0y\0")
+        self.assertEqual([args.args[1] for args in scan.call_args_list], [True, False])
+
     def test_elf_readers_preserve_results_and_refusal_order(self) -> None:
         result = qualification._check_readers()
         self.assertGreater(int(result["accepted"]), 0)

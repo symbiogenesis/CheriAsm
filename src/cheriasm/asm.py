@@ -34,6 +34,15 @@ DATA_BASE = 0x8000_8000
 CANONICAL_BITS: Final = 32
 MASK64 = (1 << 64) - 1
 _WORD = struct.Struct("<I")
+_PLACEMENT_ERRORS: Final = (
+    "alignment exponent exceeds the bounded section size",
+    "invalid alignment exponent",
+    "alignment must be positive",
+    "assembly exceeds the bounded section size",
+    "negative item size",
+    "section exceeds the 64-bit address space",
+    "section exceeds the host buffer size limit",
+)
 
 _NAME = r"[A-Za-z_.$][A-Za-z_.$0-9]*"
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
@@ -144,7 +153,7 @@ class Assembler:
                 raise self._error(lineno, str(error)) from None
 
     def _parse_line(self, raw: str, lineno: int) -> None:
-        text = without_comment(raw).strip()
+        text = without_comment(raw, scan=self.isa._scanner).strip()
         while label := LABEL_RE.prefixmatch(text):
             if label[1] == ".":
                 raise self._error(lineno, "cannot redefine the location counter")
@@ -154,7 +163,7 @@ class Assembler:
             return
         parts = text.split(maxsplit=1)
         head = parts[0].lower()
-        args = split_operands(parts[1]) if len(parts) == 2 else []
+        args = split_operands(parts[1], scan=self.isa._scanner) if len(parts) == 2 else []
         if head.startswith("."):
             self._directive(head, args, lineno)
         else:
@@ -320,6 +329,8 @@ class Assembler:
         """Place each item and return the end address of each section."""
         bases = {".text": self.text_base, ".data": self.data_base}
         cursor = bases.copy()
+        budget = self.section_limit or 0
+        budget_bits = budget.bit_length()
         for item in self.items:
             here = cursor[item.section]
             item.address = here
@@ -332,32 +343,26 @@ class Assembler:
                 item.size = 4 * len(self._expand(item, here))
             elif item.kind == "space":
                 item.size = self._eval(item.args[0], item, here)
-            elif item.kind == "align":
+            if item.kind == "align":
                 boundary = self._eval(item.args[0], item, here)
-                if item.text != ".balign":
-                    if (
-                        self.section_limit is not None
-                        and not 0 <= boundary < self.section_limit.bit_length()
-                    ):
-                        raise self._error(
-                            item.line, "alignment exponent exceeds the bounded section size"
-                        )
-                    if not 0 <= boundary < 64:
-                        raise self._error(item.line, "invalid alignment exponent")
-                    boundary = 1 << boundary
-                if boundary <= 0:
-                    raise self._error(item.line, "alignment must be positive")
-                item.size = (-here) % boundary
-            end = here + item.size
-            size = end - bases[item.section]
-            if self.section_limit is not None and (item.size < 0 or size > self.section_limit):
-                raise self._error(item.line, "assembly exceeds the bounded section size")
-            if item.size < 0:
-                raise self._error(item.line, "negative item size")
-            if here > MASK64 or end > 1 << 64:
-                raise self._error(item.line, "section exceeds the 64-bit address space")
-            if size > sys.maxsize:
-                raise self._error(item.line, "section exceeds the host buffer size limit")
+                result = _encoding.PlaceAligned(
+                    bases[item.section],
+                    here,
+                    item.text != ".balign",
+                    boundary < 0,
+                    abs(boundary),
+                    budget,
+                    budget_bits,
+                    sys.maxsize,
+                )
+            else:
+                result = _encoding.Place(
+                    bases[item.section], here, item.size < 0, abs(item.size), budget, sys.maxsize
+                )
+            if result < len(_PLACEMENT_ERRORS):
+                raise self._error(item.line, _PLACEMENT_ERRORS[result])
+            end = result - len(_PLACEMENT_ERRORS)
+            item.size = end - here
             cursor[item.section] = end
         return cursor
 
@@ -639,62 +644,51 @@ def _expr(
     return left, at
 
 
-def _unquoted(text: str) -> Iterator[tuple[int, str]]:
-    """Yield only characters outside string and character literals."""
-    quote = ""
-    escaped = False
-    for at, char in enumerate(text):
-        if quote:
-            if char == quote and not escaped:
-                quote = ""
-            escaped = char == "\\" and not escaped
-        elif char in "\"'":
-            quote = char
-        else:
-            yield at, char
-    if quote:
-        raise ValueError("unterminated quoted literal")
+# An ordinary run clears at most one pending escape and otherwise leaves
+# the scanner unchanged. Pass its first code point in a single transition.
+_EVENTS: Final = re.compile(r"""['"\\(),#/]|[^'"\\(),#/]++""")
+_SCAN_ERRORS: Final = {6: "unbalanced parenthesis", 7: "unterminated quoted literal"}
 
 
-def without_comment(text: str) -> str:
+def _groups(text: str, comments: bool) -> Iterator[str]:
+    """Yield comment-free text or top-level operand groups in one pass."""
+    state = start = 0
+    for match in _EVENTS.finditer(text):
+        at = match.start()
+        state = _encoding.ScanStep(state, ord(text[at]), comments, text.startswith("/", at + 1))
+        if state == 5:
+            yield text[start:at]
+            if comments:
+                return
+            state = 0
+            start = at + 1
+        elif state == 6:
+            raise ValueError(_SCAN_ERRORS[state])
+    status = _encoding.ScanEnd(state)
+    if status != 5:
+        raise ValueError(_SCAN_ERRORS[status])
+    yield text[start:]
+
+
+def without_comment(text: str, *, scan: dialect.Scanner | None = None) -> str:
     """Discard line comments, preserving quoted strings and character constants."""
-    if '"' not in text and "'" not in text:
+    if scan is None and '"' not in text and "'" not in text:
         return text.partition("#")[0].partition("//")[0]
-    for at, char in _unquoted(text):
-        if char == "#" or text.startswith("//", at):
-            return text[:at]
-    return text
+    return next((scan or _groups)(text, True))
 
 
-def split_operands(text: str) -> list[str]:
+def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[str]:
     """Split on commas outside parentheses and outside quotes."""
     if not text.strip():
         return []
-    if '"' not in text and "'" not in text and "(" not in text and ")" not in text:
+    if scan is None and '"' not in text and "'" not in text and "(" not in text and ")" not in text:
         fields = text.split(",")
     else:
-        fields = _operand_groups(text)
+        fields = (scan or _groups)(text, False)
     out = [field.strip() for field in fields]
     if not all(out):
         raise ValueError("missing operand")
     return out
-
-
-def _operand_groups(text: str) -> Iterator[str]:
-    depth = start = 0
-    for at, char in _unquoted(text):
-        if char == "(":
-            depth += 1
-        elif char == ")":
-            depth -= 1
-            if depth < 0:
-                raise ValueError("unbalanced parenthesis")
-        elif char == "," and depth == 0:
-            yield text[start:at]
-            start = at + 1
-    if depth:
-        raise ValueError("unbalanced parenthesis")
-    yield text[start:]
 
 
 def _unescape(text: str) -> str:
