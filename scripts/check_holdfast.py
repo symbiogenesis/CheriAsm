@@ -3,6 +3,8 @@
 
 import argparse
 import ctypes
+import hashlib
+import json
 import subprocess
 import sys
 from collections.abc import Callable
@@ -15,11 +17,15 @@ from types import ModuleType
 from typing import override
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    root = Path(__file__).resolve().parents[1]
+    sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
+lazy from scripts import qualify_holdfast
 
-EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+SCRIPTS = Path(__file__).resolve().parent
+EXAMPLES = SCRIPTS.parent / "examples"
+THEOREMS = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
 
 
 @dataclass(frozen=True)
@@ -41,20 +47,18 @@ class _HoldFastDialect(dialect.Dialect):
         return word
 
 
-def _prove(gallina: str) -> None:
+def _prove(gallina: str, proofs: bytes) -> None:
     """Check the actual translation with fresh compilation and a closed assumption audit."""
     ledger = import_module("toolchain.solver_ledger")
     rocq = import_module("toolchain.rocq_cache")
-    proofs = Path(__file__).with_name("EncodingProofs.v").read_bytes()
     for text in (gallina, proofs.decode("utf-8")):
         if ledger.ledger(text):
             raise ValueError("unexpected trusted obligations in encoder proofs")
-    theorems = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
     try:
         axioms, _, _ = rocq.verify_gallina_units(
             [("EncodingSource.v", gallina.encode("utf-8")), ("EncodingProofs.v", proofs)],
             audit_imports=("EncodingProofs",),
-            theorem_refs=[f"EncodingProof.{name}" for name in theorems],
+            theorem_refs=[f"EncodingProof.{name}" for name in THEOREMS],
             module_name="EncodingProof",
             use_cache=False,
         )
@@ -94,6 +98,15 @@ def _check_abi(name: str, values: tuple[int | bool, ...]) -> None:
 
 def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
     """Compile the u64 specialization and keep only the loaded Linux library in memory."""
+    native, _ = _compile_native(
+        isa, root, (SCRIPTS / "bounded.hf").read_bytes(), (SCRIPTS / "encoding_abi.c").read_bytes()
+    )
+    return native
+
+
+def _compile_native(
+    isa: dialect.Dialect, root: Path, bounded: bytes, abi: bytes
+) -> tuple[_HoldFastDialect, dict[str, str]]:
     if sys.platform != "linux" or ctypes.sizeof(ctypes.c_ulong) != 8:
         raise ValueError("run --native on LP64 Linux or in WSL")
     cc = which("cc")
@@ -101,11 +114,14 @@ def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
         raise ValueError("--native requires a C11 compiler named cc")
     _toolchain(root)
     lowering = import_module("toolchain.sync_lowering")
-    scripts = Path(__file__).resolve().parent
     with TemporaryDirectory(prefix="cheriasm-native-") as tmp:
         source = Path(tmp) / "bounded.c"
         library = Path(tmp) / "encoder.so"
-        lowering.lower_file(root.resolve(), scripts / "bounded.hf", output_c=source)
+        module = Path(tmp) / "bounded.hf"
+        shim = Path(tmp) / "encoding_abi.c"
+        module.write_bytes(bounded)
+        shim.write_bytes(abi)
+        lowering.lower_file(root.resolve(), module, output_c=source)
         command = [
             cc,
             "-std=c11",
@@ -113,12 +129,16 @@ def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
             "-shared",
             "-include",
             str(source),
-            str(scripts / "encoding_abi.c"),
+            str(shim),
             "-o",
             str(library),
         ]
         subprocess.run(command, check=True, timeout=60)
         loaded = ctypes.CDLL(str(library))
+        artifacts = {
+            "lowered_c": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "library": hashlib.sha256(library.read_bytes()).hexdigest(),
+        }
 
     word = ctypes.c_ulong
     loaded.encode_fit.argtypes = [word, word, ctypes.c_int, ctypes.c_int, word]
@@ -134,17 +154,21 @@ def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
             raise ValueError(f"expected a u64 from {name}")
         return result
 
-    return _HoldFastDialect(isa.table, call)
+    return _HoldFastDialect(isa.table, call), artifacts
 
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:
     """Use a trusted HoldFast checkout. Parse and elaborate once per encoder."""
+    candidate, gallina = _prepare_pure(isa, root, (SCRIPTS / "encoding.hf").read_bytes())
+    if prove:
+        _prove(gallina, (SCRIPTS / "EncodingProofs.v").read_bytes())
+    return candidate
+
+
+def _prepare_pure(isa: dialect.Dialect, root: Path, source: bytes) -> tuple[_HoldFastDialect, str]:
     pure = _toolchain(root)
-    source = Path(__file__).with_name("encoding.hf").read_bytes()
     engine = pure._Elaborator()
     translation = pure._translate(source, pure.parse_module(source), elaborator=engine)
-    if prove:
-        _prove(translation.gallina)
 
     def call(name: str, *arguments: int | bool) -> int:
         _, function = engine.functions[name]
@@ -162,7 +186,15 @@ def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> d
             raise ValueError(f"expected a Nat from {name}")
         return result
 
-    return _HoldFastDialect(isa.table, call)
+    gallina = translation.gallina
+    if not isinstance(gallina, str) or not gallina:
+        raise ValueError("missing HoldFast translation")
+    return _HoldFastDialect(isa.table, call), gallina
+
+
+def assemble(isa: dialect.Dialect, source: str) -> bytes:
+    unit = asm.Assembler(source, isa=isa, section_limit=16 * 1024 * 1024)
+    return image.elf_bytes(*unit.assemble(record_sites=False))
 
 
 def check(
@@ -217,13 +249,9 @@ def check(
     for delta in (-1_048_578, -1, 1_048_574, 1_048_576):
         compare("cjal", [1, pc + delta], refuse=delta != 1_048_574)
 
-    def assemble(isa: dialect.Dialect) -> bytes:
-        unit = asm.Assembler(source, isa=isa, section_limit=16 * 1024 * 1024)
-        return image.elf_bytes(*unit.assemble(record_sites=False))
-
-    expected = assemble(reference)
+    expected = assemble(reference, source)
     for encoder in encoders[1:]:
-        if assemble(encoder) != expected:
+        if assemble(encoder, source) != expected:
             raise ValueError("HoldFast and Python ELF bytes differ")
     return count
 
@@ -233,7 +261,13 @@ def main() -> None:
     parser.add_argument(
         "--holdfast-root", required=True, type=Path, help="trusted HoldFast checkout"
     )
-    parser.add_argument("--source", type=Path, default=EXAMPLES / "copy.s")
+    parser.add_argument("--source", type=Path, help="comparison assembly input (default copy.s)")
+    parser.add_argument("--freehold-root", type=Path, help="FreeHold checkout for qualification")
+    parser.add_argument(
+        "--qualify",
+        action="store_true",
+        help="require proofs, native packing, consumer tables and negative controls",
+    )
     parser.add_argument(
         "--prove", action="store_true", help="replay the Rocq proofs on Linux or in WSL"
     )
@@ -243,15 +277,27 @@ def main() -> None:
         help="also compile and compare the u64 version on Linux or in WSL",
     )
     args = parser.parse_args()
+    if args.qualify:
+        if args.freehold_root is None or args.source is not None:
+            parser.error("--qualify requires --freehold-root and uses fixed assembly sources")
+        if sys.platform != "linux":
+            parser.error("run --qualify on Linux or in WSL")
+    elif args.freehold_root is not None:
+        parser.error("--freehold-root requires --qualify")
     if args.prove and sys.platform == "win32":
         parser.error("run --prove in WSL with HoldFast's Linux toolchain")
     if args.native and sys.platform != "linux":
         parser.error("run --native on Linux or in WSL")
     try:
+        if args.qualify:
+            report = qualify_holdfast.qualify(args.holdfast_root, args.freehold_root)
+            sys.stdout.write(json.dumps(report, sort_keys=True, indent=2) + "\n")
+            return
+        source = args.source if args.source is not None else EXAMPLES / "copy.s"
         isa = dialect.load(EXAMPLES / "dialect-table.json")
         candidate = with_holdfast(isa, args.holdfast_root, prove=args.prove)
         native = with_native(isa, args.holdfast_root) if args.native else None
-        count = check(isa, candidate, args.source.read_text(encoding="utf-8"), native=native)
+        count = check(isa, candidate, source.read_text(encoding="utf-8"), native=native)
     except (
         OSError,
         RuntimeError,
@@ -263,9 +309,7 @@ def main() -> None:
     if args.prove:
         sys.stdout.write("Rocq checked the pure HoldFast translation with no assumptions.\n")
     modes = "Evaluated and native HoldFast" if args.native else "Evaluated HoldFast"
-    sys.stdout.write(
-        f"{modes} matched Python on {count} encoding cases and {args.source} ELF bytes.\n"
-    )
+    sys.stdout.write(f"{modes} matched Python on {count} encoding cases and {source} ELF bytes.\n")
 
 
 if __name__ == "__main__":
