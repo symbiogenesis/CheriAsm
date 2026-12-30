@@ -194,12 +194,12 @@ def _fence() -> Row:
     )
 
 
-_COMPOSITES: Final[dict[str, tuple[str, ...]]] = {
-    "mem": ("imm", "reg"),
-    "mem0": ("reg",),
-    "index": ("reg", "reg", "imm"),
-    "v0": (),
-}
+_COMPOSITES: Final = frozendict[str, tuple[str, ...]](
+    mem=("imm", "reg"),
+    mem0=("reg",),
+    index=("reg", "reg", "imm"),
+    v0=(),
+)
 
 
 def _validate(row: Row) -> None:

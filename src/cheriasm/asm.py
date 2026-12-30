@@ -39,7 +39,7 @@ _NAME = r"[A-Za-z_.$][A-Za-z_.$0-9]*"
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
 
 # Data directives and their byte widths.
-_DATA_WIDTHS: Final[dict[str, int]] = {".byte": 1, ".half": 2, ".word": 4, ".dword": 8}
+_DATA_WIDTHS: Final = frozendict({".byte": 1, ".half": 2, ".word": 4, ".dword": 8})
 
 _TOKEN = re.compile(
     rf"""
@@ -54,7 +54,9 @@ _TOKEN = re.compile(
     re.VERBOSE,
 )
 
-_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+_ESCAPES: Final = frozendict(
+    {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,18 +540,20 @@ class Assembler:
 # ---------------------------------------------------------------------------
 # Precedence levels for constant and address expressions.
 
-_BINARY_OPERATORS: dict[str, tuple[int, Callable[[int, int], int]]] = {
-    "|": (1, operator.or_),
-    "^": (2, operator.xor),
-    "&": (3, operator.and_),
-    "<<": (4, operator.lshift),
-    ">>": (4, operator.rshift),
-    "+": (5, operator.add),
-    "-": (5, operator.sub),
-    "*": (6, operator.mul),
-    "/": (6, operator.floordiv),
-    "%": (6, operator.mod),
-}
+_BINARY_OPERATORS: Final = frozendict[str, tuple[int, Callable[[int, int], int]]](
+    {
+        "|": (1, operator.or_),
+        "^": (2, operator.xor),
+        "&": (3, operator.and_),
+        "<<": (4, operator.lshift),
+        ">>": (4, operator.rshift),
+        "+": (5, operator.add),
+        "-": (5, operator.sub),
+        "*": (6, operator.mul),
+        "/": (6, operator.floordiv),
+        "%": (6, operator.mod),
+    }
+)
 _BOUNDED_EXPRESSION_BITS: Final = 128
 
 
@@ -805,7 +809,7 @@ def _expand_snez(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
 
 
 # Ordering-set bits used by fence. A bare fence encodes iorw, iorw.
-_FENCE_BITS = {"i": 8, "o": 4, "r": 2, "w": 1}
+_FENCE_BITS: Final = frozendict(i=8, o=4, r=2, w=1)
 
 
 def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
