@@ -143,7 +143,7 @@ class Assembler:
 
     def _parse_line(self, raw: str, lineno: int) -> None:
         text = without_comment(raw).strip()
-        while label := LABEL_RE.match(text):
+        while label := LABEL_RE.prefixmatch(text):
             if label[1] == ".":
                 raise self._error(lineno, "cannot redefine the location counter")
             self.items.append(AssemblyItem("label", lineno, self.section, text=label[1]))
@@ -436,10 +436,9 @@ class Assembler:
             given = [*given, ""]
         if len(given) != len(wanted):
             raise self._error(item.line, f"{name} takes {len(wanted)} operands, given {len(given)}")
-        out: list[int] = []
-        for spec, text in zip(wanted, given, strict=True):
-            out += self._operand(spec, text, item, pc)
-        return out
+        return [
+            *self._operand(spec, text, item, pc) for spec, text in zip(wanted, given, strict=True)
+        ]
 
     def _operand(self, spec: str, text: str, item: AssemblyItem, pc: int) -> list[int]:
         text = text.strip()
@@ -558,7 +557,7 @@ def _tokenize(text: str, asm: Assembler, line: int) -> list[Token]:
     tokens: list[Token] = []
     at = 0
     while at < len(text):
-        match = _TOKEN.match(text, at)
+        match = _TOKEN.prefixmatch(text, at)
         if not match:
             raise asm._error(line, f"cannot read {text[at:]!r}")
         at = match.end()
