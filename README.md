@@ -55,8 +55,8 @@ and validates the table, checks guards, resolves PC-relative operands and
 passes the slot geometry to HoldFast. The CLI and pinned package use the
 standard-library Python encoder by default.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/fd5e1735f4cf0bdedf55702de460873c8f197775)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/fd5e1735f4cf0bdedf55702de460873c8f197775/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/a16705d9bdc6b65fe7b5f6cc78e80e6c4aa28b6a)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/a16705d9bdc6b65fe7b5f6cc78e80e6c4aa28b6a/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run
@@ -163,6 +163,43 @@ in the assembly example above. This is a host build. The native checks
 supply differential evidence only. `--prove` still covers the pure
 translation, leaving the bounded specialization, lowering, C compiler and
 calling convention outside the proofs.
+
+### Qualify operand packing against both consumer tables
+
+Use trusted local [FreeHold](https://github.com/symbiogenesis/FreeHold/tree/525b14350cb4685059db6ece48d818fd2a310a0b)
+and HoldFast checkouts with the Linux or WSL prerequisites above. From CheriAsm run
+
+```console
+python3 -B scripts/check_holdfast.py --qualify --holdfast-root ../HoldFast --freehold-root ../FreeHold
+```
+
+[Qualification](scripts/qualify_holdfast.py) requires both consumers'
+`tools/generated/dialect-table.json` files. It checks the SHA-256 of each
+snapshot against its own reviewed digest. After a table changes, review
+the changed rows, guard constraints and generated cases before updating
+the corresponding `TABLES` entry. The ordinary comparison still uses the
+bundled example table.
+
+The command performs the fresh [proof replay](#replay-the-operand-proofs)
+and [native build](#compare-native-packing). On each table it compares
+Python, evaluated HoldFast and compiled HoldFast. It exercises every row
+and varies one slot at a time, covering individual encoded bits, bounds,
+misalignment and explicit guard values. It reads back each accepted word
+bit by bit against the table and compares complete ELF bytes and executable
+entries for [copy.s](examples/copy.s) and [packing.s](examples/packing.s).
+
+Two mandatory controls change source snapshots in memory. A stricter
+negative bound must reject the legal minimum and fail the existing Rocq
+proof. A changed field multiplier must compile, produce the expected
+wrong word and fail the same ELF comparison. A missing tool or failure
+to build either changed source stops qualification.
+
+A successful run writes JSON with the input, translation, native artifact
+and ELF digests, proof names, coverage and control results. Capture stdout
+and require exit status zero. The result covers these snapshots and host
+tools. The field sweep samples combinations of operands. All three paths
+share table parsing, guard and PC handling, the assembler and ELF writer.
+Native equivalence and execution under Sail remain outside the proofs.
 
 ## GitFanout
 
