@@ -7,9 +7,9 @@ segments. The implementation uses the Python standard library.
 
 ## Try it
 
-From a checkout, use [uv](https://docs.astral.sh/uv/) to create the development
-environment and install the package in editable mode. The checkout selects
-Python 3.15 by default. The package supports Python 3.12 and later.
+CheriAsm requires **Python 3.15 or later**, including when running directly
+from source. From a checkout, use [uv](https://docs.astral.sh/uv/) to create
+the development environment and install the package in editable mode.
 
 ```console
 uv sync --locked
@@ -45,8 +45,6 @@ uv run --locked python -X dev -W error -m unittest discover -s tests -v
 Ruff checks annotations, imports, API usage and common correctness issues.
 Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
 Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml).
-To run the tests on another supported version without changing the development
-environment, use `uv run --locked --isolated --python 3.12 python -X dev -W error -m unittest discover -s tests`.
 
 ## GitFanout
 
@@ -203,7 +201,8 @@ with SHA-256 `1ee4e6d6bd072110987cfb65ad5f39b5a619a1f0c7866cf2aa84f54375387c04`.
 HoldFast and FreeHold track only `tools/cheriasm-pin.json` for the engine.
 The pin records the repository, a full Git commit ID and the SHA-256 of each
 package file. To update or check it, run these commands from a trusted
-CheriAsm checkout with Python and Git. No package installation is required.
+CheriAsm checkout with Python 3.15 or later and Git. No package installation
+is required.
 
 ```console
 python scripts/sync.py <consumer-tools-directory> --revision <commit> --pin-only
