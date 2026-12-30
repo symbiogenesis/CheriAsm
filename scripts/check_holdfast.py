@@ -7,7 +7,7 @@ import hashlib
 import json
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -162,7 +162,25 @@ def _compile_native(
             raise ValueError(f"expected a u64 from {name}")
         return result
 
-    return _HoldFastDialect(isa.table, call), artifacts
+    loaded.scan_group.argtypes = [ctypes.c_char_p, word, word, ctypes.c_int]
+    loaded.scan_group.restype = word
+
+    def scan(text: str, comments: bool) -> Iterator[str]:
+        data = text.encode("utf-8", "surrogatepass")
+        length = len(data)
+        start = 0
+        while True:
+            stop = loaded.scan_group(data, length, start, comments)
+            if stop in (length + 1, length + 2):
+                raise ValueError(asm._SCAN_ERRORS[stop - length + 5])
+            if not start <= stop <= length:
+                raise RuntimeError("invalid HoldFast scanner boundary")
+            yield data[start:stop].decode("utf-8", "surrogatepass")
+            if stop == length or comments:
+                return
+            start = stop + 1
+
+    return _HoldFastDialect(isa.table, call, _scanner=scan), artifacts
 
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:

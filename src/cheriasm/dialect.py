@@ -3,8 +3,8 @@
 """Load an explicit generated table and supply the authored fence instruction."""
 
 import json
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Final, cast
@@ -379,11 +379,15 @@ def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
 _load_plan = lru_cache(maxsize=512)(_encoding.Load)
 
 
+type Scanner = Callable[[str, bool], Iterator[str]]
+
+
 @dataclass(frozen=True)
 class Dialect:
     """An instruction table and its encoder, including the authored fence row."""
 
     table: dict[str, Row]
+    _scanner: Scanner | None = field(default=None, kw_only=True, repr=False)
 
     def signature(self, mnemonic: str) -> tuple[str, ...]:
         """Return the expected operand-kind tuple for `mnemonic` in source order."""

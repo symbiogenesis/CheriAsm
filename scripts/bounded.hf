@@ -49,3 +49,75 @@ public u64 Insert(u64 word, u64 value, u64 sourceUnit, u64 radix, u64 wordUnit)
         return 4_294_967_296u64;
     }
 }
+
+// UTF-8 never places ASCII punctuation inside a multi-byte encoding.
+// Return the index of the first unquoted comment marker or top-level
+// comma, length for a complete group, or length plus 1 or 2 for errors.
+// The LP64 adapter supplies a readable slice of at most 2^63 - 1 bytes.
+public usize Scan(in Span<byte> data, bool comments)
+    ~> reads(data)
+    requires data.CanRead && data.Length <= 0x7FFFFFFFFFFFFFFFusize
+{
+    var usize depth = 0usize;
+    var u8 quote = 0u8;
+    var bool escaped = false;
+    foreach (let i in 0usize..data.Length)
+    {
+        let code = data[i];
+        if (quote != 0u8)
+        {
+            if (!escaped && code == quote)
+            {
+                quote = 0u8;
+            }
+            escaped = !escaped && code == 92u8;
+        }
+        else
+        {
+            if (code == 34u8 || code == 39u8)
+            {
+                quote = code;
+            }
+            else
+            {
+                if (comments)
+                {
+                    let following = i.SaturatingAdd(1usize);
+                    if (code == 35u8 || (code == 47u8 && following < data.Length &&
+                                         data[following] == 47u8))
+                    {
+                        return i;
+                    }
+                }
+                else
+                {
+                    if (code == 40u8)
+                    {
+                        depth = depth.SaturatingAdd(1usize);
+                    }
+                    if (code == 41u8)
+                    {
+                        if (depth == 0usize)
+                        {
+                            return data.Length + 1usize;
+                        }
+                        depth = depth - 1usize;
+                    }
+                    if (code == 44u8 && depth == 0usize)
+                    {
+                        return i;
+                    }
+                }
+            }
+        }
+    }
+    if (quote != 0u8)
+    {
+        return data.Length + 2usize;
+    }
+    if (depth != 0usize)
+    {
+        return data.Length + 1usize;
+    }
+    return data.Length;
+}
