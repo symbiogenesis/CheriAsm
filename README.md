@@ -66,8 +66,9 @@ uv run --locked --python 3.15.3 python -B scripts/check_holdfast.py --holdfast-r
 ```
 
 The [comparison](scripts/check_holdfast.py) exercises every bundled row,
-checks register, immediate and split branch boundaries including refusals,
-then compares the complete ELF bytes for [copy.s](examples/copy.s).
+checks register and immediate boundaries including refusals, and sets each
+encoded branch and jump displacement bit in isolation. It then compares
+the complete ELF bytes for [copy.s](examples/copy.s).
 Use `--source PATH` to compare another trusted assembly file with the same
 table. Missing HoldFast support or a mismatch fails the command. Both
 encoders share the table and assembler, so agreement leaves the table and
@@ -86,6 +87,39 @@ table = dialect.load(Path("examples/dialect-table.json"))
 isa = with_holdfast(table, Path("../HoldFast"))
 asm.assemble_file(Path("examples/copy.s"), Path("copy.elf"), isa=isa, section_limit=16 << 20)
 ```
+
+### Replay the operand proofs
+
+From CheriAsm on Linux or in WSL, use the trusted HoldFast checkout's
+Python environment and native tools. The proof option runs before the
+same executable comparisons.
+
+```console
+python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --prove
+```
+
+The runner gives Rocq the Gallina emitted while preparing the evaluator
+for [encoding.hf](scripts/encoding.hf). It compiles that translation and
+[the proofs](scripts/EncodingProofs.v) without the proof cache, checks
+`Print Assumptions` for every theorem and runs `rocqchk`. Any unexpected
+assumption fails the command.
+
+* `fit_spec` characterizes acceptance and refusal for sign and magnitude.
+  Accepted magnitudes obey alignment and signed or unsigned bounds.
+  Negative values encode as the span minus the magnitude. Refusal returns
+  the span, outside the field.
+* `insert_spec` gives the arithmetic result for nonzero units and radix
+  with an empty destination field. Other inputs return the sentinel 2³².
+* `insert_fields` proves the inserted field reads back as the selected
+  source digits, with the lower and higher digits unchanged.
+* `insert_bound` preserves a word bound divisible by the destination unit
+  times the radix. For a 32-bit word, this covers a field ending at or
+  below bit 31.
+
+These theorems cover the mathematical translation. They assume the supplied
+field geometry for each insertion. They leave the HoldFast translator and
+evaluator, Python adapter, instruction table and target execution outside
+the proof.
 
 ## GitFanout
 

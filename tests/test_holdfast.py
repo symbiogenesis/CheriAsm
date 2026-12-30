@@ -15,6 +15,17 @@ class HoldFastTests(unittest.TestCase):
         with TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, "missing HoldFast"):
             check_holdfast.with_holdfast(dialect.Dialect({}), Path(root))
 
+    def test_split_jump_fields_detect_a_permuted_immediate(self) -> None:
+        reference = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")
+        row = reference.table["cjal"]
+        rd, target = row.slots
+        # Rotate bits 1..4. An all-ones value alone cannot distinguish the two layouts.
+        pieces = tuple(piece for piece in target.pieces if piece != (24, 21, 4, 1))
+        changed = replace(target, pieces=(*pieces, (24, 24, 1, 1), (23, 21, 4, 2)))
+        candidate = dialect.Dialect({**reference.table, "cjal": replace(row, slots=(rd, changed))})
+        with self.assertRaisesRegex(ValueError, "cjal"):
+            check_holdfast.check(reference, candidate, "ret")
+
     def test_comparison_detects_changed_words_and_refusals(self) -> None:
         reference = dialect.load(check_holdfast.EXAMPLES / "dialect-table.json")
         row = reference.table["addi"]
