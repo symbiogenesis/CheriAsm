@@ -4,10 +4,13 @@
 import hashlib
 import json
 import platform
-from collections.abc import Callable
+import struct
+from collections.abc import Callable, Iterator
 from dataclasses import replace
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from cheriasm import _encoding, asm, dialect, image
 from scripts import check_holdfast as hf
@@ -31,6 +34,160 @@ ELF_DIGESTS = {
 
 def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+# Frozen before the ELF migration with CheriAsm 35fc5ab5a83227835b190a42025d93deef872ec7.
+READER_DIGEST = "2e162cd51042051960540467990364474ea71f7dc182ac9b93deb54ec386243c"
+
+
+def _reader_inputs() -> Iterator[bytes]:
+    """Exercise an unaligned load, a last-byte load and all truncated prefixes."""
+    sections = [
+        image.FixedSection(".text", 0x1000, b"code", executable=True),
+        image.FixedSection(".ro", 0x1103, b"abcd"),
+        image.FixedSection(".data", 2**64 - 1, b"x", writable=True),
+    ]
+    raw = image.elf_bytes(sections, {}, 0x1000)
+    yield raw
+    for length in range(len(raw)):
+        yield raw[:length]
+    for index in range(len(raw)):
+        for mask in (1, 128, 255):
+            yield raw[:index] + bytes([raw[index] ^ mask]) + raw[index + 1 :]
+    # Independently vary the read-only load around the named section. Include
+    # empty and zero-fill extents, extra flag bits, and a displaced file origin.
+    program = struct.Struct("<IIQQQQQQ")
+    at = 64 + program.size
+    offset = program.unpack_from(raw, at)[2]
+    for start in range(0x10FF, 0x1108):
+        for stored in (0, 1, 3, 4, 5, 8):
+            for memory in (0, 3, 4, 8):
+                for flags in (0, 4, 5, 6, 12):
+                    changed = bytearray(raw)
+                    origin = offset + start - 0x1103
+                    program.pack_into(
+                        changed, at, 1, flags, origin, start, start, stored, memory, 1
+                    )
+                    yield bytes(changed)
+
+
+def _check_readers() -> dict[str, int | str]:
+    """Compare complete read results and the first diagnostic from each reader."""
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    for raw in _reader_inputs():
+        for mode in range(3):
+            try:
+                if mode == 2:
+                    section = image.read_only_section(raw, ".ro")
+                    result = (section.name, section.addr, section.data.hex())
+                else:
+                    loads = image.read_fixed_loads(raw, allow_empty_loads=bool(mode))
+                    result = (
+                        loads.entry,
+                        [(seg.address, seg.flags, seg.data.hex()) for seg in loads.segments],
+                    )
+                accepted += 1
+            except ValueError as exc:
+                result = str(exc)
+                refused += 1
+            digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != READER_DIGEST:
+        raise ValueError(f"ELF reader result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
+ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds")
+
+
+def _compare_readers(call: Callable[..., int]) -> dict[str, int | str]:
+    """Compare every distinct decision made by the host with the pure evaluator."""
+    seen: set[str] = set()
+
+    @cache
+    def check(name: str, *args: int) -> int:
+        generated = getattr(_encoding, name)(*args)
+        evaluated = call(name, *args)
+        if (
+            not isinstance(generated, int)
+            or type(generated) is not type(evaluated)
+            or generated != evaluated
+        ):
+            raise RuntimeError(f"ELF evaluator mismatch for {name}{args}")
+        seen.add(name)
+        return generated
+
+    class Compared:
+        def __getattr__(self, name: str) -> Callable[..., int]:
+            return lambda *args: check(name, *args)
+
+    # Only the isolated qualification process installs the observer.
+    with patch.object(image, "_encoding", Compared()):
+        results = _check_readers()
+    if seen != {
+        "ProgramTable",
+        "SectionTable",
+        "ContainsExtent",
+        "LoadExtent",
+        "FixedLoad",
+        "DisjointAfter",
+        "ReadOnly",
+        "Carrier",
+        "SectionAlignment",
+        "AlignFile",
+    }:
+        raise ValueError(f"incomplete ELF policy coverage: {sorted(seen)}")
+    results["distinct_calls"] = check.cache_info().currsize
+    return results
+
+
+# Capture output operands and the first diagnostic, including reversed branches.
+PSEUDO_DIGEST = "a4b0c5f0d684868be6aed326b7dcd085c1b8c1b6491d7299c9cfa35802d794a4"
+
+
+def _check_pseudos(call: Callable[..., int] | None = None) -> dict[str, int | str]:
+    plans = []
+    refused = 0
+    unit = asm.Assembler("", isa=dialect.Dialect({}))
+    unit.strict = True
+    for name, expand in sorted(asm.PSEUDO_INSTRUCTIONS.items()):
+        if name in {"li", "la", "fence"}:
+            continue
+        if call is not None and call(f"Expand{name.capitalize()}") != asm._TEMPLATES[name]:
+            raise ValueError(f"pseudoinstruction evaluator mismatch for {name}")
+        for args in (
+            [],
+            ["cra"],
+            [". + 18"],
+            ["t1", "x13"],
+            ["x9", "mstatus"],
+            ["0x340", "ca2"],
+            ["x31", ". - 4"],
+            ["x7", "c17", ". + 12"],
+            ["missing", "unknown", ". - 24"],
+            ["x0", "x0", "x0", "x0"],
+        ):
+            item = asm.AssemblyItem("insn", 7, ".text", text=name, args=args, address=PC)
+            try:
+                result = expand(unit, item, PC)
+            except dialect.AsmError as error:
+                result = str(error)
+                refused += 1
+            plans.append((name, args, result))
+    digest = _digest(json.dumps(plans, separators=(",", ":")).encode())
+    if digest != PSEUDO_DIGEST:
+        raise ValueError(f"pseudoinstruction expansion changed: {digest}")
+    for mask in range(16):
+        bits = tuple(bool(mask & (1 << i)) for i in range(3, -1, -1))
+        order = "".join(c for c, bit in zip("iorw", bits, strict=True) if bit)
+        args = [order.upper() * 2, order] if order else []
+        item = asm.AssemblyItem("insn", 7, ".text", text="fence", args=args, address=PC)
+        expected = mask or 15
+        if unit._expand(item, PC) != [("fence", [expected, expected])]:
+            raise ValueError(f"fence expansion changed for {mask}")
+        if call is not None and call("Ordering", *bits) != expected:
+            raise ValueError(f"fence evaluator mismatch for {mask}")
+    return {"accepted": len(plans) - refused, "refused": refused, "sha256": digest, "fences": 16}
 
 
 def _immediates() -> list[int]:
@@ -271,6 +428,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
                 *generate.SOURCES,
                 "generate_holdfast.py",
                 "EncodingProofs.v",
+                "ElfProofs.v",
                 "bounded.hf",
                 "encoding_abi.c",
                 "check_holdfast.py",
@@ -286,6 +444,11 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         first, root, data["encoding.hf"], immediate=data["immediate.hf"]
     )
     plans = _check_immediates(pure.plan)
+    templates, _ = hf._evaluator(root, data["pseudo.hf"])
+    pseudos = _check_pseudos(templates)
+    policy, elf_translation = hf._evaluator(root, data["elf.hf"])
+    readers = _compare_readers(policy)
+    hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
     hf._prove(gallina, data["EncodingProofs.v"])
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
     results = {}
@@ -310,14 +473,21 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/2",
+        "schema": "cheriasm-packing/3",
+        "elf_readers": readers,
         "immediate_plans": plans,
+        "fixed_pseudoinstructions": pseudos,
         "accepted": True,
         "python": platform.python_version(),
         "machine": platform.machine(),
         "inputs_sha256": {name: _digest(content) for name, content in data.items()},
-        "artifacts_sha256": {"pure_gallina": _digest(gallina.encode()), **artifacts},
+        "artifacts_sha256": {
+            "pure_gallina": _digest(gallina.encode()),
+            "elf_gallina": _digest(elf_translation.encode()),
+            **artifacts,
+        },
         "pure_theorems": hf.THEOREMS,
+        "elf_theorems": ELF_THEOREMS,
         "native_evidence": "differential",
         "tables": results,
         "controls": [

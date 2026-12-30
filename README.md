@@ -3,8 +3,9 @@
 CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
-segments. HoldFast defines operand packing and the `li` and `la` plans.
-The Python host runs their generated bindings with the standard library.
+segments. HoldFast defines operand packing, pseudoinstruction plans and
+ELF layout and load checks. The Python host runs the generated bindings
+with the standard library.
 
 ## Try it
 
@@ -47,7 +48,7 @@ Ruff checks annotations, imports, API usage and common correctness issues.
 Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
 Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml).
 
-## HoldFast instruction planning and operand packing
+## HoldFast instruction planning, operand packing and ELF checks
 
 The CLI, wheel and pinned packages use the same
 [generated host bindings](src/cheriasm/_encoding.py). A cold checkout
@@ -64,16 +65,33 @@ signed high and low displacement window before emitting the two parts.
 The adapter unpacks each 23-bit record into an opcode and its operands.
 It caches immutable `li` plans and computes slot geometry on first use.
 
+The [fixed templates](scripts/pseudo.hf) select the opcode, operand
+order, literal arguments and register, CSR or expression inputs for
+each single-instruction alias. The host decodes each template once
+and resolves its arguments in output order. This preserves which
+operand a diagnostic names when both reversed branch sources are
+invalid. The ordering-set function handles repeated letters and the
+bare `fence` default.
+
+The [ELF policy](scripts/elf.hf) chooses section and table alignment,
+checks table and load extents and enforces the fixed-image permission
+rules. The writer shares each placement between both headers.
+For a named read-only section, the policy distinguishes disjoint,
+duplicate and incomplete loads from a covering read-only load.
+The latter yields the byte offset to compare. Extent ends are exact
+natural numbers, so the last byte of the 64-bit address space is usable.
+
 The host still parses tables and assembly, applies operand guards,
-resolves symbols and PC-relative targets, iterates layout and writes
-ELF files. Python also supplies package imports, the CLI, build tools
-and tests. The pure compiler supports natural numbers and Booleans.
+resolves symbols and PC-relative targets, iterates layout, sorts
+segments, compares the loaded bytes and reads and writes ELF records.
+Python also supplies package imports, the CLI, build tools and tests.
+The pure compiler supports natural numbers and Booleans.
 A standalone port also needs host interfaces for text, files and
 processes and replacements for both consumers' Python imports.
 
 ### Regenerate or compare the bindings
 
-Edit the two HoldFast sources. The [generator](scripts/generate_holdfast.py)
+Edit the corresponding HoldFast source. The [generator](scripts/generate_holdfast.py)
 checks each module with HoldFast's `check_source` and passes the result
 to `toolchain.pure_host.emit`. It records the source digests in the
 generated module. Commit the regenerated module with the sources.
@@ -111,7 +129,8 @@ own source and table. It accepts the same source, table, output and
 uv run --locked --python 3.15.3 python -B scripts/assemble_holdfast.py examples/copy.s --table examples/dialect-table.json -o copy.elf --holdfast-root ../HoldFast
 ```
 
-The command evaluates the two HoldFast modules directly by default. On Linux or in WSL,
+The command evaluates the packing and immediate modules directly by default.
+It uses the generated bindings for fixed templates and ELF policy. On Linux or in WSL,
 add `--prove` for a [proof replay](#replay-the-operand-proofs) before
 assembly, or `--native` to select the [compiled encoder](#compare-native-packing).
 Select one at a time. The proofs cover only the pure packing translation.
@@ -225,20 +244,37 @@ with [the previous encoder](https://github.com/symbiogenesis/CheriAsm/tree/a7f56
 These fixed comparisons detect shared changes in instruction choice,
 layout or output bytes. Review intended changes before refreshing them.
 
+The template checks compare each generated plan with its direct
+evaluation. They check instruction operands and first diagnostics
+against results from [the previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/35fc5ab5a83227835b190a42025d93deef872ec7)
+and exercise every named fence mask.
+
+The ELF checks vary each byte of a fixed image, try every truncated
+prefix and vary the location, size and permissions of a read-only load.
+They compare each distinct call to the policy with its pure evaluation
+and check the accepted results and first diagnostics against the previous
+readers. [Three more proofs](scripts/ElfProofs.v) replay on the freshly
+translated ELF module. `load_extent` characterizes file and address
+bounds. `carrier_spec` characterizes a complete, unique read-only
+mapping given the prior-load flag. `carrier_bounds` puts the resulting
+slice inside the stored bytes of the segment. These theorems cover the
+pure decisions. The byte parser, iteration and external inputs remain
+outside the proofs.
+
 Two mandatory controls change source snapshots in memory. A stricter
 negative bound must reject the legal minimum and fail the existing Rocq
 proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/2` JSON with the input,
+A successful run writes `cheriasm-packing/3` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host
 tools. The field sweep samples combinations of operands. All three paths
 share table parsing, guard and PC handling, the assembler and ELF writer.
-The host emitter, immediate plans, native equivalence and execution under
-Sail remain outside the proofs.
+The host emitter, pseudoinstruction plans, native equivalence and
+execution under Sail remain outside the proofs.
 
 ## GitFanout
 

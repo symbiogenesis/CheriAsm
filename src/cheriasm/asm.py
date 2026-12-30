@@ -17,7 +17,7 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Final, Literal, cast
 
-from . import dialect, image
+from . import _encoding, dialect, image
 from .dialect import AsmError
 
 # Expanded instruction ready for encoding: a mnemonic in the selected dialect and its
@@ -769,51 +769,73 @@ def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     return list(_instructions(cd, plan))
 
 
-def _require_operand_count(asm: Assembler, item: AssemblyItem, count: int) -> None:
-    if len(item.args) != count:
-        raise asm._error(item.line, f"{item.text} takes {count} operands, given {len(item.args)}")
+# Decode fixed HoldFast templates once, independent of the selected table.
+_OPCODES: Final = (
+    "",
+    "addi",
+    "xori",
+    "sub",
+    "sltiu",
+    "sltu",
+    "csrrs",
+    "csrrw",
+    "cjal",
+    "cjalr",
+    "beq",
+    "bne",
+    "bge",
+    "blt",
+    "bltu",
+    "bgeu",
+)
+_LITERALS: Final = (0, 1, -1)
 
 
-def _expand_nop(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 0)
-    return [("addi", [0, 0, 0])]
+def _fixed(plan: int) -> PseudoInstructionExpander:
+    opcode, fields = divmod(plan, 4096)
+    first, rest = divmod(fields, 256)
+    second, third = divmod(rest, 16)
+    selectors = (first, second, third) if third else (first, second)
+    if not 0 < opcode < len(_OPCODES) or not all(selectors):
+        raise ValueError("invalid HoldFast pseudoinstruction")
+    name = _OPCODES[opcode]
+    sources = tuple(divmod(value, 4) for value in selectors)
+    inputs = sorted(index for index, _ in sources if index)
+    count = len(inputs)
+    if inputs != list(range(1, count + 1)) or any(pos and kind == 3 for pos, kind in sources):
+        raise ValueError("invalid HoldFast operand selector")
 
+    # No operand parsing is needed for nop and ret. The caller owns the list.
+    literals = tuple(_LITERALS[kind - 1] for _, kind in sources) if not count else ()
 
-def _expand_mv(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [("addi", [asm._register(item.args[0], item), asm._register(item.args[1], item), 0])]
+    def expand(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
+        if len(item.args) != count:
+            raise asm._error(
+                item.line, f"{item.text} takes {count} operands, given {len(item.args)}"
+            )
+        if literals:
+            return [(name, list(literals))]
+        operands = []
+        for position, kind in sources:
+            if not position:
+                operands.append(_LITERALS[kind - 1])
+            elif kind == 0:
+                operands.append(asm._register(item.args[position - 1], item))
+            elif kind == 1:
+                operands.extend(asm._operand("csr", item.args[position - 1], item, pc))
+            else:
+                operands.append(asm._eval(item.args[position - 1], item, pc))
+        return [(name, operands)]
 
-
-def _expand_not(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [("xori", [asm._register(item.args[0], item), asm._register(item.args[1], item), -1])]
-
-
-def _expand_neg(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [("sub", [asm._register(item.args[0], item), 0, asm._register(item.args[1], item)])]
-
-
-def _expand_seqz(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [("sltiu", [asm._register(item.args[0], item), asm._register(item.args[1], item), 1])]
-
-
-def _expand_snez(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [("sltu", [asm._register(item.args[0], item), 0, asm._register(item.args[1], item)])]
-
-
-# Ordering-set bits used by fence. A bare fence encodes iorw, iorw.
-_FENCE_BITS: Final = frozendict(i=8, o=4, r=2, w=1)
+    return expand
 
 
 def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
     ordering = text.strip().lower()
-    if not ordering:
-        return 0b1111
-    if all(c in _FENCE_BITS for c in ordering):
-        return sum(_FENCE_BITS[c] for c in set(ordering))
+    if all(c in "iorw" for c in ordering):
+        return _encoding.Ordering(
+            "i" in ordering, "o" in ordering, "r" in ordering, "w" in ordering
+        )
     return asm._eval(text, item, item.address)
 
 
@@ -824,102 +846,38 @@ def _expand_fence(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
     return [("fence", [_fence_set(asm, item, pred), _fence_set(asm, item, succ)])]
 
 
-def _branch_zero(mnemonic: str, *, swap: bool) -> PseudoInstructionExpander:
-    def build(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
-        _require_operand_count(asm, item, 2)
-        reg = asm._register(item.args[0], item)
-        target = asm._eval(item.args[1], item, pc)
-        operands = [0, reg, target] if swap else [reg, 0, target]
-        return [(mnemonic, operands)]
-
-    return build
-
-
-def _branch_swapped(mnemonic: str) -> PseudoInstructionExpander:
-    def build(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
-        _require_operand_count(asm, item, 3)
-        return [
-            (
-                mnemonic,
-                [
-                    asm._register(item.args[1], item),
-                    asm._register(item.args[0], item),
-                    asm._eval(item.args[2], item, pc),
-                ],
-            )
-        ]
-
-    return build
-
-
-def _expand_csrr(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [
-        (
-            "csrrs",
-            [asm._register(item.args[0], item), *asm._operand("csr", item.args[1], item, pc), 0],
-        )
-    ]
-
-
-def _expand_csrw(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 2)
-    return [
-        (
-            "csrrw",
-            [0, *asm._operand("csr", item.args[0], item, pc), asm._register(item.args[1], item)],
-        )
-    ]
-
-
-def _expand_j(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 1)
-    return [("cjal", [0, asm._eval(item.args[0], item, pc)])]
-
-
-def _expand_call(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
-    _require_operand_count(asm, item, 1)
-    return [("cjal", [1, asm._eval(item.args[0], item, pc)])]
-
-
-def _expand_ret(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    """Jump through the backward-edge sentry without writing a link register."""
-    _require_operand_count(asm, item, 0)
-    return [("cjalr", [0, 1, 0])]
-
-
-def _expand_cjr(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
-    """Use cjr alongside cjal and cjalr. This dialect has only the capability jump."""
-    _require_operand_count(asm, item, 1)
-    return [("cjalr", [0, asm._register(item.args[0], item), 0])]
-
+_TEMPLATES: Final = frozendict[str, int | PseudoInstructionExpander](
+    {
+        "nop": _encoding.ExpandNop(),
+        "mv": _encoding.ExpandMv(),
+        "not": _encoding.ExpandNot(),
+        "neg": _encoding.ExpandNeg(),
+        "seqz": _encoding.ExpandSeqz(),
+        "snez": _encoding.ExpandSnez(),
+        "li": _expand_li,
+        "la": _expand_la,
+        "fence": _expand_fence,
+        "csrr": _encoding.ExpandCsrr(),
+        "csrw": _encoding.ExpandCsrw(),
+        "j": _encoding.ExpandJ(),
+        "call": _encoding.ExpandCall(),
+        "ret": _encoding.ExpandRet(),
+        "cjr": _encoding.ExpandCjr(),
+        "beqz": _encoding.ExpandBeqz(),
+        "bnez": _encoding.ExpandBnez(),
+        "blez": _encoding.ExpandBlez(),
+        "bgez": _encoding.ExpandBgez(),
+        "bltz": _encoding.ExpandBltz(),
+        "bgtz": _encoding.ExpandBgtz(),
+        "bgt": _encoding.ExpandBgt(),
+        "ble": _encoding.ExpandBle(),
+        "bgtu": _encoding.ExpandBgtu(),
+        "bleu": _encoding.ExpandBleu(),
+    }
+)
 
 PSEUDO_INSTRUCTIONS: Final[dict[str, PseudoInstructionExpander]] = {
-    "nop": _expand_nop,
-    "mv": _expand_mv,
-    "not": _expand_not,
-    "neg": _expand_neg,
-    "seqz": _expand_seqz,
-    "snez": _expand_snez,
-    "li": _expand_li,
-    "la": _expand_la,
-    "fence": _expand_fence,
-    "csrr": _expand_csrr,
-    "csrw": _expand_csrw,
-    "j": _expand_j,
-    "call": _expand_call,
-    "ret": _expand_ret,
-    "cjr": _expand_cjr,
-    "beqz": _branch_zero("beq", swap=False),
-    "bnez": _branch_zero("bne", swap=False),
-    "blez": _branch_zero("bge", swap=True),
-    "bgez": _branch_zero("bge", swap=False),
-    "bltz": _branch_zero("blt", swap=False),
-    "bgtz": _branch_zero("blt", swap=True),
-    "bgt": _branch_swapped("blt"),
-    "ble": _branch_swapped("bge"),
-    "bgtu": _branch_swapped("bltu"),
-    "bleu": _branch_swapped("bgeu"),
+    name: _fixed(plan) if isinstance(plan, int) else plan for name, plan in _TEMPLATES.items()
 }
 
 

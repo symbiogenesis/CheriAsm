@@ -65,7 +65,13 @@ class _EvaluatedDialect(_HoldFastDialect):
         return self.plan("Address", delta < 0, min(abs(delta), 1 << 32))
 
 
-def _prove(gallina: str, proofs: bytes) -> None:
+def _prove(
+    gallina: str,
+    proofs: bytes,
+    *,
+    module: str = "Encoding",
+    theorems: tuple[str, ...] = THEOREMS,
+) -> None:
     """Check the actual translation with fresh compilation and a closed assumption audit."""
     ledger = import_module("toolchain.solver_ledger")
     rocq = import_module("toolchain.rocq_cache")
@@ -74,10 +80,10 @@ def _prove(gallina: str, proofs: bytes) -> None:
             raise ValueError("unexpected trusted obligations in encoder proofs")
     try:
         axioms, _, _ = rocq.verify_gallina_units(
-            [("EncodingSource.v", gallina.encode("utf-8")), ("EncodingProofs.v", proofs)],
-            audit_imports=("EncodingProofs",),
-            theorem_refs=[f"EncodingProof.{name}" for name in THEOREMS],
-            module_name="EncodingProof",
+            [(f"{module}Source.v", gallina.encode("utf-8")), (f"{module}Proofs.v", proofs)],
+            audit_imports=(f"{module}Proofs",),
+            theorem_refs=[f"{module}Proof.{name}" for name in theorems],
+            module_name=f"{module}Proof",
             use_cache=False,
         )
     except subprocess.CalledProcessError as error:
@@ -194,8 +200,10 @@ def _evaluator(root: Path, source: bytes) -> tuple[Callable[..., int], str]:
             inputs[param.text] = pure._StaticValue(kind, value)
         engine.static_work = pure.MAX_STATIC_WORK
         result = engine._evaluate_block(function.body, inputs, 0).value
-        if type(result) is not int:
-            raise ValueError(f"expected a Nat from {name}")
+        if not isinstance(result, int) or type(result) is not (
+            bool if function.result == "bool" else int
+        ):
+            raise ValueError(f"expected a {function.result} from {name}")
         return result
 
     gallina = translation.gallina
