@@ -5,8 +5,8 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from .asm import assemble_file
-from .dialect import AsmError, load
+lazy from .asm import assemble_file
+lazy from .dialect import AsmError, load
 
 
 class _Args(argparse.Namespace):

@@ -194,22 +194,20 @@ def _fence() -> Row:
     )
 
 
-_COMPOSITES: Final[dict[str, tuple[str, ...]]] = {
-    "mem": ("imm", "reg"),
-    "mem0": ("reg",),
-    "index": ("reg", "reg", "imm"),
-    "v0": (),
-}
+_COMPOSITES: Final = frozendict[str, tuple[str, ...]](
+    mem=("imm", "reg"),
+    mem0=("reg",),
+    index=("reg", "reg", "imm"),
+    v0=(),
+)
 
 
 def _validate(row: Row) -> None:
     """Reject gaps, overlapping fields and constraints the encoder cannot enforce."""
     if not 0 <= row.mask < 1 << 32 or row.word & ~row.mask:
         raise ValueError("invalid fixed bits")
-    expected = tuple(kind for spec in row.signature for kind in _COMPOSITES.get(spec, (spec,)))
-    if any(spec not in KINDS for spec in row.signature) or expected != tuple(
-        s.kind for s in row.slots
-    ):
+    expected = [*_COMPOSITES.get(spec, (spec,)) for spec in row.signature]
+    if any(spec not in KINDS for spec in row.signature) or expected != [s.kind for s in row.slots]:
         raise ValueError("operand signature disagrees with encoding slots")
     used = row.mask
     names: set[str] = set()

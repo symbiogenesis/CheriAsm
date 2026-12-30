@@ -32,6 +32,7 @@ class AssemblyTests(unittest.TestCase):
             (".equ RSET, 3\nfence IORW, RSET", 0x0F30000F),
             ("vadd.vv v1, v2, v3", 0x022180D7),
             ("vadd.vv v1, v2, v3, v0.t", 0x002180D7),
+            ("vadc.vvm v1, v2, v3, v0", 0x402180D7),
             ("beq ra, sp, . + 128", 0x08208063),
             ("bltu ra, sp, . - 64", 0xFC20E0E3),
         ):
@@ -227,6 +228,7 @@ done: ret
             ("addi x1, x1, 2048", "outside"),
             ("beq x1, x2, . + 3", "multiple"),
             ("vadd.vv v1, v2, v3, v1.t", "vector mask"),
+            ("vadc.vvm v1, v2, v3, v1", "mask register spelled v0"),
             ("csrr t0, misspelt", "no symbol"),
             (".equ val, 1, 2", "takes a name and a value"),
             (".equ val, 1 / 0", "invalid constant expression"),

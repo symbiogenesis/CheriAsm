@@ -11,7 +11,7 @@ from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from itertools import pairwise
-from math import gcd
+from math.integer import gcd
 from operator import itemgetter
 from pathlib import Path
 from typing import NamedTuple
@@ -135,7 +135,7 @@ class FixedElfLoads:
     entry: int
     segments: tuple[LoadSegment, ...]
 
-    def executable_image(self) -> "ExecutableImage":
+    def executable_image(self) -> ExecutableImage:
         """Reuse the executable segments in the address order established by read_fixed_loads."""
         return ExecutableImage(
             tuple((seg.address, seg.data) for seg in self.segments if seg.flags == PF_R | PF_X)

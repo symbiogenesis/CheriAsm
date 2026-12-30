@@ -8,7 +8,7 @@ name = "cheriasm"
 version = "0.1.0"
 description = "Table-driven CHERI-RISC-V assembler and fixed-address ELF64 tools"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.15"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = []
@@ -26,9 +26,6 @@ dev = [
     "ty>=1.5.0",
 ]
 fanout = ["gitfanout @ git+https://github.com/symbiogenesis/GitFanout.git@780f89e192452149b023c2e7a9bdc7d4f2fcfbfc"]
-
-[tool.uv.dependency-groups]
-fanout = { requires-python = ">=3.15" }
 
 [tool.setuptools]
 package-dir = {"" = "src"}

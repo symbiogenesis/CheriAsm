@@ -1,10 +1,6 @@
 version = 1
 revision = 5
-requires-python = ">=3.12"
-resolution-markers = [
-    "python_full_version >= '3.15'",
-    "python_full_version < '3.15'",
-]
+requires-python = ">=3.15"
 
 [[package]]
 name = "cheriasm"
@@ -18,11 +14,8 @@ dev = [
     { name = "ty" },
 ]
 fanout = [
-    { name = "gitfanout", marker = "python_full_version >= '3.15'" },
+    { name = "gitfanout" },
 ]
-
-[package.group-requires-python]
-fanout = ">=3.15"
 
 [package.metadata]
 
@@ -32,7 +25,7 @@ dev = [
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
-fanout = [{ name = "gitfanout", marker = "python_full_version >= '3.15'", git = "https://github.com/symbiogenesis/GitFanout.git?rev=780f89e192452149b023c2e7a9bdc7d4f2fcfbfc" }]
+fanout = [{ name = "gitfanout", git = "https://github.com/symbiogenesis/GitFanout.git?rev=780f89e192452149b023c2e7a9bdc7d4f2fcfbfc" }]
 
 [[package]]
 name = "gitfanout"

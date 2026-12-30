@@ -39,7 +39,7 @@ _NAME = r"[A-Za-z_.$][A-Za-z_.$0-9]*"
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
 
 # Data directives and their byte widths.
-_DATA_WIDTHS: Final[dict[str, int]] = {".byte": 1, ".half": 2, ".word": 4, ".dword": 8}
+_DATA_WIDTHS: Final = frozendict({".byte": 1, ".half": 2, ".word": 4, ".dword": 8})
 
 _TOKEN = re.compile(
     rf"""
@@ -54,7 +54,9 @@ _TOKEN = re.compile(
     re.VERBOSE,
 )
 
-_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+_ESCAPES: Final = frozendict(
+    {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +145,7 @@ class Assembler:
 
     def _parse_line(self, raw: str, lineno: int) -> None:
         text = without_comment(raw).strip()
-        while label := LABEL_RE.match(text):
+        while label := LABEL_RE.prefixmatch(text):
             if label[1] == ".":
                 raise self._error(lineno, "cannot redefine the location counter")
             self.items.append(AssemblyItem("label", lineno, self.section, text=label[1]))
@@ -436,10 +438,9 @@ class Assembler:
             given = [*given, ""]
         if len(given) != len(wanted):
             raise self._error(item.line, f"{name} takes {len(wanted)} operands, given {len(given)}")
-        out: list[int] = []
-        for spec, text in zip(wanted, given, strict=True):
-            out += self._operand(spec, text, item, pc)
-        return out
+        return [
+            *self._operand(spec, text, item, pc) for spec, text in zip(wanted, given, strict=True)
+        ]
 
     def _operand(self, spec: str, text: str, item: AssemblyItem, pc: int) -> list[int]:
         text = text.strip()
@@ -539,18 +540,20 @@ class Assembler:
 # ---------------------------------------------------------------------------
 # Precedence levels for constant and address expressions.
 
-_BINARY_OPERATORS: dict[str, tuple[int, Callable[[int, int], int]]] = {
-    "|": (1, operator.or_),
-    "^": (2, operator.xor),
-    "&": (3, operator.and_),
-    "<<": (4, operator.lshift),
-    ">>": (4, operator.rshift),
-    "+": (5, operator.add),
-    "-": (5, operator.sub),
-    "*": (6, operator.mul),
-    "/": (6, operator.floordiv),
-    "%": (6, operator.mod),
-}
+_BINARY_OPERATORS: Final = frozendict[str, tuple[int, Callable[[int, int], int]]](
+    {
+        "|": (1, operator.or_),
+        "^": (2, operator.xor),
+        "&": (3, operator.and_),
+        "<<": (4, operator.lshift),
+        ">>": (4, operator.rshift),
+        "+": (5, operator.add),
+        "-": (5, operator.sub),
+        "*": (6, operator.mul),
+        "/": (6, operator.floordiv),
+        "%": (6, operator.mod),
+    }
+)
 _BOUNDED_EXPRESSION_BITS: Final = 128
 
 
@@ -558,7 +561,7 @@ def _tokenize(text: str, asm: Assembler, line: int) -> list[Token]:
     tokens: list[Token] = []
     at = 0
     while at < len(text):
-        match = _TOKEN.match(text, at)
+        match = _TOKEN.prefixmatch(text, at)
         if not match:
             raise asm._error(line, f"cannot read {text[at:]!r}")
         at = match.end()
@@ -806,7 +809,7 @@ def _expand_snez(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
 
 
 # Ordering-set bits used by fence. A bare fence encodes iorw, iorw.
-_FENCE_BITS = {"i": 8, "o": 4, "r": 2, "w": 1}
+_FENCE_BITS: Final = frozendict(i=8, o=4, r=2, w=1)
 
 
 def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
