@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
 from shutil import which
@@ -92,16 +93,42 @@ def _prove(
         raise ValueError(f"unexpected encoder assumptions: {axioms}")
 
 
-def _check_abi(name: str, values: tuple[int | bool, ...]) -> None:
+def _check_abi(values: tuple[int | bool, ...]) -> None:
     """Reject narrowing before ctypes can wrap a magnitude into a legal operand."""
-    if len(values) != 5 or name not in {"Fit", "Insert"}:
+    if len(values) != 6:
         raise ValueError("unknown native encoder signature")
     for index, value in enumerate(values):
-        if name == "Fit" and index in (2, 3):
+        if index in (3, 4):
             if type(value) is not bool:
                 raise ValueError("expected a Boolean flag")
         elif type(value) is not int or not 0 <= value < 1 << 64:
-            raise dialect.AsmError(f"{name} argument {index} is outside u64")
+            raise dialect.AsmError(f"Pack argument {index} is outside u64")
+
+
+@lru_cache(maxsize=512)
+def _geometry(slot: dialect.Slot) -> bytes:
+    """Reuse immutable field coordinates across instructions with the same layout."""
+    return bytes(
+        index for _, low, top, bottom in slot.pieces for index in (low, bottom, top - bottom + 1)
+    )
+
+
+@dataclass(frozen=True)
+class _NativeDialect(dialect.Dialect):
+    pack: Callable[[bytes, int, int, int, bool, bool, int], int]
+
+    @override
+    def _insert_operand(self, word: int, slot: dialect.Slot, operand: int) -> int:
+        if operand.bit_length() > 64:
+            raise dialect._refusal(slot, operand)
+        fields = _geometry(slot)
+        args = (word, 1 << slot.width, slot.align, slot.signed, operand < 0, abs(operand))
+        result = self.pack(fields, *args)
+        if result == 1 << 32:
+            raise dialect._refusal(slot, operand)
+        if not 0 <= result < 1 << 32:
+            raise ValueError("HoldFast rejected a bit slice")
+        return result
 
 
 def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
@@ -114,7 +141,7 @@ def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
 
 def _compile_native(
     isa: dialect.Dialect, root: Path, bounded: bytes, abi: bytes
-) -> tuple[_HoldFastDialect, dict[str, str]]:
+) -> tuple[_NativeDialect, dict[str, str]]:
     if sys.platform != "linux" or ctypes.sizeof(ctypes.c_ulong) != 8:
         raise ValueError("run --native on LP64 Linux or in WSL")
     cc = which("cc")
@@ -149,24 +176,31 @@ def _compile_native(
         }
 
     word = ctypes.c_ulong
-    loaded.encode_fit.argtypes = [word, word, ctypes.c_int, ctypes.c_int, word]
-    loaded.encode_fit.restype = word
-    loaded.encode_insert.argtypes = [word] * 5
-    loaded.encode_insert.restype = word
-
-    def call(name: str, *arguments: int | bool) -> int:
-        _check_abi(name, arguments)
-        function = loaded.encode_fit if name == "Fit" else loaded.encode_insert
-        result = function(*arguments)
-        if type(result) is not int:
-            raise ValueError(f"expected a u64 from {name}")
-        return result
-
+    loaded.encode_slot.argtypes = [
+        ctypes.c_char_p,
+        word,
+        word,
+        word,
+        word,
+        ctypes.c_int,
+        ctypes.c_int,
+        word,
+    ]
+    loaded.encode_slot.restype = word
     loaded.scan_group.argtypes = [ctypes.c_char_p, word, word, ctypes.c_int]
     loaded.scan_group.restype = word
 
+    def pack(fields: bytes, *args: int | bool) -> int:
+        if type(fields) is not bytes:
+            raise ValueError("expected an immutable vector of field coordinates")
+        _check_abi(args)
+        result = loaded.encode_slot(fields, len(fields), *args)
+        if type(result) is not int:
+            raise ValueError("expected a u64 from Pack")
+        return result
+
     def scan(text: str, comments: bool) -> Iterator[str]:
-        data = text.encode("utf-8", "surrogatepass")
+        data = str.encode(text, "utf-8", "surrogatepass")
         length = len(data)
         start = 0
         while True:
@@ -180,7 +214,7 @@ def _compile_native(
                 return
             start = stop + 1
 
-    return _HoldFastDialect(isa.table, call, _scanner=scan), artifacts
+    return _NativeDialect(isa.table, pack, _scanner=scan), artifacts
 
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:

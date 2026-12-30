@@ -4,8 +4,8 @@ CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
 segments. HoldFast defines operand packing, pseudoinstruction plans, source
-scanning, section placement and ELF layout and load checks. The Python host runs the generated bindings
-with the standard library.
+scanning, section placement and ELF layout and load checks. The Python
+host runs the generated bindings with the standard library.
 
 ## Try it
 
@@ -210,7 +210,10 @@ compiles them with [the ABI shim](scripts/encoding_abi.c), and
 loads the library through `ctypes`. The temporary directory is removed
 after loading. The adapter rejects arguments outside the unsigned 64-bit
 range before conversion, so an oversized magnitude cannot wrap into a
-legal immediate. The scanner reads a bounded UTF-8 span and returns a byte offset or a
+legal immediate. Each slot uses a cached vector of destination shifts,
+source shifts and widths. A single call fits the operand and inserts
+all of its slices, including scattered branch and jump fields. The
+scanner reads a bounded UTF-8 span and returns a byte offset or a
 diagnostic for the current group. The comparison checks refusals, words
 and complete ELF bytes across all three paths.
 
@@ -246,6 +249,10 @@ misalignment and explicit guard values. Refusal diagnostics must match.
 It reads back each accepted word bit by bit against the table and compares
 complete ELF bytes and executable entries for [copy.s](examples/copy.s), [packing.s](examples/packing.s)
 and [immediate.s](examples/immediate.s).
+
+The native vector checks include a full 32-bit field, a 32-slice bit
+reversal and malformed shifts, widths, lengths and destination conflicts.
+The host validates table coverage before calling this interface.
 
 A separate check replays `li` register arithmetic, reconstructs `la`
 displacements and compares the plans with the direct evaluator. The

@@ -489,6 +489,35 @@ def _change(source: bytes, old: bytes, new: bytes) -> bytes:
     return source.replace(old, new)
 
 
+def _check_native_vector(native: hf._NativeDialect) -> int:
+    """Exercise the largest field vector and malformed shape refusals at the native boundary."""
+    full = bytes((0, 0, 32))
+    reversed_bits = bytes(value for i in range(32) for value in (31 - i, i, 1))
+    invalid = (1 << 32) + 1
+    cases = [
+        (full, 0, 0xFFFFFFFF, 0xFFFFFFFF),
+        (reversed_bits, 0, 0x80000003, 0xC0000001),
+        (full, 0, 0x100000000, 1 << 32),
+        (full, 1, 1, invalid),
+        (b"", 0, 0, invalid),
+        (full[:2], 0, 0, invalid),
+        (full + reversed_bits, 0, 0, invalid),
+        (bytes((0, 0, 0)), 0, 0, invalid),
+        (bytes((32, 0, 1)), 0, 0, invalid),
+        (bytes((0, 32, 1)), 0, 0, invalid),
+        (bytes((0, 0, 33)), 0, 0, invalid),
+        (bytes((31, 0, 2)), 0, 0, invalid),
+        (bytes((0, 31, 2)), 0, 0, invalid),
+    ]
+    for fields, word, magnitude, expected in cases:
+        actual = native.pack(fields, word, 1 << 32, 1, False, False, magnitude)
+        if actual != expected:
+            raise ValueError(
+                f"native field vector {fields!r} returned {actual}, expected {expected}"
+            )
+    return len(cases)
+
+
 def _controls(
     root: Path, reference: dialect.Dialect, pure: dialect.Dialect, inputs: dict[str, bytes]
 ) -> None:
@@ -575,6 +604,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
     hf._prove(gallina, data["EncodingProofs.v"])
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
+    vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
     positions = _compare_assembly(layout, _check_layout, {"Place", "PlaceAligned"})
     hf._prove(
@@ -612,6 +642,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "layout_theorems": LAYOUT_THEOREMS,
         "scanner": scanning,
         "native_scanner": native_scanning,
+        "native_vectors": vectors,
         "elf_readers": readers,
         "immediate_plans": plans,
         "fixed_pseudoinstructions": pseudos,

@@ -50,6 +50,62 @@ public u64 Insert(u64 word, u64 value, u64 sourceUnit, u64 radix, u64 wordUnit)
     }
 }
 
+// The immutable field vector holds triples of destination shift, source
+// shift and field width. Fit once, then insert all slices of the operand
+// before crossing the ABI again. The caller has validated the table.
+// Report an unrepresentable value as 2^32 and malformed geometry as 2^32+1.
+public u64 Pack(in Span<byte> fields, u64 word, u64 span, u64 alignment,
+                bool isSigned, bool negative, u64 magnitude)
+    ~> reads(fields), calls(Fit, Insert)
+{
+    if (!fields.CanRead || fields.Length == 0usize || fields.Length > 96usize ||
+        fields.Length % 3usize != 0usize || word >= 4_294_967_296u64 ||
+        span < 2u64 || span > 4_294_967_296u64 || alignment == 0u64 || alignment >= span)
+    {
+        return 4_294_967_297u64;
+    }
+    let value = Fit(span, alignment, isSigned, negative, magnitude);
+    if (value == span)
+    {
+        return 4_294_967_296u64;
+    }
+    var u64 bits = word;
+    let count = fields.Length / 3usize;
+    foreach (let i in 0usize..count)
+    {
+        let pos = i.SaturatingMul(3usize);
+        if (fields.CanRead && pos <= 93usize && pos + 3usize <= fields.Length)
+        {
+            let triple = fields.Slice(pos, 3usize);
+            let dst = usize.From(triple[0usize]);
+            let src = usize.From(triple[1usize]);
+            let width = usize.From(triple[2usize]);
+            if (width == 0usize || width > 32usize || src >= 32usize || dst >= 32usize ||
+                src.SaturatingAdd(width) > 32usize ||
+                dst.SaturatingAdd(width) > 32usize)
+            {
+                return 4_294_967_297u64;
+            }
+            let first = 1u64.ShiftLeft(src);
+            let radix = 1u64.ShiftLeft(width);
+            if (first.SaturatingMul(radix) > span)
+            {
+                return 4_294_967_297u64;
+            }
+            bits = Insert(bits, value, first, radix, 1u64.ShiftLeft(dst));
+            if (bits >= 4_294_967_296u64)
+            {
+                return 4_294_967_297u64;
+            }
+        }
+        else
+        {
+            return 4_294_967_297u64;
+        }
+    }
+    return bits;
+}
+
 // UTF-8 never places ASCII punctuation inside a multi-byte encoding.
 // Return the index of the first unquoted comment marker or top-level
 // comma, length for a complete group, or length plus 1 or 2 for errors.
