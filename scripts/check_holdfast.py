@@ -2,6 +2,7 @@
 """Compare HoldFast operand packing with the Python bootstrap encoder."""
 
 import argparse
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,7 +37,30 @@ class _HoldFastDialect(dialect.Dialect):
         return word
 
 
-def with_holdfast(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
+def _prove(gallina: str) -> None:
+    """Check the actual translation with fresh compilation and a closed assumption audit."""
+    ledger = import_module("toolchain.solver_ledger")
+    rocq = import_module("toolchain.rocq_cache")
+    proofs = Path(__file__).with_name("EncodingProofs.v").read_bytes()
+    for text in (gallina, proofs.decode("utf-8")):
+        if ledger.ledger(text):
+            raise ValueError("unexpected trusted obligations in encoder proofs")
+    theorems = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
+    try:
+        axioms, _, _ = rocq.verify_gallina_units(
+            [("EncodingSource.v", gallina.encode("utf-8")), ("EncodingProofs.v", proofs)],
+            audit_imports=("EncodingProofs",),
+            theorem_refs=[f"EncodingProof.{name}" for name in theorems],
+            module_name="EncodingProof",
+            use_cache=False,
+        )
+    except subprocess.CalledProcessError as error:
+        raise ValueError(f"Rocq replay failed: {error.stderr or error.stdout or error}") from error
+    if axioms:
+        raise ValueError(f"unexpected encoder assumptions: {axioms}")
+
+
+def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:
     """Use a trusted HoldFast checkout. Parse and elaborate once per encoder."""
     tools = root.resolve() / "tools"
     package = tools / "toolchain" / "__init__.py"
@@ -52,7 +76,9 @@ def with_holdfast(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
 
     source = Path(__file__).with_name("encoding.hf").read_bytes()
     engine = pure._Elaborator()
-    pure._translate(source, pure.parse_module(source), elaborator=engine)
+    translation = pure._translate(source, pure.parse_module(source), elaborator=engine)
+    if prove:
+        _prove(translation.gallina)
 
     def call(name: str, *arguments: int | bool) -> int:
         _, function = engine.functions[name]
@@ -108,6 +134,14 @@ def check(reference: dialect.Dialect, candidate: dialect.Dialect, source: str) -
     for delta in (-4098, -4096, -2048, -2, -1, 0, 2, 31, 32, 2048, 4094, 4096):
         compare("beq", [5, 7, pc + delta], refuse=delta % 2 != 0 or not -4096 <= delta <= 4094)
 
+    # Set each encoded displacement bit in isolation, including the sign bit.
+    for name, registers, sign_bit in (("beq", [5, 7], 12), ("cjal", [1], 20)):
+        for bit in range(1, sign_bit + 1):
+            delta = -(1 << bit) if bit == sign_bit else 1 << bit
+            compare(name, [*registers, pc + delta])
+    for delta in (-1_048_578, -1, 1_048_574, 1_048_576):
+        compare("cjal", [1, pc + delta], refuse=delta != 1_048_574)
+
     def assemble(isa: dialect.Dialect) -> bytes:
         unit = asm.Assembler(source, isa=isa, section_limit=16 * 1024 * 1024)
         return image.elf_bytes(*unit.assemble(record_sites=False))
@@ -123,13 +157,20 @@ def main() -> None:
         "--holdfast-root", required=True, type=Path, help="trusted HoldFast checkout"
     )
     parser.add_argument("--source", type=Path, default=EXAMPLES / "copy.s")
+    parser.add_argument(
+        "--prove", action="store_true", help="replay the Rocq proofs on Linux or in WSL"
+    )
     args = parser.parse_args()
+    if args.prove and sys.platform == "win32":
+        parser.error("run --prove in WSL with HoldFast's Linux toolchain")
     try:
         isa = dialect.load(EXAMPLES / "dialect-table.json")
-        candidate = with_holdfast(isa, args.holdfast_root)
+        candidate = with_holdfast(isa, args.holdfast_root, prove=args.prove)
         count = check(isa, candidate, args.source.read_text(encoding="utf-8"))
-    except (OSError, ValueError, dialect.AsmError) as error:
+    except (OSError, RuntimeError, ValueError, dialect.AsmError) as error:
         parser.error(str(error))
+    if args.prove:
+        sys.stdout.write("Rocq checked the operand and field proofs with no assumptions.\n")
     sys.stdout.write(
         f"HoldFast matched Python on {count} encoding cases and {args.source} ELF bytes.\n"
     )
