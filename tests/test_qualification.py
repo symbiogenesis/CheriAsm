@@ -6,18 +6,73 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from cheriasm import dialect
+from cheriasm import _encoding, asm, dialect
 from scripts import check_holdfast as hf
+from scripts import generate_holdfast as generate
 from scripts import qualify_holdfast as qualification
 
 
 class QualificationTests(unittest.TestCase):
+    def test_checked_in_bindings_and_immediate_sequences(self) -> None:
+        artifact = generate.TARGET.read_bytes()
+        for name in generate.SOURCES:
+            digest = qualification._digest((generate.SCRIPTS / name).read_bytes())
+            self.assertIn(f"# {name} sha256 {digest}\n".encode(), artifact)
+        with (
+            patch.object(generate, "render", return_value=artifact),
+            self.assertRaisesRegex(ValueError, "stale HoldFast"),
+        ):
+            generate.check(Path.cwd(), {}, artifact + b"\n")
+        qualification._check_immediates()
+
+    def test_plan_mismatch_and_broken_register_dependencies_are_detected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "li evaluator mismatch"):
+            qualification._check_immediates(lambda *_: _encoding.Load(1))
+        with self.assertRaisesRegex(ValueError, "uninitialized"):
+            qualification._replay([("addiw", [7, 7, 1])])
+        for invalid in (0, 8, 1 << (23 * 8)):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "HoldFast"):
+                list(asm._instructions(7, invalid))
+
+    def test_generated_binding_is_the_only_default_packing_path(self) -> None:
+        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
+        with (
+            patch.object(_encoding, "Fit", wraps=_encoding.Fit) as fit,
+            patch.object(_encoding, "Insert", wraps=_encoding.Insert) as insert,
+        ):
+            word = isa.encode("lc", [1, 0, 2], 0)
+            self.assertEqual(fit.call_count, 3)
+            count = insert.call_count
+            self.assertGreaterEqual(count, 3)
+            self.assertTrue(dialect.matches_encoding(isa.table["lc"], word))
+            self.assertGreater(insert.call_count, count)
+        with (
+            patch.object(_encoding, "Fit", return_value=32),
+            self.assertRaisesRegex(dialect.AsmError, "outside"),
+        ):
+            isa.encode("lc", [1, 0, 2], 0)
+
     def test_table_identity_is_consumer_specific(self) -> None:
         raw = (hf.EXAMPLES / "dialect-table.json").read_bytes()
         self.assertIn("addi", qualification._load("FreeHold", raw).table)
         for name, data in (("HoldFast", raw), ("FreeHold", raw + b"\n")):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reviewed table"):
                 qualification._load(name, data)
+
+    def test_direct_assembler_uses_selected_planner_for_layout_and_emission(self) -> None:
+        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
+        program = "li x7, 0x74268ffdefff\nla c8, . + 2048"
+        planner = Mock(
+            side_effect=lambda name, *_: (
+                _encoding.Load(0) if name == "Load" else _encoding.Address(False, 0)
+            )
+        )
+        packer = Mock(side_effect=lambda name, *args: getattr(_encoding, name)(*args))
+        selected = hf._EvaluatedDialect(isa.table, packer, planner)
+        result = hf.assemble(selected, program)
+        self.assertEqual(result, hf.assemble(isa, "li x7, 0\nla c8, ."))
+        self.assertNotEqual(result, hf.assemble(isa, program))
+        self.assertEqual({args.args[0] for args in planner.call_args_list}, {"Load", "Address"})
 
     def test_boundary_inputs_and_independent_readback(self) -> None:
         isa = dialect.load(hf.EXAMPLES / "dialect-table.json")

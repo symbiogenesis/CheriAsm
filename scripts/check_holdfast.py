@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Compare HoldFast operand packing with the Python bootstrap encoder."""
+"""Compare the HoldFast host bindings with the direct evaluator and native encoder."""
 
 import argparse
 import ctypes
@@ -13,7 +13,6 @@ from importlib import import_module
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
-from types import ModuleType
 from typing import override
 
 if __name__ == "__main__":
@@ -21,6 +20,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
+from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -35,9 +35,13 @@ class _HoldFastDialect(dialect.Dialect):
     @override
     def _insert_operand(self, word: int, slot: dialect.Slot, operand: int) -> int:
         span = 1 << slot.width
+        # A slot admits at most 32 bits. Preserve detailed diagnostics even for
+        # inputs beyond the native ABI or the evaluator's static limit.
+        if operand.bit_length() > 64:
+            raise dialect._refusal(slot, operand)
         value = self.call("Fit", span, slot.align, slot.signed, operand < 0, abs(operand))
         if value == span:
-            raise dialect.AsmError(f"{slot.name} violates operand range or alignment")
+            raise dialect._refusal(slot, operand)
         if not 0 <= value < span:
             raise ValueError("invalid HoldFast bit pattern")
         for _, low, top, bottom in slot.pieces:
@@ -45,6 +49,20 @@ class _HoldFastDialect(dialect.Dialect):
             if not 0 <= word < 1 << 32:
                 raise ValueError("HoldFast rejected a bit slice")
         return word
+
+
+@dataclass(frozen=True)
+class _EvaluatedDialect(_HoldFastDialect):
+    plan: Callable[..., int]
+
+    @override
+    def _load_plan(self, bits: int) -> int:
+        return self.plan("Load", bits)
+
+    @override
+    def _address_plan(self, delta: int) -> int:
+        # Magnitudes at least 2^32 cannot fit either side of the signed window.
+        return self.plan("Address", delta < 0, min(abs(delta), 1 << 32))
 
 
 def _prove(gallina: str, proofs: bytes) -> None:
@@ -66,22 +84,6 @@ def _prove(gallina: str, proofs: bytes) -> None:
         raise ValueError(f"Rocq replay failed: {error.stderr or error.stdout or error}") from error
     if axioms:
         raise ValueError(f"unexpected encoder assumptions: {axioms}")
-
-
-def _toolchain(root: Path) -> ModuleType:
-    tools = root.resolve() / "tools"
-    package = tools / "toolchain" / "__init__.py"
-    if not package.is_file():
-        raise ValueError(f"missing HoldFast toolchain at {tools}")
-    sys.path.insert(0, str(tools))
-    try:
-        pure = import_module("toolchain")
-    finally:
-        sys.path.pop(0)
-    if pure.__file__ is None or not package.samefile(pure.__file__):
-        raise ValueError("another toolchain is already loaded")
-
-    return pure
 
 
 def _check_abi(name: str, values: tuple[int | bool, ...]) -> None:
@@ -165,7 +167,17 @@ def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> d
     return candidate
 
 
-def _prepare_pure(isa: dialect.Dialect, root: Path, source: bytes) -> tuple[_HoldFastDialect, str]:
+def _prepare_pure(
+    isa: dialect.Dialect, root: Path, source: bytes, *, immediate: bytes | None = None
+) -> tuple[_EvaluatedDialect, str]:
+    call, gallina = _evaluator(root, source)
+    if immediate is None:
+        immediate = (SCRIPTS / "immediate.hf").read_bytes()
+    plan, _ = _evaluator(root, immediate)
+    return _EvaluatedDialect(isa.table, call, plan), gallina
+
+
+def _evaluator(root: Path, source: bytes) -> tuple[Callable[..., int], str]:
     pure = _toolchain(root)
     engine = pure._Elaborator()
     translation = pure._translate(source, pure.parse_module(source), elaborator=engine)
@@ -189,7 +201,7 @@ def _prepare_pure(isa: dialect.Dialect, root: Path, source: bytes) -> tuple[_Hol
     gallina = translation.gallina
     if not isinstance(gallina, str) or not gallina:
         raise ValueError("missing HoldFast translation")
-    return _HoldFastDialect(isa.table, call), gallina
+    return call, gallina
 
 
 def assemble(isa: dialect.Dialect, source: str) -> bytes:
@@ -211,13 +223,13 @@ def check(
 
     def compare(name: str, operands: list[int], *, refuse: bool = False) -> None:
         nonlocal count
-        words: list[int | None] = []
+        words: list[int | str] = []
         for isa in encoders:
             try:
                 words.append(isa.encode(name, operands, pc))
-            except dialect.AsmError:
-                words.append(None)
-        if len(set(words)) != 1 or (words[0] is None) != refuse:
+            except dialect.AsmError as error:
+                words.append(error.detail)
+        if len(set(words)) != 1 or isinstance(words[0], str) != refuse:
             raise ValueError(f"{name} {operands}: expected refusal={refuse}, got {words}")
         count += 1
 
@@ -252,7 +264,7 @@ def check(
     expected = assemble(reference, source)
     for encoder in encoders[1:]:
         if assemble(encoder, source) != expected:
-            raise ValueError("HoldFast and Python ELF bytes differ")
+            raise ValueError("HoldFast ELF bytes differ from the generated bindings")
     return count
 
 
@@ -309,7 +321,7 @@ def main() -> None:
     if args.prove:
         sys.stdout.write("Rocq checked the pure HoldFast translation with no assumptions.\n")
     modes = "Evaluated and native HoldFast" if args.native else "Evaluated HoldFast"
-    sys.stdout.write(f"{modes} matched Python on {count} encoding cases and {source} ELF bytes.\n")
+    sys.stdout.write(f"{modes} matched {count} cases and {source} ELF bytes.\n")
 
 
 if __name__ == "__main__":

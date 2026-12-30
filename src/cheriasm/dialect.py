@@ -5,8 +5,11 @@
 import json
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Final, cast
+
+from . import _encoding
 
 VERSION: Final = 1
 
@@ -135,6 +138,13 @@ class Slot:
     signed: bool
     align: int
     pieces: tuple[_Piece, ...]
+
+    @cached_property
+    def _fields(self) -> tuple[tuple[int, int, int], ...]:
+        """Compute the source unit, radix and destination unit once per used slot."""
+        return tuple(
+            (1 << bottom, 1 << (top - bottom + 1), 1 << low) for _, low, top, bottom in self.pieces
+        )
 
 
 @dataclass(frozen=True)
@@ -323,8 +333,11 @@ def matches_encoding(row: Row, word: int) -> bool:
     for requirement in row.requires:
         slot = next(slot for slot in row.slots if slot.name == requirement.operand)
         value = 0
-        for high, low, _, source_low in slot.pieces:
-            value |= ((word >> low) & ((1 << (high - low + 1)) - 1)) << source_low
+        # Reverse the units to unpack disjoint source fields with the same operation.
+        for source, radix, destination in slot._fields:
+            value = _encoding.Insert(value, word, destination, radix, source)
+        if value >= 1 << slot.width:
+            return False
         if slot.signed and value & (1 << (slot.width - 1)):
             value -= 1 << slot.width
         if (value in requirement.values) != (requirement.kind == "in"):
@@ -339,17 +352,14 @@ def _operand_text(slot: Slot, value: int) -> str:
     return f"{KINDS.get(slot.kind) or slot.name} {text}"
 
 
-def _fit(slot: Slot, value: int) -> int:
-    """Validate alignment and range, returning the masked bit pattern."""
+def _refusal(slot: Slot, value: int) -> AsmError:
+    """Explain a rejected operand without converting unbounded integers to decimal."""
     if slot.align > 1 and value % slot.align:
-        raise AsmError(f"{_operand_text(slot, value)} is not a multiple of {slot.align}")
-    # The width includes the low bits fixed to zero by alignment.
+        return AsmError(f"{_operand_text(slot, value)} is not a multiple of {slot.align}")
     span = 1 << slot.width
     low = -(span // 2) if slot.signed else 0
     high = low + span - slot.align
-    if not low <= value <= high:
-        raise AsmError(f"{_operand_text(slot, value)} is outside [{low}, {high}]")
-    return value & (span - 1)
+    return AsmError(f"{_operand_text(slot, value)} is outside [{low}, {high}]")
 
 
 def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
@@ -365,6 +375,10 @@ def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
         )
 
 
+# Layout can revisit the same immediate many times. Cache only immutable plans.
+_load_plan = lru_cache(maxsize=512)(_encoding.Load)
+
+
 @dataclass(frozen=True)
 class Dialect:
     """An instruction table and its encoder, including the authored fence row."""
@@ -375,12 +389,20 @@ class Dialect:
         """Return the expected operand-kind tuple for `mnemonic` in source order."""
         return self.table[mnemonic].signature
 
+    def _load_plan(self, bits: int) -> int:
+        return _load_plan(bits)
+
+    def _address_plan(self, delta: int) -> int:
+        return _encoding.Address(delta < 0, abs(delta))
+
     def _insert_operand(self, word: int, slot: Slot, operand: int) -> int:
         """Place a resolved operand into the disjoint slices of a validated row."""
-        value = _fit(slot, operand)
-        for _word_hi, word_lo, src_hi, src_lo in slot.pieces:
-            run = (1 << (src_hi - src_lo + 1)) - 1
-            word |= ((value >> src_lo) & run) << word_lo
+        span = 1 << slot.width
+        value = _encoding.Fit(span, slot.align, slot.signed, operand < 0, abs(operand))
+        if value == span:
+            raise _refusal(slot, operand)
+        for source, radix, destination in slot._fields:
+            word = _encoding.Insert(word, value, source, radix, destination)
         return word
 
     def encode(self, mnemonic: str, operands: Sequence[int], pc: int) -> int:

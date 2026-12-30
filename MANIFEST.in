@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 include examples/*.s examples/*.json
-include scripts/qualify_holdfast.py
+include scripts/qualify_holdfast.py scripts/generate_holdfast.py scripts/immediate.hf
 include scripts/sync.py scripts/check_holdfast.py scripts/encoding.hf scripts/EncodingProofs.v
 include scripts/assemble_holdfast.py scripts/bounded.hf scripts/encoding_abi.c
 include uv.lock
