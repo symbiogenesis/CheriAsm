@@ -2,23 +2,23 @@
 """Assemble one CHERI-RISC-V source unit into a fixed-address ELF64 image."""
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 lazy from .asm import assemble_file
-lazy from .dialect import AsmError, load
+lazy from .dialect import AsmError, Dialect, load
 
 
-class _Args(argparse.Namespace):
+class AssemblyArgs(argparse.Namespace):
     source: Path
     table: Path
     output: Path
     section_limit: int
 
 
-def main(argv: Sequence[str] | None = None) -> None:
-    """Parse one assembly request and report invalid inputs as command-line errors."""
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+def assembly_parser(description: str | None) -> argparse.ArgumentParser:
+    """Share the source, table, output and resource options across assembly commands."""
+    parser = argparse.ArgumentParser(description=description, allow_abbrev=False)
     parser.add_argument("source", type=Path, help="UTF-8 assembly file")
     parser.add_argument(
         "--table", type=Path, required=True, help="generated dialect table (version 1)"
@@ -30,15 +30,27 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=16 * 1024 * 1024,
         help="maximum bytes per section (default 16777216)",
     )
-    args = parser.parse_args(argv, namespace=_Args())
+    return parser
+
+
+def assemble(args: AssemblyArgs, *, select: Callable[[Dialect], Dialect] | None = None) -> None:
+    """Check the request before choosing an encoder for its validated dialect table."""
     if args.section_limit <= 0:
-        parser.error("section limit must be positive")
+        raise ValueError("section limit must be positive")
+    if args.output.exists() and any(args.output.samefile(p) for p in (args.source, args.table)):
+        raise ValueError("output must differ from the source and table")
+    isa = load(args.table)
+    if select is not None:
+        isa = select(isa)
+    assemble_file(args.source, args.output, isa=isa, section_limit=args.section_limit)
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    """Parse one assembly request and report invalid inputs as command-line errors."""
+    parser = assembly_parser(__doc__)
+    args = parser.parse_args(argv, namespace=AssemblyArgs())
     try:
-        if args.output.exists() and any(args.output.samefile(p) for p in (args.source, args.table)):
-            parser.error("output must differ from the source and table")
-        assemble_file(
-            args.source, args.output, isa=load(args.table), section_limit=args.section_limit
-        )
+        assemble(args)
     except (OSError, ValueError, AsmError) as error:
         parser.error(str(error))
 

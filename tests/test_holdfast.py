@@ -2,12 +2,15 @@
 """Check the opt-in encoding comparison without installing HoldFast."""
 
 import unittest
+from contextlib import redirect_stderr
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
-from cheriasm import dialect
-from scripts import check_holdfast
+from cheriasm import dialect, image
+from scripts import assemble_holdfast, check_holdfast
 
 
 class HoldFastTests(unittest.TestCase):
@@ -49,3 +52,62 @@ class HoldFastTests(unittest.TestCase):
             candidate = dialect.Dialect({**reference.table, "addi": changed})
             with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "addi"):
                 check_holdfast.check(reference, candidate, "ret")
+
+
+class HoldFastCommandTests(unittest.TestCase):
+    def test_requested_encoder_writes_the_elf(self) -> None:
+        table = check_holdfast.EXAMPLES / "dialect-table.json"
+        isa = dialect.load(table)
+        # A distinct legal bit pattern exposes a silent return to the bootstrap dialect.
+        changed = replace(isa.table["addi"], word=0x1B)
+        selected = dialect.Dialect({**isa.table, "addi": changed})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, output = root / "input.s", root / "out.elf"
+            source.write_bytes(b"addi x14, x0, 8")
+            args = [
+                str(source),
+                "--table",
+                str(table),
+                "-o",
+                str(output),
+                "--holdfast-root",
+                directory,
+            ]
+            for backend, options in (("with_holdfast", []), ("with_native", ["--native"])):
+                with (
+                    self.subTest(backend=backend),
+                    patch.object(assemble_holdfast, backend, return_value=selected) as encoder,
+                ):
+                    output.write_bytes(b"old")
+                    assemble_holdfast.main([*args, *options])
+                    encoder.assert_called_once()
+                    loads = image.read_fixed_loads(output.read_bytes())
+                    self.assertEqual(loads.executable_image().word(loads.entry), 0x0080071B)
+
+    def test_invalid_requests_preserve_inputs_and_output(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, table, output = root / "input.s", root / "table.json", root / "out.elf"
+            source.write_bytes(b"ret")
+            table.write_bytes((check_holdfast.EXAMPLES / "dialect-table.json").read_bytes())
+            output.write_bytes(b"keep")
+            args = [str(source), "--table", str(table), "--holdfast-root", directory]
+            for target, options, reason in (
+                (source, [], "output must differ"),
+                (table, [], "output must differ"),
+                (output, ["--section-limit", "0"], "must be positive"),
+                (output, ["--native", "--prove"], "not allowed"),
+                (output, [], "missing HoldFast toolchain"),
+            ):
+                before = target.read_bytes()
+                errors = StringIO()
+                with (
+                    self.subTest(reason=reason, target=target),
+                    redirect_stderr(errors),
+                    self.assertRaises(SystemExit) as failure,
+                ):
+                    assemble_holdfast.main([*args, "-o", str(target), *options])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn(reason, errors.getvalue())
+                self.assertEqual(target.read_bytes(), before)
