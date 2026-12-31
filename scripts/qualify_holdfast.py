@@ -474,7 +474,52 @@ OPERAND_THEOREMS = (
     "address_spec",
 )
 DIRECTIVE_THEOREMS = ("section_spec", "symbol_spec", "data_spec", "placement_spec", "spelling_spec")
+ASSEMBLY_THEOREMS = ("definition_spec", "assignment_spec", "round_spec", "fill_spec")
 LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
+
+
+# Frozen with CheriAsm e10e166596b6064c31cc49506ac0f98e81c33f81.
+ASSEMBLY_DIGEST = "b4c2f43fba548e5b1e693b371ed154849aa5f98ea607aba29491a4907769e4b7"
+
+
+def _check_assembly() -> dict[str, int | str]:
+    """Compare definition order, final addresses, data bytes and first errors."""
+    cases = _Cases()
+    isa = dialect.Dialect({})
+    expressions = ("n", "n + .", "end - .", "-n", "other", "imported", "missing")
+    definitions = (
+        "n:",
+        ".set n, 0",
+        ".equ n, .",
+        ".set n, n + 1",
+        ".equ n, other",
+        ".equ n, -256",
+        ".set n, 18446744073709551617",
+        ".equ imported, 2",
+    )
+    for directive, expression, first, second in product(
+        ("byte", "half", "word", "dword"), expressions, definitions, ("", "n:", ".set n, n + 3")
+    ):
+        line = f".{directive} {expression}"
+        source = f".data\n{line}\n{first}\n{line}\n{second}\n{line}\n.equ other, 3\nend:"
+        unit = asm.Assembler(source, isa=isa, externals={"imported": -17})
+        try:
+            (_, data), symbols, _ = unit.assemble()
+        except dialect.AsmError as exc:
+            cases.add(str(exc), refused=True)
+        else:
+            cases.add(_compact_json((data.data.hex(), symbols, unit.constants)))
+    for section, base, size in product((".text", ".data"), range(8), range(9)):
+        unit = asm.Assembler(
+            f"{section}\n.space {size}\n.balign 8", isa=isa, text_base=base, data_base=base
+        )
+        try:
+            sections, _, _ = unit.assemble()
+        except dialect.AsmError as exc:
+            cases.add(str(exc), refused=True)
+        else:
+            cases.add(_compact_json([len(section.data) for section in sections]))
+    return cases.check("assembly result", ASSEMBLY_DIGEST)
 
 
 def _compare_assembly(
@@ -952,6 +997,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
                 "layout.hf",
                 "expression.hf",
                 "directives.hf",
+                "assembly.hf",
                 "operands.hf",
             )
         },
@@ -1005,9 +1051,11 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         target=dialect,
     )
     scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
+    assembly, assembly_translation = hf._evaluator(root, data["assembly.hf"])
+    symbols = (assembly, {"SymbolSource"})
     arithmetic = (expression, {"ExprStep", "ExprUnary", "ExprBinary"})
     unescape = (scanner, {"Unescape"})
-    expressions = _compare_modules(_check_expressions, arithmetic, unescape)
+    expressions = _compare_modules(_check_expressions, arithmetic, unescape, symbols)
     replay("Expression", expr_translation, EXPRESSION_THEOREMS)
 
     registers, register_translation = hf._evaluator(root, data["registers.hf"])
@@ -1021,6 +1069,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         _check_operands,
         (operands, {"OperandArity", "ScalarOperand", "MemoryOperand"}),
         arithmetic,
+        symbols,
     )
     replay("Operands", operand_translation, OPERAND_THEOREMS)
 
@@ -1037,6 +1086,15 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     )
     replay("Layout", placement_translation, LAYOUT_THEOREMS)
     replay("Directives", directive_translation, DIRECTIVE_THEOREMS)
+    units = _compare_modules(
+        _check_assembly,
+        actions,
+        arithmetic,
+        symbols,
+        (layout, {"Place", "PlaceAligned"}),
+        (assembly, {"Definition", "AssignmentIndex", "NextPass", "DataBits", "PaddingWords"}),
+    )
+    replay("Assembly", assembly_translation, ASSEMBLY_THEOREMS)
     scanning = _compare_modules(_check_scanner, scan)
     literals = _compare_modules(_check_literals, unescape)
     if native._scanner is None or native._literal is None:
@@ -1077,13 +1135,15 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/10",
+        "schema": "cheriasm-packing/11",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
         "expressions": expressions,
         "expression_theorems": EXPRESSION_THEOREMS,
         "layout": positions,
+        "assembly": units,
+        "assembly_theorems": ASSEMBLY_THEOREMS,
         "registers": aliases,
         "operands": parsed,
         "operand_theorems": OPERAND_THEOREMS,
@@ -1110,6 +1170,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "pure_gallina": _digest(gallina.encode()),
             "elf_gallina": _digest(elf_translation.encode()),
             "layout_gallina": _digest(placement_translation.encode()),
+            "assembly_gallina": _digest(assembly_translation.encode()),
             "registers_gallina": _digest(register_translation.encode()),
             "operands_gallina": _digest(operand_translation.encode()),
             "directives_gallina": _digest(directive_translation.encode()),

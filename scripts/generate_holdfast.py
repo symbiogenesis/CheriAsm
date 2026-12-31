@@ -20,6 +20,7 @@ SOURCES = (
     "operands.hf",
     "layout.hf",
     "directives.hf",
+    "assembly.hf",
     "scanner.hf",
     "lexer.hf",
     "expression.hf",

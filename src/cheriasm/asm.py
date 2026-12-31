@@ -251,30 +251,39 @@ class Assembler:
         for item in self.items:
             if item.kind not in ("label", "equ"):
                 continue
-            if item.text in self.externals:
+            first = definitions.get(item.text)
+            action = _encoding.Definition(
+                item.text in self.externals,
+                item.kind == "label",
+                first is not None,
+                first is not None and first.kind == "label",
+            )
+            if action == 0:
                 raise self._error(
                     item.line,
                     f"{item.text} is imported from another unit and cannot be defined here",
                 )
-            first = definitions.get(item.text)
-            if first is not None and (first.kind == "label" or item.kind == "label"):
+            if action == 1 and first is not None:
                 raise self._error(
                     item.line, f"duplicate symbol {item.text} (first defined on line {first.line})"
                 )
             definitions[item.text] = item
-            if item.kind == "equ":
+            if action == 3:
                 assignments[item.line] = item
 
         constants = self._ordered_constants(assignments) if assignments else []
         self.strict = False
-        for iteration in range(8):
-            previous = self.symbols.copy(), [item.address for item in constants]
+        iteration = 1
+        while iteration:
+            labels = self.symbols.copy()
+            addresses = [item.address for item in constants]
             self._evaluate_constants(constants)
-            self._layout(first=iteration == 0)
-            if previous == (self.symbols, [item.address for item in constants]):
-                break
-        else:
-            raise AsmError("layout did not settle in eight rounds", source=self.name)
+            self._layout(first=iteration == 1)
+            iteration = _encoding.NextPass(
+                iteration, labels == self.symbols, addresses == [item.address for item in constants]
+            )
+            if iteration == 9:
+                raise AsmError("layout did not settle in eight rounds", source=self.name)
 
         self.strict = True
         self._evaluate_constants(constants)
@@ -304,22 +313,20 @@ class Assembler:
         entry = self.symbols.get("_start", self.text_base)
         return [text, data], symbols, entry
 
-    def _constant_line(self, name: str, use_line: int) -> int | None:
+    def _constant_line(self, name: str, use_line: int) -> int:
         """Bind a use to its preceding assignment, or the first forward definition."""
-        lines = self.constant_lines.get(name)
-        if lines is None:
-            return None
-        return lines[max(0, bisect_left(lines, use_line) - 1)]
+        lines = self.constant_lines[name]
+        return lines[_encoding.AssignmentIndex(bisect_left(lines, use_line))]
 
     def _ordered_constants(self, definitions: dict[int, AssemblyItem]) -> list[AssemblyItem]:
         order = TopologicalSorter[int]()
         for line, item in definitions.items():
-            dependencies = [
+            dependencies = (
                 self._constant_line(name, line)
                 for kind, name in _tokenize(item.args[0], self, line)
-                if kind == "name"
-            ]
-            order.add(line, *(dependency for dependency in dependencies if dependency is not None))
+                if kind == "name" and name in self.constant_lines
+            )
+            order.add(line, *dependencies)
         try:
             return [definitions[line] for line in order.static_order()]
         except CycleError as error:
@@ -398,27 +405,26 @@ class Assembler:
         out = section.data
         offset = item.address - section.addr
         if item.kind == "align":
-            if item.section != ".text" or not item.size:
-                return
-            if item.address % _WORD.size or item.size % _WORD.size:
+            words = _encoding.PaddingWords(section.executable, item.address, item.size) - 1
+            if words < 0:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
+            if not words:
+                return
             word = self._encode_word(item, "addi", [0, 0, 0], item.address)
             if sites is not None:
                 for address in range(item.address, item.address + item.size, _WORD.size):
                     self._record(sites, item, address, "addi", word)
-            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (
-                item.size // _WORD.size
-            )
+            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * words
             return
         if item.kind == "data":
             if item.payload is not None:
                 out[offset : offset + item.size] = item.payload
                 return
             width = item.size // len(item.args)
-            mask = (1 << (8 * width)) - 1
             for i, arg in enumerate(item.args):
                 value = self._eval(arg, item, item.address + i * width)
-                out[offset : offset + width] = (value & mask).to_bytes(width, "little")
+                bits = _encoding.DataBits(width, value < 0, abs(value))
+                out[offset : offset + width] = bits.to_bytes(width, "little")
                 offset += width
             return
         pc = item.address
@@ -512,16 +518,22 @@ class Assembler:
         return _expression(text, self, item, here)
 
     def value_of(self, name: str, item: AssemblyItem, here: int) -> int:
-        if name == ".":
+        source = _encoding.SymbolSource(
+            name == ".",
+            name in self.symbols,
+            name in self.externals,
+            name in self.constant_lines,
+            self.strict,
+        )
+        if source == 1:
             return here
-        if name in self.symbols:
+        if source == 2:
             return self.symbols[name]
-        if name in self.externals:
+        if source == 3:
             return self.externals[name]
-        definition = self._constant_line(name, item.line)
-        if definition is not None:
-            return self.constant_values[definition]
-        if self.strict:
+        if source == 4:
+            return self.constant_values[self._constant_line(name, item.line)]
+        if source == 5:
             raise self._error(item.line, f"no symbol {name}")
         return 0
 

@@ -94,6 +94,14 @@ class QualificationTests(ExampleDialectTestCase):
             with self.assertRaisesRegex(ValueError, "invalid HoldFast slot kind"):
                 dialect._slot_kinds(invalid)
 
+    def test_symbol_binding_and_data_emission(self) -> None:
+        self.assert_both_outcomes(qualification._check_assembly())
+        for function, value in (("DataBits", 0), ("AssignmentIndex", 0), ("PaddingWords", 1)):
+            with self.subTest(function=function):
+                self.assert_change_detected(
+                    qualification._check_assembly, function, value, "assembly result changed"
+                )
+
     def test_layout_limits_and_scanner_diagnostics(self) -> None:
         for run, names in (
             (qualification._check_layout, {"Place", "PlaceAligned", "Directive"}),

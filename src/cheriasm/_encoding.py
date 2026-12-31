@@ -8,6 +8,7 @@
 # operands.hf sha256 1fea4667971b5746b9a7e18f6cc3be1322e8fc65d14b46213503785bde4ebfd9
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # directives.hf sha256 29d8c739f4612dcebc8cedf66fdea9967c4864dc8b53f7843bcd36189cb7ecb8
+# assembly.hf sha256 5c2d4b6610e889cee05681dc14658365864beb40e2464da8fe66e24ce7babbb2
 # scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
 # lexer.hf sha256 95850a949e6046932943c1eb005bd5b51eacfb0dd81491c26e8ea1efae22222e
 # expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
@@ -1024,6 +1025,87 @@ DIRECTIVES = frozendict({
     ".p2align": DotP2align(),
     ".balign": DotBalign(),
 })
+
+
+def Definition(imported: bool, label: bool, defined: bool, previousLabel: bool) -> int:
+    if imported:
+        return 0
+    else:
+        if (defined and (label or previousLabel)):
+            return 1
+        else:
+            if label:
+                return 2
+            else:
+                return 3
+
+
+def AssignmentIndex(earlier: int) -> int:
+    return max(0, earlier - 1)
+
+
+def SymbolSource(location: bool, label: bool, imported: bool, assigned: bool, strict: bool) -> int:
+    if location:
+        return 1
+    else:
+        if label:
+            return 2
+        else:
+            if imported:
+                return 3
+            else:
+                if assigned:
+                    return 4
+                else:
+                    if strict:
+                        return 5
+                    else:
+                        return 0
+
+
+def NextPass(iteration: int, labelsStable: bool, assignmentsStable: bool) -> int:
+    if (labelsStable and assignmentsStable):
+        return 0
+    else:
+        if (iteration >= 8):
+            return 9
+        else:
+            return (iteration + 1)
+
+
+def PaddingWords(executable: bool, here: int, size: int) -> int:
+    if ((not executable) or (size == 0)):
+        return 1
+    else:
+        if (((here % 4) != 0) or ((size % 4) != 0)):
+            return 0
+        else:
+            return (1 + (size // 4))
+
+
+def DataSpan(width: int) -> int:
+    if (width == 1):
+        return 256
+    else:
+        if (width == 2):
+            return 65536
+        else:
+            if (width == 4):
+                return 4294967296
+            else:
+                return 18446744073709551616
+
+
+def DataBits(width: int, negative: bool, magnitude: int) -> int:
+    span = DataSpan(width)
+    if (span == 0):
+        return 0
+    else:
+        bits = (magnitude % span)
+        if (negative and (bits != 0)):
+            return max(0, span - bits)
+        else:
+            return bits
 
 
 def Quoted(state: int, code: int) -> int:
