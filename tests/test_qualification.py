@@ -247,9 +247,9 @@ class QualificationTests(ExampleDialectTestCase):
             self.assertFalse(cases[value])
         args = [1, 2, qualification.PC - 4096]
         word = self.isa.encode("beq", args, qualification.PC)
-        qualification._read_back(row, word, args)
+        hf._read_back(row, word, args)
         with self.assertRaisesRegex(ValueError, "read back"):
-            qualification._read_back(row, word ^ (1 << 31), args)
+            hf._read_back(row, word ^ (1 << 31), args)
 
     def test_changed_encoder_fails_both_word_and_elf_checks(self) -> None:
         row = self.isa.table["addi"]

@@ -795,22 +795,6 @@ def _boundaries(slot: dialect.Slot) -> dict[int, bool]:
     return {n: low <= n < stop and n % slot.align == 0 for n in sorted(values)}
 
 
-def _read_back(row: dialect.Row, word: int, operands: list[int]) -> None:
-    """Recover every resolved bit independently of the encoder's packing loop."""
-    if not dialect.matches_encoding(row, word):
-        raise ValueError("word violates the row mask or guard")
-    for slot, given in zip(row.slots, operands, strict=True):
-        actual = 0
-        for high, low, _, bottom in slot.pieces:
-            for offset in range(high - low + 1):
-                actual |= ((word >> (low + offset)) & 1) << (bottom + offset)
-        if slot.signed and actual >= 1 << (slot.width - 1):
-            actual -= 1 << slot.width
-        expected = given - PC if slot.kind == "sym" else given
-        if actual != expected:
-            raise ValueError(f"{slot.name} read back as {actual}, expected {expected}")
-
-
 def _sweep(
     reference: dialect.Dialect, pure: dialect.Dialect, native: dialect.Dialect
 ) -> dict[str, int]:
@@ -831,15 +815,13 @@ def _sweep(
                 )
                 operands = baseline.copy()
                 operands[index] = value + PC if slot.kind == "sym" else value
-                words = hf._encode_cases(encoders, name, operands)
-                word = words[0]
-                if len(set(words)) != 1 or isinstance(word, int) != permitted:
+                words = hf._encoding_mismatch(encoders, name, operands, permitted=permitted)
+                if words is not None:
                     raise ValueError(f"{name} {operands}: permitted={permitted}, got {words}")
-                if isinstance(word, str):
-                    refused += 1
-                else:
-                    _read_back(row, word, operands)
+                if permitted:
                     accepted += 1
+                else:
+                    refused += 1
     if not accepted or not refused:
         raise ValueError("empty acceptance or refusal coverage")
     return {"accepted": accepted, "refused": refused}
