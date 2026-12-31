@@ -55,6 +55,11 @@ class DialectTests(unittest.TestCase):
                 self.path.write_text(json.dumps({"header": header, "rows": {"fence": {}}}))
                 dialect.load(self.path)
 
+    def test_piece_checks_coordinates_before_reporting_length(self) -> None:
+        for piece in ([False], [1, 0, 2, 1, False]):
+            with self.subTest(piece=piece), self.assertRaisesRegex(ValueError, "expected int"):
+                self.load_table(slots=[dict(self.slot, pieces=[piece])])
+
     def test_fence_matches_only_the_authored_pattern(self) -> None:
         isa = self.load_table()
         row = isa.table["fence"]

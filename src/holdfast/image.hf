@@ -236,7 +236,11 @@ public Bytes ElfBytes(Host._Sections inputs, Host._Symbols symbols, Int entry,
     CheckAddress(entry, "entry");
     // A symbol in an omitted section would be emitted as SHN_UNDEF.
     var Set<Text> named = set();
-    foreach (let binding in symbols.values()) { named.add(binding[0]); }
+    foreach (let binding in symbols.values())
+    {
+        let (sectionName, _) = binding;
+        named.add(sectionName);
+    }
     var List<Host._InputSection> sections = list();
     foreach (let section in inputs)
     {
