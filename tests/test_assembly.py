@@ -4,23 +4,13 @@
 import struct
 import sys
 import tempfile
-import unittest
 from pathlib import Path
-from typing import ClassVar, override
 
 from cheriasm import asm, dialect, image
+from tests.test_support import ExampleDialectTestCase
 
-TABLE = Path(__file__).resolve().parents[1] / "examples" / "dialect-table.json"
 
-
-class AssemblyTests(unittest.TestCase):
-    isa: ClassVar[dialect.Dialect]
-
-    @classmethod
-    @override
-    def setUpClass(cls) -> None:
-        cls.isa = dialect.load(TABLE)
-
+class AssemblyTests(ExampleDialectTestCase):
     def test_instruction_words(self) -> None:
         for source, word in (
             ("addi\tt0, t1, -1", 0xFFF30293),

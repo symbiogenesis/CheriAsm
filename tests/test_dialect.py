@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the table schema and agreement between encoding and matching."""
 
-import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -9,14 +8,13 @@ from typing import override
 from unittest.mock import patch
 
 from cheriasm import asm, dialect
+from tests.test_support import load_single_row
 
 
 class DialectTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name) / "table.json"
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "table.json"
         self.slot: dict[str, object] = {
             "kind": "sym",
             "name": "target",
@@ -38,9 +36,7 @@ class DialectTests(unittest.TestCase):
             "requires": [],
             **fields,
         }
-        table = {"header": {"version": 1, "admitted": 1}, "rows": {"branch": row}}
-        self.path.write_text(json.dumps(table), encoding="utf-8")
-        return dialect.load(self.path)
+        return load_single_row(self.path, "branch", row)
 
     def test_malformed_fields_have_instruction_context(self) -> None:
         for fields in (

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qualification controls that run without installing either consumer."""
 
-import unittest
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,9 +10,23 @@ from cheriasm import _encoding, asm, dialect
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
 from scripts import qualify_holdfast as qualification
+from tests.test_support import TABLE, ExampleDialectTestCase
 
 
-class QualificationTests(unittest.TestCase):
+class QualificationTests(ExampleDialectTestCase):
+    def assert_both_outcomes(self, report: Mapping[str, int | str]) -> None:
+        self.assertGreater(int(report["accepted"]), 0)
+        self.assertGreater(int(report["refused"]), 0)
+
+    def assert_change_detected(
+        self, check: Callable[[], object], binding: str, value: int, reason: str
+    ) -> None:
+        with (
+            patch.object(_encoding, binding, return_value=value),
+            self.assertRaisesRegex(ValueError, reason),
+        ):
+            check()
+
     def test_qualification_requires_exact_holdfast_checkout(self) -> None:
         pin = (hf.SCRIPTS / "holdfast-revision").read_bytes()
         self.assertRegex(pin, rb"^[0-9a-f]{40}\n\Z")
@@ -48,13 +62,11 @@ class QualificationTests(unittest.TestCase):
 
     def test_signed_guard_oracle_rejects_changed_matching(self) -> None:
         report = qualification._check_guards()
-        for key in ("accepted", "refused", "matched"):
-            self.assertGreater(int(report[key]), 0)
-        with (
-            patch.object(_encoding, "Permit", return_value=0),
-            self.assertRaisesRegex(ValueError, "guard validation changed"),
-        ):
-            qualification._check_guards()
+        self.assert_both_outcomes(report)
+        self.assertGreater(int(report["matched"]), 0)
+        self.assert_change_detected(
+            qualification._check_guards, "Permit", 0, "guard validation changed"
+        )
 
     def test_register_and_operand_plans(self) -> None:
         self.assertEqual(qualification._check_registers()["names"], 223)
@@ -67,11 +79,9 @@ class QualificationTests(unittest.TestCase):
             qualification._check_registers()
         report = qualification._check_operands()
         self.assertEqual((report["accepted"], report["refused"]), (477, 194))
-        with (
-            patch.object(_encoding, "MemoryOperand", return_value=1),
-            self.assertRaisesRegex(ValueError, "operand result changed"),
-        ):
-            qualification._check_operands()
+        self.assert_change_detected(
+            qualification._check_operands, "MemoryOperand", 1, "operand result changed"
+        )
         with self.assertRaisesRegex(ValueError, "invalid register entry"):
             dialect._bank(lambda _: 1)
         with self.assertRaisesRegex(ValueError, "invalid register entry"):
@@ -91,21 +101,15 @@ class QualificationTests(unittest.TestCase):
             (qualification._check_scanner, {"ScanStep", "ScanEnd"}),
         ):
             with self.subTest(names=names):
-                report = run()
-                self.assertGreater(int(report["accepted"]), 0)
-                self.assertGreater(int(report["refused"]), 0)
+                self.assert_both_outcomes(run())
                 with self.assertRaisesRegex(RuntimeError, "assembly evaluator mismatch"):
                     qualification._compare_assembly(lambda *_: -1, run, names)
-        with (
-            patch.object(_encoding, "PowerOfTwo", return_value=1),
-            self.assertRaisesRegex(ValueError, "layout result changed"),
-        ):
-            qualification._check_layout()
-        with (
-            patch.object(_encoding, "ScanEnd", return_value=5),
-            self.assertRaisesRegex(ValueError, "scanner result changed"),
-        ):
-            qualification._check_scanner()
+        self.assert_change_detected(
+            qualification._check_layout, "PowerOfTwo", 1, "layout result changed"
+        )
+        self.assert_change_detected(
+            qualification._check_scanner, "ScanEnd", 5, "scanner result changed"
+        )
 
     def test_selected_scanner_is_used_for_both_comments_and_fields(self) -> None:
         scan = Mock(side_effect=asm._groups)
@@ -124,9 +128,7 @@ class QualificationTests(unittest.TestCase):
             self.assertEqual(asm._INDEX.fullmatch(f"x1[{c}]") is not None, continues)
 
     def test_expression_lexer_preserves_spelling_and_diagnostics(self) -> None:
-        report = qualification._check_lexer()
-        self.assertGreater(int(report["accepted"]), 0)
-        self.assertGreater(int(report["refused"]), 0)
+        self.assert_both_outcomes(qualification._check_lexer())
         self.assertEqual(
             asm._lex("0x+٠٢"), (("dec", "0"), ("name", "x"), ("op", "+"), ("dec", "٠٢"))
         )
@@ -144,11 +146,9 @@ class QualificationTests(unittest.TestCase):
 
     def test_string_decoder_and_refusal(self) -> None:
         qualification._check_literals()
-        with (
-            patch.object(_encoding, "Unescape", return_value=0),
-            self.assertRaisesRegex(ValueError, "quoted string result changed"),
-        ):
-            qualification._check_literals()
+        self.assert_change_detected(
+            qualification._check_literals, "Unescape", 0, "quoted string result changed"
+        )
         literal = Mock(side_effect=[b"", b"hi", None])
         isa = dialect.Dialect({}, _literal=literal)
         unit = asm.Assembler('.asciz "1", "2"', isa=isa)
@@ -162,21 +162,15 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(result["images"], 513)
         with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
             qualification._compare_elf(lambda *_: 0, writer=True)
-        with (
-            patch.object(_encoding, "SymbolRecord", return_value=0),
-            self.assertRaisesRegex(ValueError, "ELF writer result changed"),
-        ):
-            qualification._check_writer()
+        self.assert_change_detected(
+            qualification._check_writer, "SymbolRecord", 0, "ELF writer result changed"
+        )
 
     def test_elf_readers_preserve_results_and_refusal_order(self) -> None:
-        result = qualification._check_readers()
-        self.assertGreater(int(result["accepted"]), 0)
-        self.assertGreater(int(result["refused"]), 0)
-        with (
-            patch.object(_encoding, "Carrier", return_value=0),
-            self.assertRaisesRegex(ValueError, "ELF reader result changed"),
-        ):
-            qualification._check_readers()
+        self.assert_both_outcomes(qualification._check_readers())
+        self.assert_change_detected(
+            qualification._check_readers, "Carrier", 0, "ELF reader result changed"
+        )
         with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
             qualification._compare_elf(lambda *_: 0, writer=False)
 
@@ -206,32 +200,30 @@ class QualificationTests(unittest.TestCase):
                 list(asm._instructions(7, invalid))
 
     def test_generated_binding_is_the_only_default_packing_path(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
         with (
             patch.object(_encoding, "Fit", wraps=_encoding.Fit) as fit,
             patch.object(_encoding, "Insert", wraps=_encoding.Insert) as insert,
         ):
-            word = isa.encode("lc", [1, 0, 2], 0)
+            word = self.isa.encode("lc", [1, 0, 2], 0)
             self.assertEqual(fit.call_count, 3)
             count = insert.call_count
             self.assertGreaterEqual(count, 3)
-            self.assertTrue(dialect.matches_encoding(isa.table["lc"], word))
+            self.assertTrue(dialect.matches_encoding(self.isa.table["lc"], word))
             self.assertGreater(insert.call_count, count)
         with (
             patch.object(_encoding, "Fit", return_value=32),
             self.assertRaisesRegex(dialect.AsmError, "outside"),
         ):
-            isa.encode("lc", [1, 0, 2], 0)
+            self.isa.encode("lc", [1, 0, 2], 0)
 
     def test_table_identity_is_consumer_specific(self) -> None:
-        raw = (hf.EXAMPLES / "dialect-table.json").read_bytes()
+        raw = TABLE.read_bytes()
         self.assertIn("addi", qualification._load("FreeHold", raw).table)
         for name, data in (("HoldFast", raw), ("FreeHold", raw + b"\n")):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reviewed table"):
                 qualification._load(name, data)
 
     def test_direct_assembler_uses_selected_planner_for_layout_and_emission(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
         program = "li x7, 0x74268ffdefff\nla c8, . + 2048"
         planner = Mock(
             side_effect=lambda name, *_: (
@@ -239,29 +231,28 @@ class QualificationTests(unittest.TestCase):
             )
         )
         packer = Mock(side_effect=lambda name, *args: getattr(_encoding, name)(*args))
-        selected = hf._EvaluatedDialect(isa.table, packer, planner)
+        selected = hf._EvaluatedDialect(self.isa.table, packer, planner)
         result = hf.assemble(selected, program)
-        self.assertEqual(result, hf.assemble(isa, "li x7, 0\nla c8, ."))
-        self.assertNotEqual(result, hf.assemble(isa, program))
+        self.assertEqual(result, hf.assemble(self.isa, "li x7, 0\nla c8, ."))
+        self.assertNotEqual(result, hf.assemble(self.isa, program))
         self.assertEqual({args.args[0] for args in planner.call_args_list}, {"Load", "Address"})
 
     def test_boundary_inputs_and_independent_readback(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
-        slot = isa.table["beq"].slots[-1]
+        row = self.isa.table["beq"]
+        slot = row.slots[-1]
         cases = qualification._boundaries(slot)
         for value in (-4096, 2, 32, 2048, 4094):
             self.assertTrue(cases[value])
         for value in (-4098, -1, 1, 4096):
             self.assertFalse(cases[value])
         args = [1, 2, qualification.PC - 4096]
-        word = isa.encode("beq", args, qualification.PC)
-        qualification._read_back(isa.table["beq"], word, args)
+        word = self.isa.encode("beq", args, qualification.PC)
+        qualification._read_back(row, word, args)
         with self.assertRaisesRegex(ValueError, "read back"):
-            qualification._read_back(isa.table["beq"], word ^ (1 << 31), args)
+            qualification._read_back(row, word ^ (1 << 31), args)
 
     def test_changed_encoder_fails_both_word_and_elf_checks(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
-        row = isa.table["addi"]
+        row = self.isa.table["addi"]
         reference = dialect.Dialect({"addi": row})
         changed = dialect.Dialect({"addi": replace(row, word=row.word ^ 1)})
         with self.assertRaisesRegex(ValueError, "addi"):
