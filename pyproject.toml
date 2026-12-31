@@ -21,11 +21,11 @@ cheriasm = "cheriasm.__main__:main"
 
 [dependency-groups]
 dev = [
-    "markguard @ git+https://github.com/symbiogenesis/MarkGuard.git@e85bc99763243c775caf90087707798331501551",
+    "markguard @ git+https://github.com/symbiogenesis/MarkGuard.git@fb4f95db1eada9aaf5a021492b7a1363b99671ea",
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
-fanout = ["gitfanout @ git+https://github.com/symbiogenesis/GitFanout.git@e72b4a71ebfd555ad0649ed85b2e0d7f73e96e37"]
+fanout = ["gitfanout @ git+https://github.com/symbiogenesis/GitFanout.git@c031bef9db982953ec19191f6747c0f689ab7231"]
 
 [tool.setuptools]
 package-dir = {"" = "src"}
