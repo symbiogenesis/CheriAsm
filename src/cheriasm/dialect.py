@@ -14,98 +14,25 @@ from . import _encoding
 
 VERSION: Final = 1
 
-# Architectural and ABI names for the 32 merged integer/capability registers.
-ABI_NAMES: Final = (
-    "zero",
-    "ra",
-    "sp",
-    "gp",
-    "tp",
-    "t0",
-    "t1",
-    "t2",
-    "s0",
-    "s1",
-    "a0",
-    "a1",
-    "a2",
-    "a3",
-    "a4",
-    "a5",
-    "a6",
-    "a7",
-    "s2",
-    "s3",
-    "s4",
-    "s5",
-    "s6",
-    "s7",
-    "s8",
-    "s9",
-    "s10",
-    "s11",
-    "t3",
-    "t4",
-    "t5",
-    "t6",
-)
 
-
-def _registers() -> dict[str, int]:
-    """Map xN, cN, cxN, ABI and c-prefixed ABI register names to 0..31."""
+def _bank(entry: Callable[[int], int]) -> dict[str, int]:
+    """Index the HoldFast register records once, preserving alias order."""
     table: dict[str, int] = {}
-    for number, abi in enumerate(ABI_NAMES):
-        table[f"x{number}"] = number
-        table[f"c{number}"] = number
-        table[f"cx{number}"] = number
-        table[abi] = number
-        table[f"c{abi}"] = number
-    table["fp"] = 8
-    table["cfp"] = 8
-    table["cnull"] = 0
+    while record := entry(len(table)):
+        spelling, number = divmod(record, 4096)
+        name = spelling.to_bytes((spelling.bit_length() + 7) // 8, "big").decode("ascii")
+        if not name or name in table:
+            raise ValueError(f"invalid register entry {name!r}")
+        table[name] = number
     return table
 
 
-REGISTERS: Final[dict[str, int]] = _registers()
-
-# Named Control and Status Registers (CSRs) and their 12-bit addresses.
-CSRS: Final[dict[str, int]] = {
-    "mstatus": 0x300,
-    "misa": 0x301,
-    "mie": 0x304,
-    "mtvec": 0x305,
-    "mepc": 0x341,
-    "mcause": 0x342,
-    "mtval": 0x343,
-    "mip": 0x344,
-    "mvendorid": 0xF11,
-    "marchid": 0xF12,
-    "mimpid": 0xF13,
-    "mhartid": 0xF14,
-    "mconfigptr": 0xF15,
-    "vstart": 0x008,
-    "vxsat": 0x009,
-    "vxrm": 0x00A,
-    "vcsr": 0x00F,
-    "vl": 0xC20,
-    "vtype": 0xC21,
-    "vlenb": 0xC22,
-    "dcsr": 0x7B0,
-    "dpc": 0x7B1,
-    "dscratch0": 0x7B2,
-    "dscratch1": 0x7B3,
-}
-
-# Special Capability Registers (SCRs) addressed by `cspecialrw`.
-SCRS: Final[dict[str, int]] = {"pcc": 0b00000, "mtcc": 0b11100, "mtdc": 0b11101, "mepcc": 0b11111}
-
-
-def _vregisters() -> dict[str, int]:
-    """Return vector register names `v0` through `v31`, separate from `REGISTERS`."""
-    return {f"v{number}": number for number in range(32)}
-
-
-VREGISTERS: Final[dict[str, int]] = _vregisters()
+REGISTERS: Final = _bank(_encoding.IntegerRegister)
+VREGISTERS: Final = _bank(_encoding.VectorRegister)
+CSRS: Final = _bank(_encoding.ControlRegister)
+SCRS: Final = _bank(_encoding.SpecialRegister)
+# The fourth spelling in each five-entry block is the canonical ABI name.
+ABI_NAMES: Final = tuple(REGISTERS)[3:160:5]
 
 
 class AsmError(Exception):
@@ -219,12 +146,23 @@ def _fence() -> Row:
     )
 
 
-_COMPOSITES: Final = frozendict[str, tuple[str, ...]](
-    mem=("imm", "reg"),
-    mem0=("reg",),
-    index=("reg", "reg", "imm"),
-    v0=(),
-)
+# The HoldFast signature planner consumes one-based kind numbers.
+_TAGS: Final = frozendict((kind, index) for index, kind in enumerate(KINDS, start=1))
+
+
+def _slot_kinds(tag: int) -> tuple[str, ...]:
+    names = tuple(KINDS)
+    plan = _encoding.SlotKinds(tag)
+    kinds = []
+    while plan:
+        plan, field = divmod(plan, 16)
+        if not 1 <= field <= len(names):
+            raise ValueError("invalid HoldFast slot kind")
+        kinds.append(names[field - 1])
+    return tuple(kinds)
+
+
+_SHAPES: Final = frozendict((spec, _slot_kinds(tag)) for spec, tag in _TAGS.items())
 
 
 # The same field shapes recur across instruction rows. A failed
@@ -249,8 +187,10 @@ def _validate(row: Row) -> None:
     """Reject gaps, overlapping fields and constraints the encoder cannot enforce."""
     if not 0 <= row.mask < 1 << 32 or row.word & ~row.mask:
         raise ValueError("invalid fixed bits")
-    expected = [*_COMPOSITES.get(spec, (spec,)) for spec in row.signature]
-    if any(spec not in KINDS for spec in row.signature) or expected != [s.kind for s in row.slots]:
+    expected = [*_SHAPES.get(spec, ()) for spec in row.signature]
+    if any(spec not in _SHAPES for spec in row.signature) or expected != [
+        s.kind for s in row.slots
+    ]:
         raise ValueError("operand signature disagrees with encoding slots")
     used = row.mask
     names: set[str] = set()

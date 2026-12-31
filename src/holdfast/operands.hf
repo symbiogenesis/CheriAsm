@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+module Operands;
+
+// Source tags, in order: reg, vreg, vm, csr, scr, imm, sym,
+// mem, mem0, index and v0. Encode the corresponding slot kinds
+// in four-bit fields, first slot at the low end. The spelling v0
+// fixes a mask bit and consumes no slot. 15 marks an unknown tag.
+public Nat SlotKinds(Nat tag)
+{
+    if (tag == 0 || tag > 11) { return 15; }
+    else
+    {
+        if (tag <= 7) { return tag; }
+        else
+        {
+            if (tag == 8) { return 6 + 16 * 1; }
+            else
+            {
+                if (tag == 9) { return 1; }
+                else
+                {
+                    if (tag == 10) { return 1 + 16 * 1 + 256 * 6; }
+                    else { return 0; }
+                }
+            }
+        }
+    }
+}
+
+// Return 0 on refusal, 1 on an exact match or 2 to append an
+// empty vm. No other argument can be implicit.
+public Nat OperandArity(Nat wanted, Nat given, bool trailingMask)
+{
+    if (wanted == given) { return 1; }
+    else
+    {
+        if (trailingMask && wanted == given + 1) { return 2; }
+        else { return 0; }
+    }
+}
+
+// Spelling: 0 empty, 1 v0, 2 v0.t, 3 other. Actions 1..5
+// resolve a named register, evaluate an expression, emit zero,
+// emit one or omit a fixed mask field. Errors 6..8 distinguish
+// an unknown register, a bad vm and a bad fixed mask.
+public Nat ScalarOperand(Nat tag, Nat spelling, bool found)
+{
+    if (tag == 3)
+    {
+        if (spelling == 0) { return 4; }
+        else
+        {
+            if (spelling == 2) { return 3; }
+            else { return 7; }
+        }
+    }
+    else
+    {
+        if (tag == 11)
+        {
+            if (spelling == 1) { return 5; }
+            else { return 8; }
+        }
+        else
+        {
+            if (tag == 6 || tag == 7) { return 2; }
+            else
+            {
+                if (tag == 1 || tag == 2 || tag == 4 || tag == 5)
+                {
+                    if (found) { return 1; }
+                    else
+                    {
+                        if (tag == 4) { return 2; }
+                        else { return 6; }
+                    }
+                }
+                else { return 0; }
+            }
+        }
+    }
+}
+
+// Validate the base before applying the displacement policy. 1 emits
+// only the base, 2 supplies a zero and 3 evaluates an explicit offset.
+public Nat MemoryOperand(bool baseOnly, bool offset)
+{
+    if (baseOnly)
+    {
+        if (offset) { return 0; }
+        else { return 1; }
+    }
+    else
+    {
+        if (offset) { return 3; }
+        else { return 2; }
+    }
+}

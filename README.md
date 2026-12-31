@@ -3,8 +3,9 @@
 CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
-segments. HoldFast defines operand packing, pseudoinstruction plans, source
-scanning, field validation, expression evaluation, section placement
+segments. HoldFast defines register names, operand parsing and packing,
+pseudoinstruction plans, source scanning, field validation,
+expression evaluation, section placement
 and ELF layout and load checks. The Python host runs the generated
 bindings with the standard library.
 
@@ -57,6 +58,19 @@ needs only Python. The [encoder](src/holdfast/encoding.hf) checks alignment
 and signed or unsigned range, converts negative operands to two's
 complement and inserts disjoint fields. Reversing the source and
 destination units reads back fields for guard checks.
+
+The [register planner](src/holdfast/registers.hf) generates the integer,
+capability and vector spellings, ABI aliases, named control and status
+registers and special capability registers. Each record contains ASCII
+spelling bytes above a 12-bit register number. A zero record ends each
+bank. The host indexes these records once for constant-time lookup.
+
+The [operand planner](src/holdfast/operands.hf) expands each source kind
+into the expected sequence of encoding slots. It allows a missing
+trailing vector mask, selects register lookup or expression evaluation,
+checks the two mask spellings and decides how to emit memory offsets.
+The host splits indexed and memory operands, normalizes case and formats
+errors. A missing base register takes priority over a forbidden offset.
 
 The [field validator](src/holdfast/layout.hf) checks the operand width and
 alignment and reserves each slice against two maps of occupied bits.
@@ -336,6 +350,15 @@ displacements and compares the plans with the direct evaluator. The
 with [the previous encoder](https://github.com/symbiogenesis/CheriAsm/tree/a7f56bf21582e847b714aa0778b107a7f7bd40a9).
 These fixed comparisons detect shared changes in instruction choice,
 layout or output bytes. Review intended changes before refreshing them.
+
+The register checks compare every spelling and number with direct
+evaluation, including the end marker of each bank. They freeze the
+order of aliases as well as the mapping. The operand checks compare
+values and first diagnostics with the [previous
+assembler](https://github.com/symbiogenesis/CheriAsm/tree/5427338b131c40f69b217bd289992c40daf3404b).
+The [operand properties](tests/proofs/operands.hf) cover arbitrary
+argument counts, slot shapes, register fallback, masks and displacement
+rules. They assume correct token classification and register lookup.
 
 The template checks compare each generated plan with its direct
 evaluation. They check instruction operands and first diagnostics

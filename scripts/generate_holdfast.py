@@ -16,6 +16,8 @@ SOURCES = (
     "immediate.hf",
     "elf.hf",
     "pseudo.hf",
+    "registers.hf",
+    "operands.hf",
     "layout.hf",
     "directives.hf",
     "scanner.hf",

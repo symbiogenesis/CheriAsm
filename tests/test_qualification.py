@@ -56,6 +56,34 @@ class QualificationTests(unittest.TestCase):
         ):
             qualification._check_guards()
 
+    def test_register_and_operand_plans(self) -> None:
+        self.assertEqual(qualification._check_registers()["names"], 223)
+        with self.assertRaisesRegex(ValueError, "register evaluator mismatch"):
+            qualification._check_registers(lambda *_: 0)
+        with (
+            patch.dict(dialect.REGISTERS, {"cfp": 9}),
+            self.assertRaisesRegex(ValueError, "register tables changed"),
+        ):
+            qualification._check_registers()
+        report = qualification._check_operands()
+        self.assertEqual((report["accepted"], report["refused"]), (477, 194))
+        with (
+            patch.object(_encoding, "MemoryOperand", return_value=1),
+            self.assertRaisesRegex(ValueError, "operand result changed"),
+        ):
+            qualification._check_operands()
+        with self.assertRaisesRegex(ValueError, "invalid register entry"):
+            dialect._bank(lambda _: 1)
+        with self.assertRaisesRegex(ValueError, "invalid register entry"):
+            dialect._bank(lambda _: 4096 * 97)
+        self.assertEqual(dialect._slot_kinds(8), ("imm", "reg"))
+        self.assertEqual(dialect._slot_kinds(9), ("reg",))
+        self.assertEqual(dialect._slot_kinds(10), ("reg", "reg", "imm"))
+        self.assertEqual(dialect._slot_kinds(11), ())
+        for invalid in (0, 12):
+            with self.assertRaisesRegex(ValueError, "invalid HoldFast slot kind"):
+                dialect._slot_kinds(invalid)
+
     def test_layout_limits_and_scanner_diagnostics(self) -> None:
         for run, names in (
             (qualification._check_layout, {"Place", "PlaceAligned", "Directive"}),

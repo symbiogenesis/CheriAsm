@@ -67,6 +67,10 @@ _NAME_TAIL: Final = _name_class(5)
 _NAME: Final = _name_class(0) + _NAME_TAIL + "*"
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
 _INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(.+?)\s*)?\]")
+_BANKS: Final = frozendict(
+    reg=dialect.REGISTERS, vreg=dialect.VREGISTERS, csr=dialect.CSRS, scr=dialect.SCRS
+)
+_SPELLINGS: Final = frozendict({"": 0, "v0": 1, "v0.t": 2})
 _MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
 
 # Match the input slots of the HoldFast directive planner.
@@ -451,10 +455,10 @@ class Assembler:
     def _operands(self, name: str, item: AssemblyItem, pc: int) -> list[int]:
         wanted = self.isa.signature(name)
         given = item.args
-        # Supply an empty operand for an omitted trailing vector mask.
-        if wanted and wanted[-1] == "vm" and len(given) == len(wanted) - 1:
+        arity = _encoding.OperandArity(len(wanted), len(given), bool(wanted) and wanted[-1] == "vm")
+        if arity == 2:
             given = [*given, ""]
-        if len(given) != len(wanted):
+        elif arity == 0:
             raise self._error(item.line, f"{name} takes {len(wanted)} operands, given {len(given)}")
         return [
             *self._operand(spec, text, item, pc) for spec, text in zip(wanted, given, strict=True)
@@ -462,37 +466,30 @@ class Assembler:
 
     def _operand(self, spec: str, text: str, item: AssemblyItem, pc: int) -> list[int]:
         text = text.strip()
-        if spec == "reg":
-            return [self._register(text, item)]
-        if spec == "vreg":
-            key = text.lower()
-            if key not in dialect.VREGISTERS:
-                raise self._error(item.line, f"no vector register {text}")
-            return [dialect.VREGISTERS[key]]
-        if spec == "vm":
-            # The vm bit is set for unmasked instructions and cleared for v0.t.
-            if not text:
-                return [1]
-            if text.lower() != "v0.t":
+        if spec not in ("index", "mem", "mem0"):
+            bank = _BANKS.get(spec)
+            number = bank.get(text.lower()) if bank is not None else None
+            spelling = _SPELLINGS.get(text.lower(), 3) if spec in ("vm", "v0") else 3
+            action = _encoding.ScalarOperand(
+                dialect._TAGS.get(spec, 0), spelling, number is not None
+            )
+            if action == 1 and number is not None:
+                return [number]
+            if action == 2:
+                return [self._eval(text, item, pc)]
+            if action == 3 or action == 4:
+                return [action - 3]
+            if action == 5:
+                return []
+            if action == 6:
+                raise self._error(item.line, f"no {dialect.KINDS[spec]} {text}")
+            if action == 7:
                 raise self._error(item.line, f"the vector mask is spelled v0.t, given {text!r}")
-            return [0]
-        if spec in ("imm", "sym"):
-            return [self._eval(text, item, pc)]
-        if spec == "v0":
-            # Assembly spells out v0. Its encoding bit is fixed.
-            if text.lower() != "v0":
+            if action == 8:
                 raise self._error(
                     item.line, f"{item.text} takes the mask register spelled v0, given {text!r}"
                 )
-            return []
-        if spec == "csr":
-            key = text.lower()
-            return [dialect.CSRS[key]] if key in dialect.CSRS else [self._eval(text, item, pc)]
-        if spec == "scr":
-            key = text.lower()
-            if key not in dialect.SCRS:
-                raise self._error(item.line, f"no special capability register {text}")
-            return [dialect.SCRS[key]]
+            raise AssertionError(f"no operand kind {spec}")
         if spec == "index":
             # Omitted scale in cs1[rs2 << scale] encodes the unscaled case.
             match = _INDEX.fullmatch(text)
@@ -504,19 +501,15 @@ class Assembler:
                 self._register(match.group(2), item),
                 self._eval(scale, item, pc) if scale else 0,
             ]
-        if spec in ("mem", "mem0"):
-            match = _MEMORY.fullmatch(text)
-            if match:
-                offset = match.group(1).strip()
-                base = self._register(match.group(2), item)
-            else:
-                offset, base = "", self._register(text, item)
-            if spec == "mem0":
-                if offset:
-                    raise self._error(item.line, f"{item.text} takes no displacement")
-                return [base]
-            return [self._eval(offset, item, pc) if offset else 0, base]
-        raise AssertionError(f"no operand kind {spec}")
+        match = _MEMORY.fullmatch(text)
+        offset = match.group(1).strip() if match else ""
+        base = self._register(match.group(2) if match else text, item)
+        mode = _encoding.MemoryOperand(spec == "mem0", bool(offset))
+        if not mode:
+            raise self._error(item.line, f"{item.text} takes no displacement")
+        if mode == 1:
+            return [base]
+        return [self._eval(offset, item, pc) if mode == 3 else 0, base]
 
     def _register(self, text: str, item: AssemblyItem) -> int:
         key = text.strip().lower()

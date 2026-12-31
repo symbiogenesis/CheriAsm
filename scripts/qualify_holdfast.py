@@ -48,6 +48,78 @@ LAYOUT_DIGEST = "d9fc82876fd4b4409b95c39956dc0f09301f08b94f1aad149cca3e7d9c59d47
 SCANNER_DIGEST = "9d87336a047981c9b2436dc338045e756d4e208edbe1e833de063010cd52f5da"
 
 
+# Frozen before migrating registers and operands at 5427338b131c40f69b217bd289992c40daf3404b.
+REGISTER_DIGEST = "e90888b17ddf80c38cbb473ed60d467b0a24aed03d881db1b4448e8846b917a5"
+OPERAND_DIGEST = "f4728f09ae411284e7a75c8548e9afc2a0734df3a03cb770739ff5e033a9a4e0"
+
+
+def _check_registers(call: Callable[..., int] | None = None) -> dict[str, int | str]:
+    banks = {
+        "IntegerRegister": dialect.REGISTERS,
+        "VectorRegister": dialect.VREGISTERS,
+        "ControlRegister": dialect.CSRS,
+        "SpecialRegister": dialect.SCRS,
+    }
+    names = [dialect.ABI_NAMES, *(list(bank.items()) for bank in banks.values())]
+    if _digest(json.dumps(names).encode()) != REGISTER_DIGEST:
+        raise ValueError("register tables changed")
+    if call is not None:
+        for symbol, bank in banks.items():
+            for index, (key, value) in enumerate(bank.items()):
+                spelling, number = divmod(call(symbol, index), 4096)
+                if spelling != int.from_bytes(key.encode("ascii"), "big") or number != value:
+                    raise ValueError(f"register evaluator mismatch for {key}")
+            if call(symbol, len(bank)) or call(symbol, 1 << 128):
+                raise ValueError(f"missing end marker for {symbol}")
+    return {"names": sum(map(len, banks.values())), "sha256": REGISTER_DIGEST}
+
+
+def _operand_cases() -> Iterator[tuple[tuple[str, ...], list[str]]]:
+    """Include all named registers, case folding, masks, offsets, and error precedence."""
+    common = ["", ".", "0", "123", "bad", " x20 ", "V0", "V0.T", "MSTATUS", "foo(unknown)"]
+    for kind, names in (
+        ("reg", dialect.REGISTERS),
+        ("vreg", dialect.VREGISTERS),
+        ("csr", dialect.CSRS),
+        ("scr", dialect.SCRS),
+    ):
+        for name in names:
+            yield (kind,), [name]
+            yield (kind,), [name.upper()]
+    for kind in dialect.KINDS:
+        for text in common:
+            yield (kind,), [text]
+    for args in (list[str](), ["x5"], ["x5", ""], ["x5", "v0.t"], ["x5", "v0.t", "v0"]):
+        for kinds in ((), ("reg",), ("reg", "vm"), ("vm", "reg"), ("reg", "v0")):
+            yield kinds, args
+    for kind, base, offset in product(
+        ("mem", "mem0", "index"), ("cfp", "unknown"), ("", "0", "-7", "4 + .", "unknown")
+    ):
+        yield (kind,), [f"{offset} ({base})"]
+        yield (kind,), [f"{base}[cx31{(' << ' + offset) if offset else ''}]"]
+        yield (kind,), [f"{base}[unknown << {offset}]"]
+
+
+def _check_operands() -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    unit = asm.Assembler("", "operand.s", isa=dialect.Dialect({}))
+    unit.strict = True
+    for kinds, args in _operand_cases():
+        unit.isa.table["test"] = dialect.Row("T", "test", 0, 0, "", kinds, (), ())
+        item = asm.AssemblyItem("insn", 9, ".text", text="test", args=args)
+        try:
+            result = str(unit._operands("test", item, PC))
+            accepted += 1
+        except dialect.AsmError as error:
+            result = str(error)
+            refused += 1
+        digest.update(json.dumps((kinds, args, result)).encode() + b"\n")
+    if digest.hexdigest() != OPERAND_DIGEST:
+        raise ValueError(f"operand result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
 # Frozen on CheriAsm f84660a1bfaff7b4c289959ff39c5eac8afe8159.
 DIRECTIVE_DIGEST = "9313d9b50581af606fc64a4a8078120e8e35798ee94ea1be391d26f1c3239c21"
 
@@ -411,6 +483,14 @@ EXPRESSION_THEOREMS = (
     "displacement_spec",
     "read_spec",
     "permit_spec",
+)
+OPERAND_THEOREMS = (
+    "arity_spec",
+    "shape_spec",
+    "composite_spec",
+    "mask_spec",
+    "register_spec",
+    "address_spec",
 )
 DIRECTIVE_THEOREMS = ("section_spec", "symbol_spec", "data_spec", "placement_spec", "spelling_spec")
 LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
@@ -913,7 +993,14 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         **{name: hf.HOLDFAST / name for name in (*generate.SOURCES, "bounded.hf")},
         **{
             f"proofs/{name}": hf.PROOFS / name
-            for name in ("encoding.hf", "elf.hf", "layout.hf", "expression.hf", "directives.hf")
+            for name in (
+                "encoding.hf",
+                "elf.hf",
+                "layout.hf",
+                "expression.hf",
+                "directives.hf",
+                "operands.hf",
+            )
         },
         **{
             name: hf.SCRIPTS / name
@@ -994,6 +1081,23 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     )
     replay("Expression", expr_translation, EXPRESSION_THEOREMS)
 
+    registers, register_translation = hf._evaluator(root, data["registers.hf"])
+    aliases = _check_registers(registers)
+    operands, operand_translation = hf._evaluator(root, data["operands.hf"])
+    for name, tag in dialect._TAGS.items():
+        if operands("SlotKinds", tag) != _encoding.SlotKinds(tag):
+            raise ValueError(f"slot kind evaluator mismatch for {name}")
+
+    def parse(name: str, *args: int) -> int:
+        return (expression if name.startswith("Expr") else operands)(name, *args)
+
+    parsed = _compare_assembly(
+        parse,
+        _check_operands,
+        {"OperandArity", "ScalarOperand", "MemoryOperand", "ExprStep", "ExprUnary", "ExprBinary"},
+    )
+    replay("Operands", operand_translation, OPERAND_THEOREMS)
+
     directive, directive_translation = hf._evaluator(root, data["directives.hf"])
 
     def placement(name: str, *args: int) -> int:
@@ -1051,13 +1155,16 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/9",
+        "schema": "cheriasm-packing/10",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
         "expressions": expressions,
         "expression_theorems": EXPRESSION_THEOREMS,
         "layout": positions,
+        "registers": aliases,
+        "operands": parsed,
+        "operand_theorems": OPERAND_THEOREMS,
         "directives": directives,
         "directive_theorems": DIRECTIVE_THEOREMS,
         "layout_theorems": LAYOUT_THEOREMS,
@@ -1081,6 +1188,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "pure_gallina": _digest(gallina.encode()),
             "elf_gallina": _digest(elf_translation.encode()),
             "layout_gallina": _digest(placement_translation.encode()),
+            "registers_gallina": _digest(register_translation.encode()),
+            "operands_gallina": _digest(operand_translation.encode()),
             "directives_gallina": _digest(directive_translation.encode()),
             "expression_gallina": _digest(expr_translation.encode()),
             "scanner_gallina": _digest(scan_translation.encode()),
