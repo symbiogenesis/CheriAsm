@@ -171,6 +171,30 @@ class DialectTests(unittest.TestCase):
         with patch.object(dialect._encoding, "Insert", return_value=1 << 32):
             self.assertFalse(dialect.matches_encoding(row, 3))
 
+    def test_guards_read_independent_slots_of_a_memory_operand(self) -> None:
+        # The sign bit lies below the base register, the remaining offset bit above.
+        offset = dict(self.slot, kind="imm", name="offset", pieces=[[0, 0, 2, 2], [2, 2, 1, 1]])
+        base = {
+            "kind": "reg",
+            "name": "base",
+            "width": 1,
+            "signed": False,
+            "align": 1,
+            "pieces": [[1, 1, 0, 0]],
+        }
+        isa = self.load_table(
+            mask=0xFFFF_FFF8,
+            signature=["mem"],
+            slots=[offset, base],
+            requires=[["ne", "base", [0]], ["in", "offset", [-4, 2]]],
+        )
+        row = isa.table["branch"]
+        self.assertEqual([n for n in range(8) if dialect.matches_encoding(row, n)], [3, 6])
+        self.assertEqual(isa.encode("branch", [-4, 1], 0), 3)
+        self.assertEqual(isa.encode("branch", [2, 1], 0), 6)
+        with self.assertRaisesRegex(dialect.AsmError, "base"):
+            isa.encode("branch", [2, 0], 0)
+
     def test_aligned_displacement_bounds(self) -> None:
         for signed, low, high in ((True, -4, 2), (False, 0, 6)):
             with self.subTest(signed=signed):
