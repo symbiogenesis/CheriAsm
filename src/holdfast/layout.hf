@@ -124,6 +124,51 @@ public Nat Place(Nat baseAddress, Nat here, bool negative, Nat size, Nat budget,
     }
 }
 
+// Check the version before counts and the reserved authored row. The
+// host maps negative version and count fields to zero, both invalid.
+public Nat TableVersion() => 1;
+
+public Nat TableHeader(Nat version, Nat admitted, Nat rows, bool hasFence)
+{
+    if (version != TableVersion()) { return 1; }
+    else
+    {
+        if (rows == 0 || admitted != rows) { return 2; }
+        else
+        {
+            if (hasFence) { return 3; }
+            else { return 0; }
+        }
+    }
+}
+
+// A row's fixed word must itself match the pattern. The host supplies
+// the bitwise intersection of the candidate and mask for either use.
+public bool MatchFixed(Nat candidate, Nat mask, Nat masked, Nat fixed) =>
+    candidate < 4_294_967_296 && mask < 4_294_967_296 && masked == fixed;
+
+// A guard must refer to a named operand and at least one alternative.
+public bool ValidGuard(bool inclusion, bool exclusion, bool bound, Nat alternatives) =>
+    (inclusion || exclusion) && bound && alternatives > 0;
+
+// The authored fence has adjacent four-bit predecessor and successor
+// fields. Derive the mask from the same positions used for insertion.
+public Nat FenceWidth() => 4;
+
+public Nat FenceLow(bool predecessor)
+{
+    if (predecessor) { return 20 + FenceWidth(); }
+    else { return 20; }
+}
+
+// High word: fixed mask. Low word: opcode with both fields empty.
+public Nat FenceFixed()
+{
+    let units = PowerOfTwo(FenceLow(true)) + PowerOfTwo(FenceLow(false));
+    let fields = units * Nat.SaturatingSub(PowerOfTwo(FenceWidth()), 1);
+    return Nat.SaturatingSub(4_294_967_295, fields) * 4_294_967_296 + 15;
+}
+
 // A positive proper divisor of a power of two is itself a power of
 // two. Check the width before computing the span. Zero signals refusal.
 public Nat FieldSpan(Nat width, Nat alignment)
@@ -146,6 +191,22 @@ public Nat FieldSpan(Nat width, Nat alignment)
     }
 }
 
+// Check names before geometry. A valid slot starts with its implicit
+// low zeroes occupied. Bias this map by two to reserve both errors.
+public Nat StartSlot(bool named, bool duplicate, Nat span, Nat alignment)
+{
+    if (!named || duplicate) { return 0; }
+    else
+    {
+        if (span == 0 || alignment == 0) { return 1; }
+        else { return alignment + 1; }
+    }
+}
+
+// Validation and both directions of packing use the same slice geometry.
+public Nat SliceRadix(Nat top, Nat bottom) =>
+    PowerOfTwo(Nat.SaturatingSub(top + 1, bottom));
+
 // Track the used instruction and operand bits separately. Fixed bits
 // start occupied and so do the implied zero bits below the alignment.
 // Reserve a run only when both ranges are clear. Zero denotes invalid
@@ -156,7 +217,7 @@ public Nat ReserveSlice(Nat used, Nat source, Nat width, Nat hi, Nat lo, Nat top
     if (width <= 32 && lo <= hi && hi < 32 && bottom <= top && top < width &&
         hi + bottom == top + lo)
     {
-        let radix = PowerOfTwo(Nat.SaturatingSub(hi + 1, lo));
+        let radix = SliceRadix(top, bottom);
         let destination = PowerOfTwo(lo);
         let origin = PowerOfTwo(bottom);
         if (destination != 0 && origin != 0 && radix != 0 &&

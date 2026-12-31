@@ -66,6 +66,14 @@ public Nat AbiSpelling(Nat number)
     }
 }
 
+// The debugger uses the canonical spelling by number, independent of
+// which aliases the assembler accepts and their order in the bank.
+public Nat AbiRegister(Nat index)
+{
+    if (index < 32) { return RegisterEntry(AbiSpelling(index), index); }
+    else { return 0; }
+}
+
 public Nat IntegerRegister(Nat index)
 {
     if (index < 160)
@@ -79,11 +87,11 @@ public Nat IntegerRegister(Nat index)
         }
         else
         {
-            let abi = AbiSpelling(number);
-            if (variant == 3) { return RegisterEntry(abi, number); }
+            if (variant == 3) { return AbiRegister(number); }
             else
             {
                 // Prefix c to the ABI spelling (two to four characters).
+                let abi = AbiSpelling(number);
                 if (abi < 1_000_000) { return RegisterEntry(99_000_000 + abi, number); }
                 else
                 {

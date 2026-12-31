@@ -23,3 +23,24 @@ public bool padding_spec(Nat here, Nat width)
 
 public bool padding_minimal(Nat here, Nat width, Nat other) =>
     width == 0 || (here + other) % width != 0 || Padding(here, width) <= other;
+
+// The first diagnostic wins even when several header properties fail.
+public bool header_spec(Nat version, Nat count, Nat rows, bool hasFence)
+{
+    let result = TableHeader(version, count, rows, hasFence);
+    let validCount = rows == count && rows > 0;
+    return ((result == 0) == (version == 1 && validCount && !hasFence)) &&
+           ((result == 1) == (version != 1)) &&
+           ((result == 2) == (version == 1 && !validCount)) &&
+           ((result == 3) == (version == 1 && validCount && hasFence));
+}
+
+public bool slot_start_spec(bool named, bool duplicate, Nat span, Nat alignment)
+{
+    let initial = StartSlot(named, duplicate, span, alignment);
+    if (named && !duplicate && span > 0 && alignment > 0)
+    {
+        return initial >= 2 && initial == alignment + 1;
+    }
+    else { return initial < 2; }
+}
