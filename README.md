@@ -5,8 +5,9 @@ assembly file into a fixed-address ELF64 executable. With the Python
 library, you can also encode individual instructions, trace them back to
 source lines, and inspect the executable's load segments.
 
-CheriAsm requires **Python 3.15 or later** and uses only the standard library
-at runtime.
+The [HoldFast sources](src/holdfast) implement assembly, instruction
+encoding and ELF handling. CheriAsm ships generated Python bindings, so
+you only need **Python 3.15 or later** and its standard library at runtime.
 
 ## Assemble the example
 
