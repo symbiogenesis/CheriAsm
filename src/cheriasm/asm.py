@@ -57,10 +57,15 @@ def _lexer_table() -> tuple[bytes, ...]:
 _LEX_ROWS: Final = _lexer_table()
 
 
+def _lex_class(state: int, target: int) -> bytes:
+    """Build a regex class for all codes that take the same lexer transition."""
+    codes = bytes(c for c, step in enumerate(_LEX_ROWS[state][1:]) if step == target)
+    return b"[" + re.escape(codes) + b"]" if codes else b""
+
+
 def _name_class(state: int) -> str:
     """Use the same ASCII alphabet in labels, names and register operands."""
-    codes = bytes(c for c, target in enumerate(_LEX_ROWS[state][1:]) if target == 5)
-    return "[" + re.escape(codes.decode("ascii")) + "]"
+    return _lex_class(state, 5).decode("ascii")
 
 
 _NAME_TAIL: Final = _name_class(5)
@@ -209,39 +214,32 @@ class Assembler:
         action = _encoding.Directive(tag, len(args), first in (".text", ".data"), valid)
         if action < len(_DIRECTIVE_ERRORS):
             raise self._error(lineno, _DIRECTIVE_ERRORS[action].format(name, first))
-        if action == 11:
-            self.section = name
-        elif action == 12:
-            self.section = first
-        elif action == 13:
-            self.global_symbols.update(args)
-        elif action == 14:
+        if action in (11, 12):
+            self.section = name if action == 11 else first
             return
-        elif action == 15:
+        if action == 13:
+            self.global_symbols.update(args)
+            return
+        if action == 14:
+            return
+        if action == 15:
             self.constant_lines.setdefault(first, []).append(lineno)
-            self.items.append(AssemblyItem("equ", lineno, self.section, text=first, args=args[1:]))
+            item = AssemblyItem("equ", lineno, self.section, text=first, args=args[1:])
         elif action in (16, 17):
             # Terminate each argument separately, including empty strings.
             tail = b"\0" if action == 17 else b""
             blob = b"".join(_string(a, lineno, self) + tail for a in args)
-            self.items.append(
-                AssemblyItem("data", lineno, self.section, text=name, payload=blob, size=len(blob))
+            item = AssemblyItem(
+                "data", lineno, self.section, text=name, payload=blob, size=len(blob)
             )
         elif action == 18:
-            self.items.append(AssemblyItem("space", lineno, self.section, args=args))
+            item = AssemblyItem("space", lineno, self.section, args=args)
         elif action == 19:
-            self.items.append(AssemblyItem("align", lineno, self.section, text=name, args=args))
+            item = AssemblyItem("align", lineno, self.section, text=name, args=args)
         else:
-            self.items.append(
-                AssemblyItem(
-                    "data",
-                    lineno,
-                    self.section,
-                    text=name,
-                    args=args,
-                    size=(action - 20) * len(args),
-                )
-            )
+            size = (action - 20) * len(args)
+            item = AssemblyItem("data", lineno, self.section, text=name, args=args, size=size)
+        self.items.append(item)
 
     def _error(self, lineno: int, message: str) -> AsmError:
         return AsmError(message, source=self.name, line=lineno)
@@ -571,13 +569,12 @@ _TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
 
 
 def _lexer_runs() -> dict[int, re.Pattern[bytes]]:
-    """Compile self-loops from the same table to skip long token runs."""
-    runs: dict[int, re.Pattern[bytes]] = {}
-    for state, row in enumerate(_LEX_ROWS[1:], start=1):
-        codes = bytes(c for c, target in enumerate(row[1:]) if target == state)
-        if codes and row[0]:
-            runs[state] = re.compile(b"[" + re.escape(codes) + b"]++")
-    return runs
+    """Compile accepting self-loops to skip long token runs."""
+    return {
+        state: re.compile(chars + b"++")
+        for state, row in enumerate(_LEX_ROWS[1:], start=1)
+        if row[0] and (chars := _lex_class(state, state))
+    }
 
 
 _LEX_RUNS: Final = _lexer_runs()
