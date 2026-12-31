@@ -160,6 +160,8 @@ class QualificationTests(ExampleDialectTestCase):
 
     def test_string_decoder_and_refusal(self) -> None:
         qualification._check_literals()
+        # The negative control caches deliberately incorrect escape values.
+        self.addCleanup(asm._literal_escape.cache_clear)
         self.assert_change_detected(
             qualification._check_literals, "Unescape", 0, "quoted string result changed"
         )

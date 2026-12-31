@@ -316,6 +316,18 @@ done: ret
             sections, _, _ = unit.assemble()
             self.assertEqual(sections[1].data, bytes(base + n for n in (1, 2, 10, 11)))
 
+    def test_numeric_data_wraps_at_each_width(self) -> None:
+        for directive, width in (("byte", 1), ("half", 2), ("word", 4), ("dword", 8)):
+            with self.subTest(directive=directive):
+                span = 1 << (8 * width)
+                source = f".{directive} {-span}, {-span - 1}, {span + 1}, ."
+                unit = asm.Assembler(source, isa=self.isa, text_base=2)
+                expected = (0, span - 1, 1, 2 + 3 * width)
+                self.assertEqual(
+                    unit.assemble()[0][0].data,
+                    b"".join(n.to_bytes(width, "little") for n in expected),
+                )
+
     def test_expression_fault_order_and_forward_values(self) -> None:
         unit = asm.Assembler(
             ".equ quotient, 8 / divisor\n.data\n.byte quotient\ndivisor:",

@@ -87,14 +87,19 @@ public Nat DataSpan(Nat width)
     }
 }
 
-public Nat DataBits(Nat width, bool negative, Nat magnitude)
+// All elements of a directive share the same span. Most unsigned
+// elements already fit, so only reduce magnitudes that reach the span.
+public Nat DataBits(Nat span, bool negative, Nat magnitude)
 {
-    let span = DataSpan(width);
     if (span == 0) { return 0; }
     else
     {
-        let bits = magnitude % span;
-        if (negative && bits != 0) { return Nat.SaturatingSub(span, bits); }
-        else { return bits; }
+        if (!negative && magnitude < span) { return magnitude; }
+        else
+        {
+            let bits = magnitude % span;
+            if (negative && bits != 0) { return Nat.SaturatingSub(span, bits); }
+            else { return bits; }
+        }
     }
 }

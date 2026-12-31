@@ -8,7 +8,7 @@
 # operands.hf sha256 1fea4667971b5746b9a7e18f6cc3be1322e8fc65d14b46213503785bde4ebfd9
 # layout.hf sha256 6ea910b3833305a4c8c07a0ea328bff336337696b59a85af4ed9f737917afe69
 # directives.hf sha256 29d8c739f4612dcebc8cedf66fdea9967c4864dc8b53f7843bcd36189cb7ecb8
-# assembly.hf sha256 5c2d4b6610e889cee05681dc14658365864beb40e2464da8fe66e24ce7babbb2
+# assembly.hf sha256 5df35a30f86698e3b48ab7b5e3362eba86a7f6e2dc8a81718c10a5aa57c872c5
 # scanner.hf sha256 f5e947a14a6ee519842b1c39328566f8505066ce9d8b45b8266451fa93b4c64e
 # lexer.hf sha256 9e0e3fbb3d1b933596b495ab9a19237bfc2268f7370795b7679b630c0afd5ecb
 # expression.hf sha256 b5775af0254e32ed997850474502e30b8065bf9b8f3c7100da4c0c64924ccde3
@@ -1287,16 +1287,18 @@ def DataSpan(width: int) -> int:
                 return 18446744073709551616
 
 
-def DataBits(width: int, negative: bool, magnitude: int) -> int:
-    span = DataSpan(width)
+def DataBits(span: int, negative: bool, magnitude: int) -> int:
     if (span == 0):
         return 0
     else:
-        bits = (magnitude % span)
-        if (negative and (bits != 0)):
-            return max(0, span - bits)
+        if ((not negative) and (magnitude < span)):
+            return magnitude
         else:
-            return bits
+            bits = (magnitude % span)
+            if (negative and (bits != 0)):
+                return max(0, span - bits)
+            else:
+                return bits
 
 
 def Quoted(state: int, code: int) -> int:

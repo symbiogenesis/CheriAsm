@@ -256,6 +256,7 @@ def _literals() -> Iterator[str]:
 
 
 def _check_literals(isa: dialect.Dialect | None = None) -> dict[str, int | str]:
+    asm._literal_escape.cache_clear()
     cases = _Cases()
     unit = asm.Assembler("", isa=isa or dialect.Dialect({}))
 
@@ -477,7 +478,13 @@ OPERAND_THEOREMS = (
     "address_spec",
 )
 DIRECTIVE_THEOREMS = ("section_spec", "symbol_spec", "data_spec", "placement_spec", "spelling_spec")
-ASSEMBLY_THEOREMS = ("definition_spec", "assignment_spec", "round_spec", "fill_spec")
+ASSEMBLY_THEOREMS = (
+    "definition_spec",
+    "assignment_spec",
+    "round_spec",
+    "fill_spec",
+    "truncation_spec",
+)
 LAYOUT_THEOREMS = (
     "advance_spec",
     "padding_spec",
@@ -558,6 +565,7 @@ def _compare_assembly(
 
     # Previous table checks must not hide field decisions from the observer.
     if target is dialect:
+        dialect._slot_start.cache_clear()
         dialect._reserve.cache_clear()
     with patch.object(target, "_encoding", Compared()):
         results = run()
@@ -1135,7 +1143,10 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         arithmetic,
         symbols,
         (layout, {"Place", "PlaceAligned"}),
-        (assembly, {"Definition", "AssignmentIndex", "NextPass", "DataBits", "PaddingWords"}),
+        (
+            assembly,
+            {"Definition", "AssignmentIndex", "NextPass", "DataSpan", "DataBits", "PaddingWords"},
+        ),
     )
     replay("Assembly", assembly_translation, ASSEMBLY_THEOREMS)
     scanning = _compare_modules(_check_scanner, scan)
