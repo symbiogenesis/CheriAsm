@@ -485,15 +485,18 @@ def _compare_assembly(
     expected: set[str],
     target: ModuleType = asm,
 ) -> dict[str, int | str]:
-    """Compare each distinct assembly transition with its HoldFast evaluation."""
+    """Compare each distinct binding call with its HoldFast evaluation."""
+    domain = "ELF" if target is image else "assembly"
     seen: set[str] = set()
 
     @cache
     def check(name: str, *args: int) -> int:
         generated = getattr(_encoding, name)(*args)
         evaluated = call(name, *args)
-        if type(generated) is not int or type(evaluated) is not int or generated != evaluated:
-            raise RuntimeError(f"assembly evaluator mismatch for {name}{args}")
+        # ELF policy also returns Booleans. True and 1 must never compare as equivalent.
+        valid = isinstance(generated, int) if target is image else type(generated) is int
+        if not valid or type(generated) is not type(evaluated) or generated != evaluated:
+            raise RuntimeError(f"{domain} evaluator mismatch for {name}{args}")
         seen.add(name)
         return generated
 
@@ -501,12 +504,33 @@ def _compare_assembly(
         def __getattr__(self, name: str) -> Callable[..., int]:
             return lambda *args: check(name, *args)
 
+    # Previous table checks must not hide field decisions from the observer.
+    if target is dialect:
+        dialect._field_span.cache_clear()
+        dialect._reserve.cache_clear()
     with patch.object(target, "_encoding", Compared()):
         results = run()
     if seen != expected:
-        raise ValueError(f"incomplete assembly coverage: {sorted(seen)}")
+        coverage = "ELF policy" if target is image else "assembly"
+        raise ValueError(f"incomplete {coverage} coverage: {sorted(seen)}")
     results["distinct_calls"] = check.cache_info().currsize
     return results
+
+
+def _compare_modules(
+    run: Callable[[], dict[str, int | str]],
+    *modules: tuple[Callable[..., int], set[str]],
+    target: ModuleType = asm,
+) -> dict[str, int | str]:
+    """Use the expected functions of each module to select their evaluator."""
+    bindings = {name: call for call, names in modules for name in names}
+
+    def evaluate(name: str, *args: int) -> int:
+        if name not in bindings:
+            raise RuntimeError(f"unexpected assembly binding {name}")
+        return bindings[name](name, *args)
+
+    return _compare_assembly(evaluate, run, set(bindings), target)
 
 
 # Frozen from the struct-based writer at 0737610bd6263d295eadbb7c746c013e5c64ef2e.
@@ -603,28 +627,6 @@ ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds", "word_fields", 
 
 def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | str]:
     """Compare every distinct decision made by the host with the pure evaluator."""
-    seen: set[str] = set()
-
-    @cache
-    def check(name: str, *args: int) -> int:
-        generated = getattr(_encoding, name)(*args)
-        evaluated = call(name, *args)
-        if (
-            not isinstance(generated, int)
-            or type(generated) is not type(evaluated)
-            or generated != evaluated
-        ):
-            raise RuntimeError(f"ELF evaluator mismatch for {name}{args}")
-        seen.add(name)
-        return generated
-
-    class Compared:
-        def __getattr__(self, name: str) -> Callable[..., int]:
-            return lambda *args: check(name, *args)
-
-    # Only the isolated qualification process installs the observer.
-    with patch.object(image, "_encoding", Compared()):
-        results = _check_writer() if writer else _check_readers()
     expected = {
         "FileRecord",
         "ProgramRecord",
@@ -651,10 +653,7 @@ def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | s
                 "Carrier",
             }
         )
-    if seen != expected:
-        raise ValueError(f"incomplete ELF policy coverage: {sorted(seen)}")
-    results["distinct_calls"] = check.cache_info().currsize
-    return results
+    return _compare_assembly(call, _check_writer if writer else _check_readers, expected, image)
 
 
 # Capture output operands and the first diagnostic, including reversed branches.
@@ -948,10 +947,9 @@ def _controls(
 
 def qualify(root: Path, freehold: Path) -> dict[str, object]:
     """Return a report only after every mandatory path, control and consistency check."""
-    table_path = Path("tools/generated/dialect-table.json")
+    consumers = {"FreeHold": freehold, "HoldFast": root}
     paths = {
-        "FreeHold": freehold / table_path,
-        "HoldFast": root / table_path,
+        **{name: base / "tools/generated/dialect-table.json" for name, base in consumers.items()},
         **{name: hf.EXAMPLES / name for name in ELF_DIGESTS},
         "_encoding.py": Path(_encoding.__file__),
         "asm.py": Path(asm.__file__),
@@ -993,7 +991,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     }
     data = {name: path.read_bytes() for name, path in paths.items()}
     revision = hf._checked_revision(root, data["holdfast-revision"])
-    tables = {name: _load(name, data[name]) for name in ("FreeHold", "HoldFast")}
+    tables = {name: _load(name, data[name]) for name in consumers}
     generate.check(root, data, data["_encoding.py"])
     first = tables["FreeHold"]
     pure, gallina = hf._prepare_pure(
@@ -1020,44 +1018,20 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
-    dialect._field_span.cache_clear()
-    dialect._reserve.cache_clear()
-    fields = _compare_assembly(layout, _check_fields, {"FieldSpan", "ReserveSlice"}, dialect)
+    slices = (layout, {"FieldSpan", "ReserveSlice"})
+    fields = _compare_modules(_check_fields, slices, target=dialect)
     expression, expr_translation = hf._evaluator(root, data["expression.hf"])
-
-    def guarded(name: str, *args: int) -> int:
-        if name in {"Fit", "Insert"}:
-            return pure.call(name, *args)
-        if name in {"FieldSpan", "ReserveSlice"}:
-            return layout(name, *args)
-        return expression(name, *args)
-
-    dialect._field_span.cache_clear()
-    dialect._reserve.cache_clear()
-    guards = _compare_assembly(
-        guarded,
+    guards = _compare_modules(
         _check_guards,
-        {
-            "Fit",
-            "Insert",
-            "FieldSpan",
-            "ReserveSlice",
-            "ReadOperand",
-            "SignedValue",
-            "Permit",
-            "OperandLimits",
-            "Displacement",
-        },
-        dialect,
+        (pure.call, {"Fit", "Insert"}),
+        slices,
+        (expression, {"ReadOperand", "SignedValue", "Permit", "OperandLimits", "Displacement"}),
+        target=dialect,
     )
     scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
-
-    def operations(name: str, *args: int) -> int:
-        return (scanner if name == "Unescape" else expression)(name, *args)
-
-    expressions = _compare_assembly(
-        operations, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary", "Unescape"}
-    )
+    arithmetic = (expression, {"ExprStep", "ExprUnary", "ExprBinary"})
+    unescape = (scanner, {"Unescape"})
+    expressions = _compare_modules(_check_expressions, arithmetic, unescape)
     replay("Expression", expr_translation, EXPRESSION_THEOREMS)
 
     registers, register_translation = hf._evaluator(root, data["registers.hf"])
@@ -1067,35 +1041,28 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if operands("SlotKinds", tag) != _encoding.SlotKinds(tag):
             raise ValueError(f"slot kind evaluator mismatch for {name}")
 
-    def parse(name: str, *args: int) -> int:
-        return (expression if name.startswith("Expr") else operands)(name, *args)
-
-    parsed = _compare_assembly(
-        parse,
+    parsed = _compare_modules(
         _check_operands,
-        {"OperandArity", "ScalarOperand", "MemoryOperand", "ExprStep", "ExprUnary", "ExprBinary"},
+        (operands, {"OperandArity", "ScalarOperand", "MemoryOperand"}),
+        arithmetic,
     )
     replay("Operands", operand_translation, OPERAND_THEOREMS)
 
     directive, directive_translation = hf._evaluator(root, data["directives.hf"])
 
-    def placement(name: str, *args: int) -> int:
-        if name == "Directive":
-            return directive(name, *args)
-        if name in {"ScanStep", "ScanEnd"}:
-            return scanner(name, *args)
-        return (expression if name in {"ExprStep", "ExprUnary"} else layout)(name, *args)
-
-    directives = _compare_assembly(
-        placement, _check_directives, {"Directive", "ScanStep", "ScanEnd"}
-    )
-    positions = _compare_assembly(
-        placement, _check_layout, {"Place", "PlaceAligned", "ExprStep", "ExprUnary", "Directive"}
+    actions = (directive, {"Directive"})
+    scan = (scanner, {"ScanStep", "ScanEnd"})
+    directives = _compare_modules(_check_directives, actions, scan)
+    positions = _compare_modules(
+        _check_layout,
+        actions,
+        (layout, {"Place", "PlaceAligned"}),
+        (expression, {"ExprStep", "ExprUnary"}),
     )
     replay("Layout", placement_translation, LAYOUT_THEOREMS)
     replay("Directives", directive_translation, DIRECTIVE_THEOREMS)
-    scanning = _compare_assembly(scanner, _check_scanner, {"ScanStep", "ScanEnd"})
-    literals = _compare_assembly(scanner, _check_literals, {"Unescape"})
+    scanning = _compare_modules(_check_scanner, scan)
+    literals = _compare_modules(_check_literals, unescape)
     if native._scanner is None or native._literal is None:
         raise ValueError("native scanner or string decoder unavailable")
     native_literals = _check_literals(native)
