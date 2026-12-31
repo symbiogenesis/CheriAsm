@@ -95,6 +95,12 @@ ordinary runs in one transition and uses built-in splits for simple lines.
 The string and character decoders share an escape mapping. An unknown
 escape drops the backslash and keeps the next character. String runs
 without backslashes bypass escape processing.
+
+The [directive planner](src/holdfast/directives.hf) checks operand counts,
+selects diagnostics and returns the section, symbol or payload action.
+The host recognizes spellings, checks names against the lexer alphabet
+and applies the action. Each data action carries its byte width.
+
 The [section planner](src/holdfast/layout.hf) advances each section cursor,
 including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
@@ -138,7 +144,7 @@ duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
 natural numbers, so the last byte of the 64-bit address space is usable.
 
-The host still parses tables and directives, classifies Unicode, indexes
+The host still parses tables, classifies Unicode, indexes
 guard alternatives, resolves symbols, iterates layout, sorts
 segments, compares the loaded bytes, decodes ELF fields and assembles
 the packed records and payloads into an image.
@@ -335,6 +341,14 @@ The template checks compare each generated plan with its direct
 evaluation. They check instruction operands and first diagnostics
 against results from [the previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/35fc5ab5a83227835b190a42025d93deef872ec7)
 and exercise every named fence mask.
+
+The directive comparison freezes section changes, global and constant
+definitions, emitted item sizes and string payloads, and first errors from
+the [previous parser](https://github.com/symbiogenesis/CheriAsm/tree/f84660a1bfaff7b4c289959ff39c5eac8afe8159).
+It compares distinct actions with direct evaluation. The
+[directive properties](tests/proofs/directives.hf) check recognized
+tags, data widths, string termination actions, accepted operand counts
+and name checks over arbitrary input counts.
 
 The layout and scanner comparisons use [the previous
 assembler](https://github.com/symbiogenesis/CheriAsm/tree/53686483c3a77c04cb54fd34e4c65c72003443d1)

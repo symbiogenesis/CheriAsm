@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+module Directives;
+
+// Both direct section switches refuse arguments. A named switch needs
+// a known section and accepts trailing attributes.
+public bool section_spec(Nat count, bool known, bool names) =>
+    ((Directive(1, count, known, names) == 11) == (count == 0)) &&
+    ((Directive(2, count, known, names) == 11) == (count == 0)) &&
+    ((Directive(3, count, known, names) == 12) == (count > 0 && known));
+
+// Both spellings of each symbol directive must use identical name and
+// arity checks. Metadata directives have no effect.
+public bool symbol_spec(Nat count, bool known, bool names) =>
+    ((Directive(4, count, known, names) == 13) == (count > 0 && names)) &&
+    ((Directive(5, count, known, names) == 13) == (count > 0 && names)) &&
+    Directive(6, count, known, names) == 14 &&
+    Directive(7, count, known, names) == 14 &&
+    ((Directive(8, count, known, names) == 15) == (count == 2 && names)) &&
+    ((Directive(9, count, known, names) == 15) == (count == 2 && names));
+
+public bool data_spec(Nat count, bool known, bool names)
+{
+    if (count == 0)
+    {
+        return Directive(10, count, known, names) == 6 &&
+               Directive(11, count, known, names) == 6 &&
+               Directive(12, count, known, names) == 6 &&
+               Directive(13, count, known, names) == 6 &&
+               Directive(14, count, known, names) == 7 &&
+               Directive(15, count, known, names) == 7 &&
+               Directive(16, count, known, names) == 7;
+    }
+    else
+    {
+        return Directive(10, count, known, names) == 21 &&
+               Directive(11, count, known, names) == 22 &&
+               Directive(12, count, known, names) == 24 &&
+               Directive(13, count, known, names) == 28 &&
+               Directive(14, count, known, names) == 16 &&
+               Directive(15, count, known, names) == 17 &&
+               Directive(16, count, known, names) == 17;
+    }
+}
+
+public bool placement_spec(Nat count, bool known, bool names) =>
+    ((Directive(17, count, known, names) == 18) == (count == 1)) &&
+    ((Directive(18, count, known, names) == 18) == (count == 1)) &&
+    ((Directive(19, count, known, names) == 19) == (count == 1)) &&
+    ((Directive(20, count, known, names) == 19) == (count == 1)) &&
+    ((Directive(21, count, known, names) == 19) == (count == 1));
+
+public bool spelling_spec(Nat tag, Nat count, bool known, bool names) =>
+    (Directive(tag, count, known, names) == 0) == (tag == 0 || tag > 21);

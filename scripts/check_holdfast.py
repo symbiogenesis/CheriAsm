@@ -116,8 +116,12 @@ def _prove(
     names = {item.name.text for item in checked.module.declarations[size:]}
     if not names.issuperset(theorems):
         raise ValueError(f"missing {module} proof predicate")
+    # Split operand counts into zero, one, two and an unbounded tail.
+    cases = {}
+    if module == "Directives":
+        cases = {name: (3, 0, 0) for name in theorems if name != "spelling_spec"}
     proofs = hosted.predicate_proofs(
-        checked, theorems, source_unit=f"{module}Source", proof_module=f"{module}Proof"
+        checked, theorems, source_unit=f"{module}Source", proof_module=f"{module}Proof", cases=cases
     )
     units = [(f"{module}Source.v", checked.translation.gallina), (f"{module}Proofs.v", proofs)]
     for _, text in units:

@@ -58,7 +58,8 @@ class QualificationTests(unittest.TestCase):
 
     def test_layout_limits_and_scanner_diagnostics(self) -> None:
         for run, names in (
-            (qualification._check_layout, {"Place", "PlaceAligned"}),
+            (qualification._check_layout, {"Place", "PlaceAligned", "Directive"}),
+            (qualification._check_directives, {"Directive", "ScanStep", "ScanEnd"}),
             (qualification._check_scanner, {"ScanStep", "ScanEnd"}),
         ):
             with self.subTest(names=names):
