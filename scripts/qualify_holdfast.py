@@ -997,6 +997,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         target=dialect,
     )
     scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
+    for code, role in enumerate(asm._ROLES):
+        if scanner("ScanRole", code) != role:
+            raise ValueError(f"scanner alphabet mismatch for character {code}")
     arithmetic = (expression, {"ExprStep", "ExprUnary", "ExprBinary"})
     unescape = (scanner, {"Unescape"})
     expressions = _compare_modules(_check_expressions, arithmetic, unescape)
@@ -1020,7 +1023,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
 
     actions = (directive, {"Directive"})
     scan = (scanner, {"ScanStep", "ScanEnd"})
-    directives = _compare_modules(_check_directives, actions, scan)
+    directives = _compare_modules(_check_directives, actions, scan, (scanner, {"LiteralBounds"}))
     positions = _compare_modules(
         _check_layout,
         actions,
@@ -1030,7 +1033,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     replay("Layout", placement_translation, LAYOUT_THEOREMS)
     replay("Directives", directive_translation, DIRECTIVE_THEOREMS)
     scanning = _compare_modules(_check_scanner, scan)
-    literals = _compare_modules(_check_literals, unescape)
+    literals = _compare_modules(_check_literals, (scanner, {"LiteralBounds", "LiteralEscape"}))
     if native._scanner is None or native._literal is None:
         raise ValueError("native scanner or string decoder unavailable")
     native_literals = _check_literals(native)

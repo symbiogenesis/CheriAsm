@@ -8,7 +8,7 @@
 # operands.hf sha256 1fea4667971b5746b9a7e18f6cc3be1322e8fc65d14b46213503785bde4ebfd9
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # directives.hf sha256 facf3c9bf07b261c528ddee918846be579d35c808691c90491ded794be20e50c
-# scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
+# scanner.hf sha256 f5e947a14a6ee519842b1c39328566f8505066ce9d8b45b8266451fa93b4c64e
 # lexer.hf sha256 9e0e3fbb3d1b933596b495ab9a19237bfc2268f7370795b7679b630c0afd5ecb
 # expression.hf sha256 b5775af0254e32ed997850474502e30b8065bf9b8f3c7100da4c0c64924ccde3
 # fmt: off
@@ -806,6 +806,23 @@ def ScanEnd(state: int) -> int:
             return 5
 
 
+def ScanRole(code: int) -> int:
+    field = ScanStep(0, code, False, False)
+    if (field != 0):
+        return field
+    else:
+        if (Quoted(2, code) == 4):
+            return 4
+        else:
+            if (Punctuation(0, code, True, False) == 5):
+                return 3
+            else:
+                if (Punctuation(0, code, True, True) == 5):
+                    return 7
+                else:
+                    return 0
+
+
 def Unescape(code: int) -> int:
     if (code == 110):
         return 10
@@ -820,6 +837,20 @@ def Unescape(code: int) -> int:
                     return 0
                 else:
                     return code
+
+
+def LiteralBounds(length: int, first: int, last: int) -> int:
+    if (((length >= 2) and (ScanRole(first) == 2)) and (last == first)):
+        return 1
+    else:
+        return 0
+
+
+def LiteralEscape(paired: bool, code: int) -> int:
+    if (paired and (code != 10)):
+        return (1 + Unescape(code))
+    else:
+        return 0
 
 
 def Digit(code: int) -> bool:

@@ -100,8 +100,6 @@ _DIRECTIVE_ERRORS: Final = (
     "{0} takes only a boundary; explicit fill is unsupported",
 )
 
-_ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
-
 
 @dataclass(frozen=True, slots=True)
 class Site:
@@ -634,7 +632,7 @@ def _value(token: Token, asm: Assembler, item: AssemblyItem, here: int) -> int:
     if kind == "name":
         return asm.value_of(text, item, here)
     if kind == "char":
-        return ord(_unescape(text[1:-1]))
+        return _encoding.Unescape(ord(text[2])) if len(text) == 4 else ord(text[1])
     # Use decimal explicitly for leading zeros. int validates digit separators.
     try:
         return int(text, 10 if kind == "dec" else 0)
@@ -705,7 +703,13 @@ def _expression(text: str, asm: Assembler, item: AssemblyItem, here: int) -> int
 
 # An ordinary run clears at most one pending escape and otherwise leaves
 # the scanner unchanged. Pass its first code point in a single transition.
-_EVENTS: Final = re.compile(r"""['"\\(),#/]|[^'"\\(),#/]++""")
+_ROLES: Final = bytes(_encoding.ScanRole(code) for code in range(128))
+_SYNTAX: Final = "".join(chr(_ROLES.index(role)) for role in range(1, 9))
+_SINGLE, _DOUBLE, _HASH, _ESCAPE, _COMMA, _CLOSE, _SLASH, _OPEN = _SYNTAX
+_PAIRED_COMMENT: Final = _SLASH * 2
+_SPECIAL: Final = re.escape(_SYNTAX)
+_EVENTS: Final = re.compile(f"[{_SPECIAL}]|[^{_SPECIAL}]++")
+_LITERAL: Final = re.compile(f"{re.escape(_DOUBLE)}|{re.escape(_ESCAPE)}(.)?", re.DOTALL)
 _SCAN_ERRORS: Final = {6: "unbalanced parenthesis", 7: "unterminated quoted literal"}
 
 
@@ -714,7 +718,7 @@ def _groups(text: str, comments: bool) -> Iterator[str]:
     state = start = 0
     for match in _EVENTS.finditer(text):
         at = match.start()
-        state = _encoding.ScanStep(state, ord(text[at]), comments, text.startswith("/", at + 1))
+        state = _encoding.ScanStep(state, ord(text[at]), comments, text.startswith(_SLASH, at + 1))
         if state == 5:
             yield text[start:at]
             if comments:
@@ -729,10 +733,14 @@ def _groups(text: str, comments: bool) -> Iterator[str]:
     yield text[start:]
 
 
+def _unquoted(text: str) -> bool:
+    return _DOUBLE not in text and _SINGLE not in text
+
+
 def without_comment(text: str, *, scan: dialect.Scanner | None = None) -> str:
     """Discard line comments, preserving quoted strings and character constants."""
-    if scan is None and '"' not in text and "'" not in text:
-        return text.partition("#")[0].partition("//")[0]
+    if scan is None and _unquoted(text):
+        return text.partition(_HASH)[0].partition(_PAIRED_COMMENT)[0]
     return next((scan or _groups)(text, True))
 
 
@@ -740,8 +748,8 @@ def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[st
     """Split on commas outside parentheses and outside quotes."""
     if not text.strip():
         return []
-    if scan is None and '"' not in text and "'" not in text and "(" not in text and ")" not in text:
-        fields = text.split(",")
+    if scan is None and _unquoted(text) and _OPEN not in text and _CLOSE not in text:
+        fields = text.split(_COMMA)
     else:
         fields = (scan or _groups)(text, False)
     out = [field.strip() for field in fields]
@@ -750,20 +758,25 @@ def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[st
     return out
 
 
-def _unescape(text: str) -> str:
-    if "\\" not in text:
-        return text
-    return _ESCAPED.sub(lambda match: chr(_encoding.Unescape(ord(match[1]))), text)
-
-
 def _string(text: str, line: int, asm: Assembler) -> bytes:
+    """Encode only after validating all quotes and escapes."""
+
+    def invalid() -> AsmError:
+        return asm._error(line, f"expected a quoted string, got {text!r}")
+
+    def escape(match: re.Match[str]) -> str:
+        scalar = match[1]
+        value = _encoding.LiteralEscape(scalar is not None, ord(scalar or "\0"))
+        if not value:
+            raise invalid()
+        return chr(value - 1)
+
     if asm.isa._literal is not None:
-        decoded = asm.isa._literal(text)
-        if decoded is not None:
+        if (decoded := asm.isa._literal(text)) is not None:
             return decoded
-    elif re.fullmatch(r'"(?:[^"\\]|\\.)*+"', text):
-        return _unescape(text[1:-1]).encode()
-    raise asm._error(line, f"expected a quoted string, got {text!r}")
+    elif text and _encoding.LiteralBounds(len(text), ord(text[0]), ord(text[-1])):
+        return _LITERAL.sub(escape, text[1:-1]).encode()
+    raise invalid()
 
 
 # ---------------------------------------------------------------------------
