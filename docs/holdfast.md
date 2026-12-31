@@ -17,8 +17,8 @@ Use these checks when you change the bindings or their inputs.
 
 ## Prerequisites
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/fd4efccecb07db83b4e8f9e92944f13d99a52bdb)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/fd4efccecb07db83b4e8f9e92944f13d99a52bdb/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/ca14ad142882a88ec2ba0c5a7ed0b834797d1abb)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/ca14ad142882a88ec2ba0c5a7ed0b834797d1abb/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 The commands assume sibling CheriAsm and HoldFast checkouts. Run them
