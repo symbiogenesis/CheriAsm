@@ -9,6 +9,7 @@ from pathlib import Path
 from types import ModuleType
 
 SCRIPTS = Path(__file__).resolve().parent
+HOLDFAST = SCRIPTS.parent / "src/holdfast"
 TARGET = SCRIPTS.parent / "src/cheriasm/_encoding.py"
 SOURCES = (
     "encoding.hf",
@@ -17,6 +18,7 @@ SOURCES = (
     "pseudo.hf",
     "layout.hf",
     "scanner.hf",
+    "lexer.hf",
     "expression.hf",
 )
 
@@ -69,7 +71,7 @@ def main() -> None:
     parser.add_argument("--holdfast-root", type=Path, required=True)
     parser.add_argument("--check", action="store_true", help="compare without updating")
     args = parser.parse_args()
-    data = {name: (SCRIPTS / name).read_bytes() for name in SOURCES}
+    data = {name: (HOLDFAST / name).read_bytes() for name in SOURCES}
     if args.check:
         check(args.holdfast_root, data, TARGET.read_bytes())
     else:

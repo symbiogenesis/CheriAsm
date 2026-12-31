@@ -406,6 +406,7 @@ _load_plan = lru_cache(maxsize=512)(_encoding.Load)
 
 
 type Scanner = Callable[[str, bool], Iterator[str]]
+type Lexer = Callable[[str], tuple[tuple[str, str], ...]]
 
 
 @dataclass(frozen=True)
@@ -414,6 +415,7 @@ class Dialect:
 
     table: dict[str, Row]
     _scanner: Scanner | None = field(default=None, kw_only=True, repr=False)
+    _lexer: Lexer | None = field(default=None, kw_only=True, repr=False)
     _literal: Callable[[str], bytes | None] | None = field(default=None, kw_only=True, repr=False)
 
     def signature(self, mnemonic: str) -> tuple[str, ...]:

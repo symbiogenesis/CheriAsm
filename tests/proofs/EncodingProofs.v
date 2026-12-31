@@ -1,5 +1,5 @@
 (* SPDX-License-Identifier: Apache-2.0 *)
-(* EncodingSource is the translation of scripts/encoding.hf from this invocation. *)
+(* EncodingSource is the translation of src/holdfast/encoding.hf from this invocation. *)
 From Stdlib Require Import Arith.PeanoNat Bool.Bool Lia.
 Require Import EncodingSource.
 Import HoldFast_Encoding.

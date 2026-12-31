@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+module Lexer;
+
+// One input symbol per source character. ASCII is literal. The host
+// classifies non-ASCII characters as decimal (128), space (129) or
+// other (130). A name or radix-prefixed literal admits only ASCII.
+public bool Digit(Nat code) => code >= 48 && code <= 57;
+public bool NameHead(Nat code) =>
+    (code >= 65 && code <= 90) || (code >= 97 && code <= 122) ||
+    code == 95 || code == 46 || code == 36;
+public bool Whitespace(Nat code) =>
+    (code >= 9 && code <= 13) || (code >= 28 && code <= 32) || code == 129;
+public bool Operator(Nat code) =>
+    code == 45 || code == 43 || code == 42 || code == 47 || code == 37 ||
+    code == 38 || code == 124 || code == 94 || code == 126 || code == 40 || code == 41;
+
+// Start state zero also means no transition. Accepting states 1..7
+// correspond to hex, binary, decimal, character, name, op and space.
+// Zero may start a radix prefix, a shift must be doubled, and an
+// opening quote must consume one scalar or escape and a closing quote.
+public Nat LexStart(Nat code)
+{
+    if (code == 48) { return 8; }
+    else
+    {
+        if (Digit(code) || code == 128) { return 3; }
+        else
+        {
+            if (NameHead(code)) { return 5; }
+            else
+            {
+                if (Operator(code)) { return 6; }
+                else
+                {
+                    if (Whitespace(code)) { return 7; }
+                    else
+                    {
+                        if (code == 60) { return 11; }
+                        else
+                        {
+                            if (code == 62) { return 12; }
+                            else
+                            {
+                                if (code == 39) { return 13; }
+                                else { return 0; }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Radix prefixes require a digit or a separator. With no such
+// character the last acceptance is the decimal zero before the prefix.
+// The value parser rejects misplaced separators after tokenization.
+public Nat LexNumber(Nat state, Nat code)
+{
+    if (state == 1 || state == 9)
+    {
+        if (Digit(code) || code == 95 || (code >= 65 && code <= 70) ||
+            (code >= 97 && code <= 102)) { return 1; }
+        else { return 0; }
+    }
+    else
+    {
+        if (state == 2 || state == 10)
+        {
+            if (code == 48 || code == 49 || code == 95) { return 2; }
+            else { return 0; }
+        }
+        else
+        {
+            if (state == 8 && (code == 120 || code == 88)) { return 9; }
+            else
+            {
+                if (state == 8 && (code == 98 || code == 66)) { return 10; }
+                else
+                {
+                    if (Digit(code) || code == 128 || code == 95) { return 3; }
+                    else { return 0; }
+                }
+            }
+        }
+    }
+}
+
+// A backslash immediately followed by a quote can itself name a
+// character. If a second closing quote follows, consume the escaped
+// quote instead. A backslash cannot escape a line feed.
+public Nat LexQuote(Nat state, Nat code)
+{
+    if (state == 13)
+    {
+        if (code == 39) { return 0; }
+        else
+        {
+            if (code == 92) { return 14; }
+            else { return 15; }
+        }
+    }
+    else
+    {
+        if (state == 14)
+        {
+            if (code == 10) { return 0; }
+            else
+            {
+                if (code == 39) { return 16; }
+                else { return 15; }
+            }
+        }
+        else
+        {
+            if ((state == 15 || state == 16) && code == 39) { return 4; }
+            else { return 0; }
+        }
+    }
+}
+
+public Nat LexStep(Nat state, Nat code)
+{
+    if (state == 0) { return LexStart(code); }
+    else
+    {
+        if (state <= 3 || (state >= 8 && state <= 10)) { return LexNumber(state, code); }
+        else
+        {
+            if (state == 5 && (NameHead(code) || Digit(code))) { return 5; }
+            else
+            {
+                if (state == 7 && Whitespace(code)) { return 7; }
+                else
+                {
+                    if ((state == 11 && code == 60) || (state == 12 && code == 62)) { return 6; }
+                    else { return LexQuote(state, code); }
+                }
+            }
+        }
+    }
+}
+
+public Nat LexAccept(Nat state)
+{
+    if (state <= 7) { return state; }
+    else
+    {
+        if (state == 8) { return 3; }
+        else
+        {
+            if (state == 16) { return 4; }
+            else { return 0; }
+        }
+    }
+}

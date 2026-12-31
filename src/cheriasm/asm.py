@@ -45,24 +45,32 @@ _PLACEMENT_ERRORS: Final = (
     "section exceeds the host buffer size limit",
 )
 
-_NAME = r"[A-Za-z_.$][A-Za-z_.$0-9]*"
+
+def _lexer_table() -> tuple[bytes, ...]:
+    """Freeze each acceptance tag followed by the 131 transitions once."""
+    return tuple(
+        bytes((_encoding.LexAccept(state), *(_encoding.LexStep(state, c) for c in range(131))))
+        for state in range(17)
+    )
+
+
+_LEX_ROWS: Final = _lexer_table()
+
+
+def _name_class(state: int) -> str:
+    """Use the same ASCII alphabet in labels, names and register operands."""
+    codes = bytes(c for c, target in enumerate(_LEX_ROWS[state][1:]) if target == 5)
+    return "[" + re.escape(codes.decode("ascii")) + "]"
+
+
+_NAME_TAIL: Final = _name_class(5)
+_NAME: Final = _name_class(0) + _NAME_TAIL + "*"
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
+_INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(.+?)\s*)?\]")
+_MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
 
 # Data directives and their byte widths.
 _DATA_WIDTHS: Final = frozendict({".byte": 1, ".half": 2, ".word": 4, ".dword": 8})
-
-_TOKEN = re.compile(
-    rf"""
-    (?P<hex>0[xX][0-9a-fA-F_]+)
-  | (?P<bin>0[bB][01_]+)
-  | (?P<dec>\d[\d_]*)
-  | (?P<char>'(?:\\.|[^'])')
-  | (?P<name>{_NAME})
-  | (?P<op><<|>>|[-+*/%&|^~()])
-  | (?P<space>\s+)
-""",
-    re.VERBOSE,
-)
 
 _ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
 
@@ -481,11 +489,7 @@ class Assembler:
             return [dialect.SCRS[key]]
         if spec == "index":
             # Omitted scale in cs1[rs2 << scale] encodes the unscaled case.
-            match = re.fullmatch(
-                r"([A-Za-z_.$0-9]+)\s*\[\s*([A-Za-z_.$0-9]+)\s*"
-                r"(?:<<\s*(.+?)\s*)?\]",
-                text,
-            )
+            match = _INDEX.fullmatch(text)
             if not match:
                 raise self._error(item.line, f"{item.text} takes cs1[rs2 << scale], given {text!r}")
             scale = match.group(3)
@@ -495,7 +499,7 @@ class Assembler:
                 self._eval(scale, item, pc) if scale else 0,
             ]
         if spec in ("mem", "mem0"):
-            match = re.fullmatch(r"(.*?)\(\s*([A-Za-z_.$0-9]+)\s*\)", text)
+            match = _MEMORY.fullmatch(text)
             if match:
                 offset = match.group(1).strip()
                 base = self._register(match.group(2), item)
@@ -562,19 +566,59 @@ _PARSE_ERRORS: Final = (
 )
 
 
+_TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
+
+
+def _lexer_runs() -> dict[int, re.Pattern[bytes]]:
+    """Compile self-loops from the same table to skip long token runs."""
+    runs: dict[int, re.Pattern[bytes]] = {}
+    for state, row in enumerate(_LEX_ROWS[1:], start=1):
+        codes = bytes(c for c, target in enumerate(row[1:]) if target == state)
+        if codes and row[0]:
+            runs[state] = re.compile(b"[" + re.escape(codes) + b"]++")
+    return runs
+
+
+_LEX_RUNS: Final = _lexer_runs()
+
+
+def _lex_codes(text: str) -> bytes:
+    if text.isascii():
+        return text.encode("ascii")
+    return bytes(
+        ord(c) if c.isascii() else 128 if c.isdecimal() else 129 if c.isspace() else 130
+        for c in text
+    )
+
+
 def _lex(text: str) -> tuple[Token, ...]:
+    codes = _lex_codes(text)
     tokens: list[Token] = []
-    at = 0
-    while at < len(text):
-        match = _TOKEN.prefixmatch(text, at)
-        if not match:
-            raise ValueError(f"cannot read {text[at:]!r}")
-        at = match.end()
-        kind = match.lastgroup
-        if kind is None:
-            raise ValueError(f"the lexer matched {match.group()!r} in no named group")
-        if kind != "space":
-            tokens.append((kind, match.group()))
+    start = 0
+    length = len(codes)
+    while start < length:
+        row = _LEX_ROWS[0]
+        cursor = stop = start
+        tag = 0
+        while cursor < length:
+            state = row[codes[cursor] + 1]
+            if not state:
+                break
+            row = _LEX_ROWS[state]
+            cursor += 1
+            if (
+                length > 256
+                and (run := _LEX_RUNS.get(state))
+                and (m := run.prefixmatch(codes, cursor))
+            ):
+                cursor = m.end()
+            if row[0]:
+                stop, tag = cursor, row[0]
+        if not tag:
+            raise ValueError(f"cannot read {text[start:]!r}")
+        if tag != 7:
+            tokens.append((_TOKEN_NAMES[tag], text[start:stop]))
+        start = stop
     return tuple(tokens)
 
 
@@ -584,6 +628,8 @@ _cached_lex = lru_cache(maxsize=512)(_lex)
 
 def _tokenize(text: str, asm: Assembler, line: int) -> tuple[Token, ...]:
     try:
+        if asm.isa._lexer is not None:
+            return asm.isa._lexer(text)
         return _cached_lex(text) if len(text) <= 256 else _lex(text)
     except ValueError as error:
         raise asm._error(line, str(error)) from None
