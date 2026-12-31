@@ -210,6 +210,8 @@ def _compile_native(
     loaded.encode_slot.restype = word
     loaded.scan_group.argtypes = [ctypes.c_char_p, word, word, ctypes.c_int]
     loaded.scan_group.restype = word
+    loaded.decode_literal.argtypes = [ctypes.POINTER(ctypes.c_char), word]
+    loaded.decode_literal.restype = word
 
     def pack(fields: bytes, *args: int | bool) -> int:
         if type(fields) is not bytes:
@@ -235,7 +237,24 @@ def _compile_native(
                 return
             start = stop + 1
 
-    return _NativeDialect(isa.table, pack, _scanner=scan), artifacts
+    def literal(text: str) -> bytes | None:
+        # Validate the quotes before reporting any encoding failure in the payload.
+        try:
+            data = text.encode()
+            strict = True
+        except UnicodeEncodeError:
+            data = text.encode("utf-8", "surrogatepass")
+            strict = False
+        scratch = ctypes.create_string_buffer(data, len(data))
+        count = loaded.decode_literal(scratch, len(data))
+        if count == len(data):
+            return None
+        if not 0 <= count <= len(data) - 2:
+            raise RuntimeError("invalid HoldFast string length")
+        result = ctypes.string_at(scratch, count)
+        return result if strict else result.decode("utf-8", "surrogatepass").encode()
+
+    return _NativeDialect(isa.table, pack, _scanner=scan, _literal=literal), artifacts
 
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:

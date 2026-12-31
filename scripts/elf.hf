@@ -120,3 +120,73 @@ public Nat SectionAlignment(Nat address)
         }
     }
 }
+
+// Ignore OS ABI and padding after the seven-byte ELF identification prefix.
+public bool ExecutableHeader(Nat prefix, Nat kind, Nat machine, Nat version, Nat size) =>
+    prefix == 282_584_257_676_671 && kind == 2 && machine == 243 && version == 1 && size == 64;
+
+// Physical and section permissions occupy different bit positions.
+public Nat PermissionBit(bool enabled, Nat mask)
+{
+    if (enabled) { return mask; }
+    else { return 0; }
+}
+
+public Nat Permissions(bool writable, bool executable, bool program)
+{
+    if (program)
+    {
+        return 4 + PermissionBit(writable, 2) + PermissionBit(executable, 1);
+    }
+    else
+    {
+        return 2 + PermissionBit(writable, 1) + PermissionBit(executable, 4);
+    }
+}
+
+// Build a little-endian record from the end, one 64-bit word at a time.
+// The caller bounds addresses, section counts and 32-bit table indices
+// before packing. Offsets and sizes fit the host's signed buffer length.
+public Nat Word(Nat low, Nat tail) => low + tail * 18_446_744_073_709_551_616;
+
+public Nat FileRecord(Nat entry, Nat sections, Nat count)
+{
+    let sizes = 4_294_967_296 * (64 + 65_536 * 56);
+    let numbers = count + 65_536 * (64 + 65_536 * (count + 4 + 65_536 * (count + 3)));
+    let tables = Word(64, Word(sections, Word(sizes, numbers)));
+    let machine = 2 + 65_536 * 243 + 4_294_967_296;
+    return Word(282_584_257_676_671, Word(0, Word(machine, Word(entry, tables))));
+}
+
+// PT_LOAD with equal virtual and physical addresses and no zero-fill tail.
+public Nat ProgramRecord(Nat flags, Nat offset, Nat address, Nat size, Nat alignment)
+{
+    let lengths = Word(size, Word(size, alignment));
+    let addresses = Word(address, Word(address, lengths));
+    return Word(1 + 4_294_967_296 * flags, Word(offset, addresses));
+}
+
+// All symbols have type STT_NOTYPE, default visibility and zero size.
+public Nat SymbolRecord(Nat name, Nat binding, Nat section, Nat value) =>
+    Word(name + 4_294_967_296 * (16 * binding + 65_536 * section), value);
+
+public Nat PayloadRecord(Nat name, Nat flags, Nat address, Nat offset, Nat size, Nat alignment)
+{
+    let placement = Word(offset, Word(size, Word(0, alignment)));
+    return Word(name + 4_294_967_296, Word(flags, Word(address, placement)));
+}
+
+// The symbol table links to the string table after all payloads and
+// itself. Its info field holds the first non-local symbol index.
+public Nat SymbolsRecord(Nat name, Nat offset, Nat size, Nat count, Nat firstGlobal)
+{
+    let link = count + 2 + 4_294_967_296 * firstGlobal;
+    let geometry = Word(size, Word(link, Word(8, 24)));
+    return Word(name + 2 * 4_294_967_296, Word(0, Word(0, Word(offset, geometry))));
+}
+
+public Nat StringsRecord(Nat name, Nat offset, Nat size)
+{
+    let geometry = Word(size, Word(0, 1));
+    return Word(name + 3 * 4_294_967_296, Word(0, Word(0, Word(offset, geometry))));
+}

@@ -92,6 +92,9 @@ bare `fence` default.
 The [source scanner](scripts/scanner.hf) handles quote escapes, nested
 parentheses, operand delimiters and both comment forms. The host skips
 ordinary runs in one transition and uses built-in splits for simple lines.
+The string and character decoders share an escape mapping. An unknown
+escape drops the backslash and keeps the next character. String runs
+without backslashes bypass escape processing.
 The [section planner](scripts/layout.hf) advances each section cursor,
 including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
@@ -116,7 +119,11 @@ The cutoff no longer depends on how many Python frames the caller used.
 
 The [ELF policy](scripts/elf.hf) chooses section and table alignment,
 checks table and load extents and enforces the fixed-image permission
-rules. The writer shares each placement between both headers.
+rules. The writer shares each placement between both headers. HoldFast
+packs the ELF file header, program headers, section headers and symbol
+entries as little-endian records. Each step prepends a 64-bit word.
+The host checks string and symbol indices before packing and converts
+the result to a fixed number of bytes.
 For a named read-only section, the policy distinguishes disjoint,
 duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
@@ -124,7 +131,8 @@ natural numbers, so the last byte of the 64-bit address space is usable.
 
 The host still parses tables and directives, lexes expressions, indexes
 guard alternatives, resolves symbols, iterates layout, sorts
-segments, compares the loaded bytes and reads and writes ELF records.
+segments, compares the loaded bytes, decodes ELF fields and assembles
+the packed records and payloads into an image.
 Python also supplies package imports, the CLI, build tools and tests.
 The pure compiler supports natural numbers and Booleans.
 A standalone port also needs host interfaces for text, files and
@@ -139,8 +147,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/8777cebefca277d6eb59bd00e19e44c57b036007)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/8777cebefca277d6eb59bd00e19e44c57b036007/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/3725a0f9d89cb47565adf6a8ee0dd14e4cbc0131)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/3725a0f9d89cb47565adf6a8ee0dd14e4cbc0131/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
@@ -175,7 +183,9 @@ It uses the generated bindings for fixed templates and ELF policy. On Linux or i
 add `--prove` for a [proof replay](#replay-the-operand-proofs) before
 assembly, or `--native` to select the [compiled encoder](#compare-native-packing).
 Select one at a time. The proofs cover only the pure packing translation.
-Native mode uses a compiled scanner for comments and operand groups. It keeps
+Native mode uses a compiled scanner for comments and operand groups.
+It validates and decodes string arguments in a single pass through
+a private UTF-8 buffer. It keeps
 the generated immediate and section planners.
 Failure to load the requested encoder stops assembly. Use
 `scripts/check_holdfast.py` separately for comparisons with the generated bindings.
@@ -247,7 +257,9 @@ legal immediate. Each slot uses a cached vector of destination shifts,
 source shifts and widths. A single call fits the operand and inserts
 all of its slices, including scattered branch and jump fields. The
 scanner reads a bounded UTF-8 span and returns a byte offset or a
-diagnostic for the current group. The comparison checks refusals, words
+diagnostic for the current group. The string decoder compacts a
+writable span in place, returning its full input length on refusal.
+The adapter discards rejected scratch bytes. The comparison checks refusals, words
 and complete ELF bytes across all three paths.
 
 To use the compiled encoder directly, import `with_native` from
@@ -321,6 +333,12 @@ advances, prove that positive alignments reach a multiple and show that
 the chosen padding is minimal. They cover the translated arithmetic.
 The parser, layout iteration and native scanner remain outside the proofs.
 
+The string checks replay both implementations against the [previous
+decoder](https://github.com/symbiogenesis/CheriAsm/tree/0737610bd6263d295eadbb7c746c013e5c64ef2e).
+They exercise every escaped ASCII character, UTF-8, malformed quotes,
+embedded NUL, long backslash runs and surrogate diagnostics. The
+generated escape mapping is also checked by direct evaluation.
+
 Field validation checks use the [previous table
 loader](https://github.com/symbiogenesis/CheriAsm/tree/0f7d61b92bc315ad27abfb22edad18fac5e30b38)
 to freeze acceptance and first diagnostics. They cover every width and
@@ -347,16 +365,24 @@ cover exact displacement subtraction, signed pattern recovery and the
 two-candidate rule decision. The host index and supplied slot geometry
 remain outside these proofs.
 
-The ELF checks vary each byte of a fixed image, try every truncated
+The ELF writer checks compare complete images against the [previous
+writer](https://github.com/symbiogenesis/CheriAsm/tree/0737610bd6263d295eadbb7c746c013e5c64ef2e).
+They exercise all sixteen address residues, each permission pair,
+reordered sections, empty sections, Unicode names and symbol visibility.
+Each distinct record is also checked against direct evaluation.
+
+The ELF reader checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
 and check the accepted results and first diagnostics against the previous
-readers. [Three more proofs](scripts/ElfProofs.v) replay on the freshly
+readers. [Five ELF proofs](scripts/ElfProofs.v) replay on the freshly
 translated ELF module. `load_extent` characterizes file and address
 bounds. `carrier_spec` characterizes a complete, unique read-only
 mapping given the prior-load flag. `carrier_bounds` puts the resulting
-slice inside the stored bytes of the segment. These theorems cover the
-pure decisions. The byte parser, iteration and external inputs remain
+slice inside the stored bytes of the segment. `word_fields` recovers a
+prepended word and its full suffix. `program_fields` recovers all seven
+program-header words, including both address and length copies.
+These theorems cover the pure decisions and arithmetic. The byte parser, iteration and external inputs remain
 outside the proofs.
 
 Two mandatory controls change source snapshots in memory. A stricter
@@ -365,7 +391,7 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/6` JSON with the input,
+A successful run writes `cheriasm-packing/7` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host

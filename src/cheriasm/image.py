@@ -30,14 +30,12 @@ STB_LOCAL = 0
 STB_GLOBAL = 1
 STT_NOTYPE = 0
 
-_ELF_IDENT = b"\x7fELF\x02\x01\x01"  # ELF64, little-endian, version 1
 _ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
 _PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
 _SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
-_SYMBOL = struct.Struct("<IBBHQQ")
 _REGION_ADDRESS = itemgetter(0)
 EHDR_SIZE, PHDR_SIZE = _ELF_HEADER.size, _PROGRAM_HEADER.size
-SHDR_SIZE, SYM_SIZE = _SECTION_HEADER.size, _SYMBOL.size
+SHDR_SIZE, SYM_SIZE = _SECTION_HEADER.size, 24
 _SHN_LORESERVE = 0xFF00
 _ADDRESS_SPACE = 1 << 64
 
@@ -87,12 +85,12 @@ def _read_header(raw: bytes) -> _Header:
     if len(raw) < EHDR_SIZE:
         raise ValueError("ELF header is truncated")
     header = _Header(*_ELF_HEADER.unpack_from(raw))
-    if (
-        not header.ident.startswith(_ELF_IDENT)
-        or header.kind != ET_EXEC
-        or header.machine != EM_RISCV
-        or header.version != 1
-        or header.ehsize != EHDR_SIZE
+    if not _encoding.ExecutableHeader(
+        int.from_bytes(header.ident[:7], "little"),
+        header.kind,
+        header.machine,
+        header.version,
+        header.ehsize,
     ):
         raise ValueError("image must be an ELF64 RISC-V executable")
     if not _encoding.ProgramTable(header.phentsize, header.phnum, header.phoff, len(raw)):
@@ -197,15 +195,11 @@ class _SectionFlags:
 
     @property
     def flags(self) -> int:
-        return (
-            SHF_ALLOC
-            | (SHF_WRITE if self.writable else 0)
-            | (SHF_EXECINSTR if self.executable else 0)
-        )
+        return _encoding.Permissions(self.writable, self.executable, False)
 
     @property
     def p_flags(self) -> int:
-        return PF_R | (PF_W if self.writable else 0) | (PF_X if self.executable else 0)
+        return _encoding.Permissions(self.writable, self.executable, True)
 
 
 @dataclass
@@ -230,6 +224,13 @@ class FixedSection(_SectionFlags):
     executable: bool = False
 
 
+def _index32(index: int) -> int:
+    """Keep a string or symbol index from spilling into the next ELF field."""
+    if index >= 1 << 32:
+        raise struct.error("'I' format requires 0 <= number <= 4294967295")
+    return index
+
+
 class _Strtab:
     def __init__(self) -> None:
         self.blob = bytearray(b"\0")
@@ -239,7 +240,7 @@ class _Strtab:
             raise ValueError(f"ELF name contains NUL: {name!r}")
         if not name:
             return 0
-        offset = len(self.blob)
+        offset = _index32(len(self.blob))
         self.blob += name.encode() + b"\0"
         return offset
 
@@ -293,13 +294,14 @@ def elf_bytes(
 
     symtab = bytearray(SYM_SIZE)  # the null symbol
     locals_first: set[str] = set() if global_symbols is None else symbols.keys() - global_symbols
-    first_global = 1 + len(locals_first)
+    first_global = _index32(1 + len(locals_first))
     for binding, names in ((STB_LOCAL, locals_first), (STB_GLOBAL, symbols.keys() - locals_first)):
         for name in sorted(names):
             section_name, value = symbols[name]
-            symtab += _SYMBOL.pack(
-                strtab.add(name), (binding << 4) | STT_NOTYPE, 0, index_of[section_name], value, 0
+            record = _encoding.SymbolRecord(
+                strtab.add(name), binding, index_of[section_name], value
             )
+            symtab += record.to_bytes(SYM_SIZE, "little")
 
     # The file: headers, then each section's bytes at an aligned offset, then
     # the two string tables and the symbol table, then the section headers.
@@ -320,37 +322,14 @@ def elf_bytes(
 
     shoff = _encoding.AlignFile(offset, False)
 
-    header = _ELF_HEADER.pack(
-        _ELF_IDENT,
-        ET_EXEC,
-        EM_RISCV,
-        1,
-        entry,
-        EHDR_SIZE,
-        shoff,
-        0,
-        EHDR_SIZE,
-        PHDR_SIZE,
-        len(sections),
-        SHDR_SIZE,
-        len(sections) + 4,
-        len(sections) + 3,
-    )
-    parts: list[bytes | bytearray] = [header]
+    header = _encoding.FileRecord(entry, shoff, len(sections))
+    parts: list[bytes | bytearray] = [header.to_bytes(EHDR_SIZE, "little")]
     # Reuse the same placement in the program and section headers.
     for section, (file_offset, alignment) in zip(sections, placements, strict=True):
-        parts.append(
-            _PROGRAM_HEADER.pack(
-                PT_LOAD,
-                section.p_flags,
-                file_offset,
-                section.addr,
-                section.addr,
-                len(section.data),
-                len(section.data),
-                alignment,
-            )
+        program = _encoding.ProgramRecord(
+            section.p_flags, file_offset, section.addr, len(section.data), alignment
         )
+        parts.append(program.to_bytes(PHDR_SIZE, "little"))
 
     cursor = EHDR_SIZE + PHDR_SIZE * len(sections)
     payloads = ((at, s.data) for s, (at, _) in zip(sections, placements, strict=True))
@@ -361,47 +340,19 @@ def elf_bytes(
 
     parts.append(bytes(SHDR_SIZE))  # the null section header
     for i, (section, (file_offset, alignment)) in enumerate(zip(sections, placements, strict=True)):
-        parts.append(
-            _SECTION_HEADER.pack(
-                sh_names[i + 1],
-                SHT_PROGBITS,
-                section.flags,
-                section.addr,
-                file_offset,
-                len(section.data),
-                0,
-                0,
-                alignment,
-                0,
-            )
+        payload = _encoding.PayloadRecord(
+            sh_names[i + 1], section.flags, section.addr, file_offset, len(section.data), alignment
         )
+        parts.append(payload.to_bytes(SHDR_SIZE, "little"))
+
     symtab_off, symtab_blob = tables[0]
-    strtab_off, strtab_blob = tables[1]
-    shstrtab_off, shstrtab_blob = tables[2]
-    parts.append(
-        _SECTION_HEADER.pack(
-            sh_names[-3],
-            SHT_SYMTAB,
-            0,
-            0,
-            symtab_off,
-            len(symtab_blob),
-            len(sections) + 2,
-            first_global,
-            8,
-            SYM_SIZE,
-        )
+    symbols_record = _encoding.SymbolsRecord(
+        sh_names[-3], symtab_off, len(symtab_blob), len(sections), first_global
     )
-    parts.append(
-        _SECTION_HEADER.pack(
-            sh_names[-2], SHT_STRTAB, 0, 0, strtab_off, len(strtab_blob), 0, 0, 1, 0
-        )
-    )
-    parts.append(
-        _SECTION_HEADER.pack(
-            sh_names[-1], SHT_STRTAB, 0, 0, shstrtab_off, len(shstrtab_blob), 0, 0, 1, 0
-        )
-    )
+    parts.append(symbols_record.to_bytes(SHDR_SIZE, "little"))
+    for name_offset, (at, blob) in zip(sh_names[-2:], tables[1:], strict=True):
+        strings = _encoding.StringsRecord(name_offset, at, len(blob))
+        parts.append(strings.to_bytes(SHDR_SIZE, "little"))
     return b"".join(parts)
 
 

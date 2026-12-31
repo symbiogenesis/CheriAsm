@@ -414,6 +414,7 @@ class Dialect:
 
     table: dict[str, Row]
     _scanner: Scanner | None = field(default=None, kw_only=True, repr=False)
+    _literal: Callable[[str], bytes | None] | None = field(default=None, kw_only=True, repr=False)
 
     def signature(self, mnemonic: str) -> tuple[str, ...]:
         """Return the expected operand-kind tuple for `mnemonic` in source order."""

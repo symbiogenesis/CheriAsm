@@ -114,6 +114,37 @@ def _scan_inputs() -> Iterator[str]:
     )
 
 
+# Frozen from the quoted-string decoder at 0737610bd6263d295eadbb7c746c013e5c64ef2e.
+LITERAL_DIGEST = "857425996b34139e34a732caeb2d7678dc5376a9fb718892c81156c3e3f67b65"
+
+
+def _literals() -> Iterator[str]:
+    """Mix escapes with delimiters, UTF-8, NUL and malformed closing quotes."""
+    for n in range(5):
+        for codes in product(("a", "\\", '"', "\n", "\0", "\u96ea", "n", "0"), repeat=n):
+            yield '"' + "".join(codes) + '"'
+    for code in (*range(128), 0xFF, 0x3B1, 0x1F331, 0x10FFFF, 0xD800, 0xDFFF):
+        yield '"\\' + chr(code) + '"'
+    yield from ("", '"', "a", '"foo', 'foo"', '"a" "b"', '"\\n' + "\\" * 4096 + '"')
+
+
+def _check_literals(isa: dialect.Dialect | None = None) -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    unit = asm.Assembler("", isa=isa or dialect.Dialect({}))
+    for text in _literals():
+        try:
+            result = ("ok", asm._string(text, 7, unit).hex())
+            accepted += 1
+        except (dialect.AsmError, UnicodeEncodeError) as error:
+            result = ("error", str(error))
+            refused += 1
+        digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != LITERAL_DIGEST:
+        raise ValueError(f"quoted string result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
 def _check_scanner(scan: dialect.Scanner | None = None) -> dict[str, int | str]:
     """Record split fields, comment-free prefixes and errors including diagnostic priority."""
     digest = hashlib.sha256()
@@ -355,6 +386,42 @@ def _compare_assembly(
     return results
 
 
+# Frozen from the struct-based writer at 0737610bd6263d295eadbb7c746c013e5c64ef2e.
+WRITER_DIGEST = "da0c7ffa32adb0441e10360ed130e2eb966c8b06540e4369eac75fbf52253962"
+
+
+def _check_writer() -> dict[str, int | str]:
+    """Exercise every alignment and permission pair, empty sections and both symbol groups."""
+    digest = hashlib.sha256()
+    count = 0
+    last = (1 << 64) - 1
+    for low, writable, executable, exports in product(
+        range(16),
+        (False, True),
+        (False, True),
+        (None, set(), {"\u03b1"}, {"\u03b1", "end", "begin"}),
+    ):
+        sections = [
+            image.FixedSection(".tail", last, b"!", executable=True),
+            image.FixedSection(".empty", 0, b""),
+            image.FixedSection(".bytes", 0x1000 + low, bytes(range(low + 1)), writable, executable),
+            image.FixedSection(".unused", 1, b""),
+        ]
+        symbols = {
+            "end": (".tail", last),
+            "\u03b1": (".bytes", 0x1000 + low),
+            "begin": (".empty", 0),
+        }
+        for group in (sections, list(reversed(sections))):
+            raw = image.elf_bytes(group, symbols, last - low, global_symbols=exports)
+            digest.update(hashlib.sha256(raw).digest())
+            count += 1
+    digest.update(hashlib.sha256(image.elf_bytes([], {}, 0)).digest())
+    if digest.hexdigest() != WRITER_DIGEST:
+        raise ValueError(f"ELF writer result changed: {digest.hexdigest()}")
+    return {"images": count + 1, "sha256": digest.hexdigest()}
+
+
 def _reader_inputs() -> Iterator[bytes]:
     """Exercise an unaligned load, a last-byte load and all truncated prefixes."""
     sections = [
@@ -412,10 +479,10 @@ def _check_readers() -> dict[str, int | str]:
     return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
 
 
-ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds")
+ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds", "word_fields", "program_fields")
 
 
-def _compare_readers(call: Callable[..., int]) -> dict[str, int | str]:
+def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | str]:
     """Compare every distinct decision made by the host with the pure evaluator."""
     seen: set[str] = set()
 
@@ -438,19 +505,34 @@ def _compare_readers(call: Callable[..., int]) -> dict[str, int | str]:
 
     # Only the isolated qualification process installs the observer.
     with patch.object(image, "_encoding", Compared()):
-        results = _check_readers()
-    if seen != {
-        "ProgramTable",
-        "SectionTable",
+        results = _check_writer() if writer else _check_readers()
+    expected = {
+        "FileRecord",
+        "ProgramRecord",
+        "PayloadRecord",
+        "SymbolsRecord",
+        "StringsRecord",
+        "Permissions",
         "ContainsExtent",
-        "LoadExtent",
-        "FixedLoad",
-        "DisjointAfter",
-        "ReadOnly",
-        "Carrier",
         "SectionAlignment",
         "AlignFile",
-    }:
+    }
+    if writer:
+        expected.add("SymbolRecord")
+    else:
+        expected.update(
+            {
+                "ExecutableHeader",
+                "ProgramTable",
+                "SectionTable",
+                "LoadExtent",
+                "FixedLoad",
+                "DisjointAfter",
+                "ReadOnly",
+                "Carrier",
+            }
+        )
+    if seen != expected:
         raise ValueError(f"incomplete ELF policy coverage: {sorted(seen)}")
     results["distinct_calls"] = check.cache_info().currsize
     return results
@@ -795,7 +877,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     templates, _ = hf._evaluator(root, data["pseudo.hf"])
     pseudos = _check_pseudos(templates)
     policy, elf_translation = hf._evaluator(root, data["elf.hf"])
-    readers = _compare_readers(policy)
+    writers = _compare_elf(policy, writer=True)
+    readers = _compare_elf(policy, writer=False)
     hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
     hf._prove(gallina, data["EncodingProofs.v"])
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
@@ -831,8 +914,13 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         },
         dialect,
     )
+    scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
+
+    def operations(name: str, *args: int) -> int:
+        return (scanner if name == "Unescape" else expression)(name, *args)
+
     expressions = _compare_assembly(
-        expression, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary"}
+        operations, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary", "Unescape"}
     )
     hf._prove(
         expr_translation,
@@ -850,10 +938,11 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     hf._prove(
         placement_translation, data["LayoutProofs.v"], module="Layout", theorems=LAYOUT_THEOREMS
     )
-    scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
     scanning = _compare_assembly(scanner, _check_scanner, {"ScanStep", "ScanEnd"})
-    if native._scanner is None:
-        raise ValueError("native scanner unavailable")
+    literals = _compare_assembly(scanner, _check_literals, {"Unescape"})
+    if native._scanner is None or native._literal is None:
+        raise ValueError("native scanner or string decoder unavailable")
+    native_literals = _check_literals(native)
     native_scanning = _check_scanner(native._scanner)
     results = {}
     for name, table in tables.items():
@@ -878,7 +967,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/6",
+        "schema": "cheriasm-packing/7",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
@@ -888,8 +977,11 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "layout_theorems": LAYOUT_THEOREMS,
         "scanner": scanning,
         "native_scanner": native_scanning,
+        "literals": literals,
+        "native_literals": native_literals,
         "native_vectors": vectors,
         "elf_readers": readers,
+        "elf_writer": writers,
         "immediate_plans": plans,
         "fixed_pseudoinstructions": pseudos,
         "accepted": True,

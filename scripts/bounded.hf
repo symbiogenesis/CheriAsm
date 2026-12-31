@@ -177,3 +177,59 @@ public usize Scan(in Span<byte> data, bool comments)
     }
     return data.Length;
 }
+
+// Decode an assembler string in caller-owned scratch storage. A UTF-8
+// continuation byte is never ASCII punctuation. An unknown escape keeps
+// the character after the backslash, including every byte of a scalar.
+private u8 Unescape(u8 code)
+{
+    if (code == 110u8) { return 10u8; }
+    if (code == 116u8) { return 9u8; }
+    if (code == 114u8) { return 13u8; }
+    if (code == 48u8) { return 0u8; }
+    return code;
+}
+
+// The scratch length itself denotes refusal. Even an empty accepted
+// string drops both quotes. A rejected prefix is never published.
+public usize DecodeLiteral(ref Span<byte> data)
+    ~> reads(data), writes(data), calls(Unescape)
+    requires data.CanRead && data.CanWrite
+{
+    if (data.Length < 2usize || data[0usize] != 34u8)
+    {
+        return data.Length;
+    }
+    var usize count = 0usize;
+    var bool escaped = false;
+    foreach (let i in 1usize..data.Length)
+    {
+        if (!data.CanRead || !data.CanWrite || i >= data.Length) { return data.Length; }
+        let code = data[i];
+        if (!escaped && code == 34u8)
+        {
+            if (i.SaturatingAdd(1usize) == data.Length) { return count; }
+            return data.Length;
+        }
+        if (!escaped && code == 92u8)
+        {
+            escaped = true;
+        }
+        else
+        {
+            if (count >= i || count >= data.Length) { return data.Length; }
+            if (escaped)
+            {
+                if (code == 10u8) { return data.Length; }
+                data[count] = Unescape(code);
+                escaped = false;
+            }
+            else
+            {
+                data[count] = code;
+            }
+            count = count.SaturatingAdd(1usize);
+        }
+    }
+    return data.Length;
+}

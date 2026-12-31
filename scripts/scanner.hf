@@ -123,3 +123,23 @@ public Nat ScanEnd(Nat state)
         }
     }
 }
+
+// The scanner has already isolated one escaped scalar. Unknown escapes
+// keep the scalar, including quotes, a backslash and non-ASCII text.
+public Nat Unescape(Nat code)
+{
+    if (code == 110) { return 10; }
+    else
+    {
+        if (code == 116) { return 9; }
+        else
+        {
+            if (code == 114) { return 13; }
+            else
+            {
+                if (code == 48) { return 0; }
+                else { return code; }
+            }
+        }
+    }
+}
