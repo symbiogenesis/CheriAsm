@@ -44,8 +44,10 @@ uv run --locked --python 3.15.3 python -B scripts/check_holdfast.py --holdfast-r
 
 The [comparison](../scripts/check_holdfast.py) exercises every bundled row,
 checks register and immediate boundaries including refusals, and sets each
-encoded branch and jump displacement bit in isolation. It then compares
-the complete ELF bytes for [copy.s](../examples/copy.s).
+encoded branch and jump displacement bit in isolation. It reads each accepted
+word back bit by bit from the original table slices to check the shared
+field layout. It then compares the complete ELF bytes for
+[copy.s](../examples/copy.s).
 Use `--source PATH` to compare another trusted assembly file with the same
 table. Missing HoldFast support or a mismatch fails the command. Both
 encoders share the table and assembler, so agreement leaves the table and

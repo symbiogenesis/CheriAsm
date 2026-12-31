@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Final, Literal, cast
 
 from . import _encoding, dialect, image
-from .dialect import AsmError
+from .dialect import AsmError, _operand_count
 
 # Expanded instruction ready for encoding: a mnemonic in the selected dialect and its
 # integer operands in source order.
@@ -101,10 +101,6 @@ _DIRECTIVE_ERRORS: Final = (
 )
 
 _ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
-
-
-def _operand_count(name: str, wanted: int, given: int) -> str:
-    return f"{name} takes {wanted} operands, given {given}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -568,6 +564,7 @@ _PARSE_ERRORS: Final = (
 
 
 _TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
+_SHORT_EXPRESSION: Final = 256
 
 
 def _lexer_runs() -> dict[int, re.Pattern[bytes]]:
@@ -607,7 +604,7 @@ def _lex(text: str) -> tuple[Token, ...]:
             row = _LEX_ROWS[state]
             cursor += 1
             if (
-                length > 256
+                length > _SHORT_EXPRESSION
                 and (run := _LEX_RUNS.get(state))
                 and (m := run.prefixmatch(codes, cursor))
             ):
@@ -622,15 +619,24 @@ def _lex(text: str) -> tuple[Token, ...]:
     return tuple(tokens)
 
 
-# Layout reuses short expressions, but names and locations can vary every pass.
-_cached_lex = lru_cache(maxsize=512)(_lex)
+def _cached_lexer(lex: dialect.Lexer) -> dialect.Lexer:
+    """Reuse short token sequences across layout passes, separately for each lexer."""
+    cached = lru_cache(maxsize=512)(lex)
+
+    def tokenize(text: str) -> tuple[Token, ...]:
+        return cached(text) if len(text) <= _SHORT_EXPRESSION else lex(text)
+
+    return tokenize
+
+
+_default_lexer = _cached_lexer(_lex)
 
 
 def _tokenize(text: str, asm: Assembler, line: int) -> tuple[Token, ...]:
     try:
         if asm.isa._lexer is not None:
             return asm.isa._lexer(text)
-        return _cached_lex(text) if len(text) <= 256 else _lex(text)
+        return _default_lexer(text)
     except ValueError as error:
         raise asm._error(line, str(error)) from None
 

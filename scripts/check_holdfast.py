@@ -21,6 +21,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
+from cheriasm.__main__ import DEFAULT_SECTION_LIMIT
 from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
 from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
@@ -344,13 +345,8 @@ def _compile_native(
             start = token.end()
         return tuple(tokens)
 
-    cached = lru_cache(maxsize=512)(lex)
-
-    def tokenize(text: str) -> tuple[asm.Token, ...]:
-        return cached(text) if len(text) <= 256 else lex(text)
-
     return _NativeDialect(
-        isa.table, pack, _scanner=scan, _literal=literal, _lexer=tokenize
+        isa.table, pack, _scanner=scan, _literal=literal, _lexer=asm._cached_lexer(lex)
     ), artifacts
 
 
@@ -403,7 +399,7 @@ def _evaluator(root: Path, source: bytes) -> tuple[Callable[..., int], str]:
 
 
 def assemble(isa: dialect.Dialect, source: str) -> bytes:
-    unit = asm.Assembler(source, isa=isa, section_limit=16 * 1024 * 1024)
+    unit = asm.Assembler(source, isa=isa, section_limit=DEFAULT_SECTION_LIMIT)
     return image.elf_bytes(*unit.assemble(record_sites=False))
 
 
@@ -428,17 +424,38 @@ def _sample_operands(row: dialect.Row, *, upper: bool) -> list[int]:
     return operands
 
 
-def _encode_cases(
-    encoders: tuple[dialect.Dialect, ...], name: str, operands: list[int]
-) -> list[int | str]:
-    """Keep each encoded word or exact refusal for comparison."""
+def _read_back(row: dialect.Row, word: int, operands: list[int]) -> None:
+    """Recover every resolved bit independently of the encoder's packing loop."""
+    if not dialect.matches_encoding(row, word):
+        raise ValueError("word violates the row mask or guard")
+    for slot, given in zip(row.slots, operands, strict=True):
+        actual = 0
+        for high, low, _, bottom in slot.pieces:
+            for offset in range(high - low + 1):
+                actual |= ((word >> (low + offset)) & 1) << (bottom + offset)
+        if slot.signed and actual >= 1 << (slot.width - 1):
+            actual -= 1 << slot.width
+        expected = given - PC if slot.kind == "sym" else given
+        if actual != expected:
+            raise ValueError(f"{slot.name} read back as {actual}, expected {expected}")
+
+
+def _encoding_mismatch(
+    encoders: tuple[dialect.Dialect, ...], name: str, operands: list[int], *, permitted: bool
+) -> list[int | str] | None:
+    """Return disagreeing results and independently check the bits of accepted words."""
     words: list[int | str] = []
     for isa in encoders:
         try:
             words.append(isa.encode(name, operands, PC))
         except dialect.AsmError as error:
             words.append(error.detail)
-    return words
+    word = words[0]
+    if len(set(words)) != 1 or isinstance(word, int) != permitted:
+        return words
+    if isinstance(word, int):
+        _read_back(encoders[0].table[name], word, operands)
+    return None
 
 
 def check(
@@ -454,8 +471,8 @@ def check(
 
     def compare(name: str, operands: list[int], *, refuse: bool = False) -> None:
         nonlocal count
-        words = _encode_cases(encoders, name, operands)
-        if len(set(words)) != 1 or isinstance(words[0], str) != refuse:
+        words = _encoding_mismatch(encoders, name, operands, permitted=not refuse)
+        if words is not None:
             raise ValueError(f"{name} {operands}: expected refusal={refuse}, got {words}")
         count += 1
 

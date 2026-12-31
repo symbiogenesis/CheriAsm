@@ -5,7 +5,7 @@ import unittest
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from cheriasm import dialect, image
 from scripts import assemble_holdfast, check_holdfast
@@ -57,6 +57,15 @@ class HoldFastTests(ExampleDialectTestCase):
             check_holdfast.check(self.isa, candidate, "ret")
         with self.assertRaisesRegex(ValueError, "cjal"):
             check_holdfast.check(self.isa, self.isa, "ret", native=candidate)
+
+    def test_comparison_detects_shared_field_errors(self) -> None:
+        # Both encoders agree if the shared field plan omits every slice.
+        table = dialect.Dialect({"addi": self.isa.table["addi"]})
+        with (
+            patch.object(dialect.Slot, "_fields", PropertyMock(return_value=())),
+            self.assertRaisesRegex(ValueError, "read back"),
+        ):
+            check_holdfast.check(table, table, "ret")
 
     def test_comparison_detects_changed_words_and_refusals(self) -> None:
         row = self.isa.table["addi"]
