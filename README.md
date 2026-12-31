@@ -30,7 +30,7 @@ from pathlib import Path
 from cheriasm import image
 
 loads = image.read_fixed_loads(Path("copy.elf").read_bytes())
-print(hex(loads.entry))        # 0x80000000
+print(hex(loads.entry))  # 0x80000000
 print(loads.segments[1].data)  # b'CheriAsm\x00'
 ```
 
