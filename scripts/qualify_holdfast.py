@@ -131,6 +131,84 @@ def _check_scanner(scan: dialect.Scanner | None = None) -> dict[str, int | str]:
     return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
 
 
+# Frozen on CheriAsm 8755a07a444cf47ff80516cb4fa3cf097083acf9.
+EXPRESSION_DIGEST = "428b46f0bb1edf667c69a1d5485b840ac40cc805dd0575ed860795431456cde3"
+
+
+def _expressions() -> Iterator[str]:
+    """Exercise every operator pair, all signed quadrants and first-error order."""
+    operators = ("|", "^", "&", "<<", ">>", "+", "-", "*", "/", "%")
+    for first, second in product(operators, repeat=2):
+        yield f"13 {first} 3 {second} 2"
+        yield f"(13 {first} 3) {second} 2"
+        yield f"13 {first} (3 {second} 2)"
+    for left, op, right in product(range(-8, 9), operators, range(-5, 6)):
+        yield f"{left} {op} {right}"
+    for length in range(4):
+        for tokens in product(("1", "+", "-", "~", "/", "(", ")", "unknown"), repeat=length):
+            yield " ".join(tokens)
+    for count in (0, 1, 63, 64, 127, 128, 129, 255):
+        for op in ("<<", ">>"):
+            yield f"-1 {op} {count}"
+            yield f"0 {op} {count}"
+        for offset in (-1, 0, 1):
+            value = (1 << count) + offset
+            yield str(value)
+            yield f"~{value}"
+            yield f"~~{value}"
+            yield f"~({value})"
+            yield f"-{value} * -{value}"
+            yield f"-{value} / 7"
+            yield f"{value} % -7"
+    yield from (
+        ".",
+        "known",
+        "known + . * 2",
+        "1 / unknown + 3",
+        "1 % 0 - 4",
+        "'雪' + '\\n' + ٠٢",
+        "0b1_1 + 0x_ff + 004",
+        "0x_",
+        "1__2",
+        "2 >> -1",
+        "1 / 0 2",
+        "1 / 0 ?",
+        "1 << 129 + 1",
+        "1 << 128 - 1",
+        "1 << 127 << 1 >> 1",
+        "1 << 127 * 2",
+        "0 << -129",
+        "-1 >> (1 << 100)",
+        "1" + " + 2" * 512,
+        "3 * (" * 120 + "4" + ")" * 120,
+        "-" * 2000 + "1",
+        "(" * 1100 + "1" + ")" * 1100,
+    )
+
+
+def _check_expressions() -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    item = asm.AssemblyItem("data", 7, ".data")
+    for strict, limit in product((False, True), (None, 16)):
+        unit = asm.Assembler(
+            "", isa=dialect.Dialect({}), externals={"known": -23}, section_limit=limit
+        )
+        unit.strict = strict
+        for text in _expressions():
+            try:
+                result = ("ok", unit._eval(text, item, 37))
+                accepted += 1
+            except dialect.AsmError as exc:
+                result = ("error", str(exc))
+                refused += 1
+            digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != EXPRESSION_DIGEST:
+        raise ValueError(f"expression result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
+EXPRESSION_THEOREMS = ("precedence_spec", "signed_spec", "sum_spec", "prefix_spec", "division_spec")
 LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
 
 
@@ -582,6 +660,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
                 "EncodingProofs.v",
                 "ElfProofs.v",
                 "LayoutProofs.v",
+                "ExpressionProofs.v",
                 "bounded.hf",
                 "encoding_abi.c",
                 "check_holdfast.py",
@@ -606,7 +685,23 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
-    positions = _compare_assembly(layout, _check_layout, {"Place", "PlaceAligned"})
+    expression, expr_translation = hf._evaluator(root, data["expression.hf"])
+    expressions = _compare_assembly(
+        expression, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary"}
+    )
+    hf._prove(
+        expr_translation,
+        data["ExpressionProofs.v"],
+        module="Expression",
+        theorems=EXPRESSION_THEOREMS,
+    )
+
+    def placement(name: str, *args: int) -> int:
+        return (expression if name in {"ExprStep", "ExprUnary"} else layout)(name, *args)
+
+    positions = _compare_assembly(
+        placement, _check_layout, {"Place", "PlaceAligned", "ExprStep", "ExprUnary"}
+    )
     hf._prove(
         placement_translation, data["LayoutProofs.v"], module="Layout", theorems=LAYOUT_THEOREMS
     )
@@ -637,7 +732,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/4",
+        "schema": "cheriasm-packing/5",
+        "expressions": expressions,
+        "expression_theorems": EXPRESSION_THEOREMS,
         "layout": positions,
         "layout_theorems": LAYOUT_THEOREMS,
         "scanner": scanning,
@@ -654,6 +751,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "pure_gallina": _digest(gallina.encode()),
             "elf_gallina": _digest(elf_translation.encode()),
             "layout_gallina": _digest(placement_translation.encode()),
+            "expression_gallina": _digest(expr_translation.encode()),
             "scanner_gallina": _digest(scan_translation.encode()),
             **artifacts,
         },

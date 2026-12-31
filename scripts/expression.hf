@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+module Expression;
+
+// Token 0 ends the input. The remaining tokens are indexed in order:
+// ( ) ~ atom | ^ & << >> + - * / %. Stack entries 0 and 1 mark the
+// outermost level and an open parenthesis. Entries 2..4 are prefix
+// plus, minus and complement. Binary entries keep their token number.
+public Nat Priority(Nat token)
+{
+    if (token < 5)
+    {
+        return 0;
+    }
+    else
+    {
+        if (token <= 7)
+        {
+            return Nat.SaturatingSub(token, 4);
+        }
+        else
+        {
+            if (token < 12)
+            {
+                return token / 2;
+            }
+            else
+            {
+                return 6;
+            }
+        }
+    }
+}
+
+// 0 finishes, 1 consumes an atom, 2 closes a group, 3 and 4 reduce
+// one prefix or binary operator without advancing the input. 5..10
+// are diagnostics. Values above 16 push an entry and start an operand.
+public Nat Prefix(Nat token)
+{
+    if (token == 4)
+    {
+        return 1;
+    }
+    else
+    {
+        if (token == 1)
+        {
+            return 17;
+        }
+        else
+        {
+            if (token == 3)
+            {
+                return 20;
+            }
+            else
+            {
+                if (token == 10 || token == 11)
+                {
+                    return 16 + Nat.SaturatingSub(token, 8);
+                }
+                else
+                {
+                    if (token == 0)
+                    {
+                        return 5;
+                    }
+                    else
+                    {
+                        return 6;
+                    }
+                }
+            }
+        }
+    }
+}
+
+public Nat Infix(Nat top, Nat token)
+{
+    let incoming = Priority(token);
+    if (top >= 5 && Priority(top) >= incoming)
+    {
+        return 4;
+    }
+    else
+    {
+        if (incoming != 0)
+        {
+            return token + 16;
+        }
+        else
+        {
+            if (top == 1)
+            {
+                if (token == 2)
+                {
+                    return 2;
+                }
+                else
+                {
+                    return 7;
+                }
+            }
+            else
+            {
+                if (token == 0)
+                {
+                    return 0;
+                }
+                else
+                {
+                    return 8;
+                }
+            }
+        }
+    }
+}
+
+// An entire prefix chain forms one atom. Test the width after reducing
+// the chain but before closing a parenthesis or reducing a binary pair.
+public Nat ExprStep(bool needed, Nat top, Nat token, Nat depth, Nat limit, Nat checkedBits)
+{
+    if (needed)
+    {
+        if (depth >= limit)
+        {
+            return 9;
+        }
+        else
+        {
+            return Prefix(token);
+        }
+    }
+    else
+    {
+        if (top >= 2 && top <= 4)
+        {
+            return 3;
+        }
+        else
+        {
+            if (checkedBits > 128)
+            {
+                return 10;
+            }
+            else
+            {
+                return Infix(top, token);
+            }
+        }
+    }
+}
+
+// Encode exact signed results as twice the magnitude plus the sign
+// bit, biased by 16. Codes 0..4 select the five bit primitives and
+// 5..7 report arithmetic faults. During provisional layout, a missing
+// symbol may resolve to zero. Defer the resulting arithmetic errors.
+public Nat SignedValue(bool negative, Nat magnitude)
+{
+    if (negative && magnitude != 0)
+    {
+        return 17 + 2 * magnitude;
+    }
+    else
+    {
+        return 16 + 2 * magnitude;
+    }
+}
+
+public Nat Sum(bool firstNegative, Nat first, bool secondNegative, Nat second)
+{
+    if (firstNegative == secondNegative)
+    {
+        return SignedValue(firstNegative, first + second);
+    }
+    else
+    {
+        if (first >= second)
+        {
+            return SignedValue(firstNegative, Nat.SaturatingSub(first, second));
+        }
+        else
+        {
+            return SignedValue(secondNegative, Nat.SaturatingSub(second, first));
+        }
+    }
+}
+
+// Prefix complement is -x - 1 at every width, including zero.
+public Nat ExprUnary(Nat op, bool negative, Nat magnitude)
+{
+    if (op == 4)
+    {
+        return Sum(!negative, magnitude, true, 1);
+    }
+    else
+    {
+        return SignedValue(negative != (op == 3), magnitude);
+    }
+}
+
+public Nat Fault(bool strict, Nat diagnostic)
+{
+    if (strict)
+    {
+        return diagnostic;
+    }
+    else
+    {
+        return SignedValue(false, 0);
+    }
+}
+
+// For unlike signs and a nonzero remainder, floor division takes one
+// more unit of magnitude and the remainder has the divisor's sign.
+public Nat Divide(bool quotient, bool unlike, Nat first, bool negative, Nat second, bool strict)
+{
+    if (second == 0)
+    {
+        return Fault(strict, 5);
+    }
+    else
+    {
+        let remainder = first % second;
+        if (quotient)
+        {
+            if (unlike && remainder != 0)
+            {
+                return SignedValue(true, first / second + 1);
+            }
+            else
+            {
+                return SignedValue(unlike, first / second);
+            }
+        }
+        else
+        {
+            if (unlike && remainder != 0)
+            {
+                return SignedValue(negative, Nat.SaturatingSub(second, remainder));
+            }
+            else
+            {
+                return SignedValue(negative, remainder);
+            }
+        }
+    }
+}
+
+public Nat ExprBinary(Nat token, bool firstNegative, Nat first, bool secondNegative, Nat second,
+                      bool strict, bool bounded)
+{
+    if (token < 10)
+    {
+        if ((token == 8 || token == 9) && secondNegative)
+        {
+            return Fault(strict, 6);
+        }
+        else
+        {
+            if (token == 8 && bounded && second > 128)
+            {
+                return 7;
+            }
+            else
+            {
+                return Nat.SaturatingSub(token, 5);
+            }
+        }
+    }
+    else
+    {
+        if (token == 10 || token == 11)
+        {
+            return Sum(firstNegative, first, secondNegative != (token == 11), second);
+        }
+        else
+        {
+            let unlike = firstNegative != secondNegative;
+            if (token == 12)
+            {
+                return SignedValue(unlike, first * second);
+            }
+            else
+            {
+                return Divide(token == 13, unlike, first, secondNegative, second, strict);
+            }
+        }
+    }
+}

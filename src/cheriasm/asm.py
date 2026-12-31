@@ -13,6 +13,7 @@ import sys
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Final, Literal, cast
@@ -518,14 +519,7 @@ class Assembler:
     # -- expressions --------------------------------------------------------
 
     def _eval(self, text: str, item: AssemblyItem, here: int) -> int:
-        tokens = _tokenize(text, self, item.line)
-        try:
-            value, rest = _expr(tokens, 0, self, item, here)
-        except RecursionError:
-            raise self._error(item.line, "expression nested too deeply") from None
-        if rest != len(tokens):
-            raise self._error(item.line, f"trailing input in {text!r}")
-        return value
+        return _expression(text, self, item, here)
 
     def value_of(self, name: str, item: AssemblyItem, here: int) -> int:
         if name == ".":
@@ -543,105 +537,138 @@ class Assembler:
 
 
 # ---------------------------------------------------------------------------
-# Precedence levels for constant and address expressions.
-
-_BINARY_OPERATORS: Final = frozendict[str, tuple[int, Callable[[int, int], int]]](
+# Operator numbers are shared with the HoldFast expression machine. Leaves
+# and the end marker carry no operator spelling. Only the host supplies
+# unbounded bit primitives and storage for the two stacks.
+_EXPR_CODES: Final = frozendict(
     {
-        "|": (1, operator.or_),
-        "^": (2, operator.xor),
-        "&": (3, operator.and_),
-        "<<": (4, operator.lshift),
-        ">>": (4, operator.rshift),
-        "+": (5, operator.add),
-        "-": (5, operator.sub),
-        "*": (6, operator.mul),
-        "/": (6, operator.floordiv),
-        "%": (6, operator.mod),
+        name: i
+        for i, name in enumerate(
+            ("", "(", ")", "~", "atom", "|", "^", "&", "<<", ">>", "+", "-", "*", "/", "%")
+        )
     }
 )
-_BOUNDED_EXPRESSION_BITS: Final = 128
+_BIT_OPS: Final = (operator.or_, operator.xor, operator.and_, operator.lshift, operator.rshift)
+_ARITHMETIC_ERRORS: Final = (
+    "invalid constant expression: division by zero",
+    "invalid constant expression: negative shift count",
+    "left shift exceeds the bounded expression width",
+)
+_PARSE_ERRORS: Final = (
+    "expression ended early",
+    "cannot read {!r} here",
+    "unbalanced parenthesis",
+    "trailing input in {!r}",
+    "expression nested too deeply",
+    "constant exceeds the bounded expression width",
+)
 
 
-def _tokenize(text: str, asm: Assembler, line: int) -> list[Token]:
+def _lex(text: str) -> tuple[Token, ...]:
     tokens: list[Token] = []
     at = 0
     while at < len(text):
         match = _TOKEN.prefixmatch(text, at)
         if not match:
-            raise asm._error(line, f"cannot read {text[at:]!r}")
+            raise ValueError(f"cannot read {text[at:]!r}")
         at = match.end()
         kind = match.lastgroup
         if kind is None:
-            # Catch a new lexer alternative without a named group at its source.
-            raise asm._error(line, f"the lexer matched {match.group()!r} in no named group")
+            raise ValueError(f"the lexer matched {match.group()!r} in no named group")
         if kind != "space":
             tokens.append((kind, match.group()))
-    return tokens
+    return tuple(tokens)
 
 
-def _atom(
-    tokens: list[Token], at: int, asm: Assembler, item: AssemblyItem, here: int
-) -> tuple[int, int]:
-    if at >= len(tokens):
-        raise asm._error(item.line, "expression ended early")
-    kind, text = tokens[at]
-    if kind in ("hex", "bin", "dec"):
-        # Use decimal explicitly for leading zeros. int validates digit separators.
-        try:
-            return int(text, 10 if kind == "dec" else 0), at + 1
-        except ValueError:
-            raise asm._error(item.line, f"invalid integer literal {text!r}") from None
-    if kind == "char":
-        return ord(_unescape(text[1:-1])), at + 1
+# Layout reuses short expressions, but names and locations can vary every pass.
+_cached_lex = lru_cache(maxsize=512)(_lex)
+
+
+def _tokenize(text: str, asm: Assembler, line: int) -> tuple[Token, ...]:
+    try:
+        return _cached_lex(text) if len(text) <= 256 else _lex(text)
+    except ValueError as error:
+        raise asm._error(line, str(error)) from None
+
+
+def _value(token: Token, asm: Assembler, item: AssemblyItem, here: int) -> int:
+    kind, text = token
     if kind == "name":
-        return asm.value_of(text, item, here), at + 1
-    if text == "(":
-        value, at = _expr(tokens, at + 1, asm, item, here)
-        if at >= len(tokens) or tokens[at][1] != ")":
-            raise asm._error(item.line, "unbalanced parenthesis")
-        return value, at + 1
-    if text == "-":
-        value, at = _atom(tokens, at + 1, asm, item, here)
-        return -value, at
-    if text == "~":
-        value, at = _atom(tokens, at + 1, asm, item, here)
-        return ~value, at
-    if text == "+":
-        return _atom(tokens, at + 1, asm, item, here)
-    raise asm._error(item.line, f"cannot read {text!r} here")
+        return asm.value_of(text, item, here)
+    if kind == "char":
+        return ord(_unescape(text[1:-1]))
+    # Use decimal explicitly for leading zeros. int validates digit separators.
+    try:
+        return int(text, 10 if kind == "dec" else 0)
+    except ValueError:
+        raise asm._error(item.line, f"invalid integer literal {text!r}") from None
 
 
-def _expr(
-    tokens: list[Token],
-    at: int,
-    asm: Assembler,
-    item: AssemblyItem,
-    here: int,
-    min_precedence: int = 1,
-) -> tuple[int, int]:
-    left, at = _atom(tokens, at, asm, item, here)
+def _signed(plan: int) -> int:
+    magnitude = (plan - 16) >> 1
+    return -magnitude if plan & 1 else magnitude
+
+
+def _binary(op: int, left: int, right: int, asm: Assembler, line: int) -> int:
+    plan = _encoding.ExprBinary(
+        op, left < 0, abs(left), right < 0, abs(right), asm.strict, asm.section_limit is not None
+    )
+    if plan >= 16:
+        return _signed(plan)
+    if plan >= len(_BIT_OPS):
+        raise asm._error(line, _ARITHMETIC_ERRORS[plan - len(_BIT_OPS)])
+    try:
+        return _BIT_OPS[plan](left, right)
+    except (ValueError, ArithmeticError) as error:
+        if asm.strict:
+            raise asm._error(line, f"invalid constant expression: {error}") from None
+        return 0
+
+
+def _expression(text: str, asm: Assembler, item: AssemblyItem, here: int) -> int:
+    tokens = _tokenize(text, asm, item.line)
     bounded = asm.section_limit is not None
-    if bounded and left.bit_length() > _BOUNDED_EXPRESSION_BITS:
-        raise asm._error(item.line, "constant exceeds the bounded expression width")
-    while at < len(tokens):
-        operator_text = tokens[at][1]
-        operation = _BINARY_OPERATORS.get(operator_text)
-        if operation is None or operation[0] < min_precedence:
-            break
-        precedence, apply = operation
-        right, at = _expr(tokens, at + 1, asm, item, here, precedence + 1)
-        if bounded and operator_text == "<<" and right > _BOUNDED_EXPRESSION_BITS:
-            raise asm._error(item.line, "left shift exceeds the bounded expression width")
-        try:
-            left = apply(left, right)
-        except (ValueError, ArithmeticError) as error:
-            if asm.strict:
-                raise asm._error(item.line, f"invalid constant expression: {error}") from None
-            # Layout may provisionally read zero for a forward label.
-            left = 0
-        if bounded and left.bit_length() > _BOUNDED_EXPRESSION_BITS:
-            raise asm._error(item.line, "constant exceeds the bounded expression width")
-    return left, at
+    limit = sys.getrecursionlimit()
+    # The common single-leaf case needs neither stack.
+    if len(tokens) == 1 and tokens[0][0] != "op":
+        value = _value(tokens[0], asm, item, here)
+        if bounded and _encoding.ExprStep(False, 0, 0, 1, limit, value.bit_length()):
+            raise asm._error(item.line, _PARSE_ERRORS[-1])
+        return value
+    operators = [0]
+    values: list[int] = []
+    needed = True
+    groups = at = 0
+    while True:
+        kind, spelling = tokens[at] if at < len(tokens) else ("op", "")
+        token = _EXPR_CODES[spelling] if kind == "op" else 4
+        top = operators[-1]
+        bits = values[-1].bit_length() if bounded and not needed else 0
+        action = _encoding.ExprStep(needed, top, token, len(operators) + groups, limit, bits)
+        if action == 0:
+            return values[0]
+        if action >= 16:
+            operators.append(action - 16)
+            groups += action == 17
+            needed = True
+        elif action == 1:
+            values.append(_value(tokens[at], asm, item, here))
+            needed = False
+        elif action == 2:
+            operators.pop()
+            groups -= 1
+        elif action == 3:
+            value = values[-1]
+            values[-1] = _signed(_encoding.ExprUnary(operators.pop(), value < 0, abs(value)))
+            continue
+        elif action == 4:
+            right = values.pop()
+            values[-1] = _binary(operators.pop(), values[-1], right, asm, item.line)
+            continue
+        else:
+            message = _PARSE_ERRORS[action - 5].format(spelling if action == 6 else text)
+            raise asm._error(item.line, message)
+        at += 1
 
 
 # An ordinary run clears at most one pending escape and otherwise leaves

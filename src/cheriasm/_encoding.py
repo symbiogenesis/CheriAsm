@@ -6,6 +6,7 @@
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
 # layout.hf sha256 dbc20c1486edad7e8aca2ba0be16419b228d3e2761a41329d04e1350f87de8d7
 # scanner.hf sha256 7fba807e08516d913066b3c875472c863930be5dc35c429127a4f3826c691928
+# expression.hf sha256 e2b0a6e8411ae327eacb9a0b66c2ec466567029ea3eb7a9800db4e58b045592d
 # fmt: off
 
 
@@ -443,3 +444,139 @@ def ScanEnd(state: int) -> int:
             return 6
         else:
             return 5
+
+
+def Priority(token: int) -> int:
+    if (token < 5):
+        return 0
+    else:
+        if (token <= 7):
+            return max(0, token - 4)
+        else:
+            if (token < 12):
+                return (token // 2)
+            else:
+                return 6
+
+
+def Prefix(token: int) -> int:
+    if (token == 4):
+        return 1
+    else:
+        if (token == 1):
+            return 17
+        else:
+            if (token == 3):
+                return 20
+            else:
+                if ((token == 10) or (token == 11)):
+                    return (16 + max(0, token - 8))
+                else:
+                    if (token == 0):
+                        return 5
+                    else:
+                        return 6
+
+
+def Infix(top: int, token: int) -> int:
+    incoming = Priority(token)
+    if ((top >= 5) and (Priority(top) >= incoming)):
+        return 4
+    else:
+        if (incoming != 0):
+            return (token + 16)
+        else:
+            if (top == 1):
+                if (token == 2):
+                    return 2
+                else:
+                    return 7
+            else:
+                if (token == 0):
+                    return 0
+                else:
+                    return 8
+
+
+def ExprStep(needed: bool, top: int, token: int, depth: int, limit: int, checkedBits: int) -> int:
+    if needed:
+        if (depth >= limit):
+            return 9
+        else:
+            return Prefix(token)
+    else:
+        if ((top >= 2) and (top <= 4)):
+            return 3
+        else:
+            if (checkedBits > 128):
+                return 10
+            else:
+                return Infix(top, token)
+
+
+def SignedValue(negative: bool, magnitude: int) -> int:
+    if (negative and (magnitude != 0)):
+        return (17 + (2 * magnitude))
+    else:
+        return (16 + (2 * magnitude))
+
+
+def Sum(firstNegative: bool, first: int, secondNegative: bool, second: int) -> int:
+    if (firstNegative == secondNegative):
+        return SignedValue(firstNegative, (first + second))
+    else:
+        if (first >= second):
+            return SignedValue(firstNegative, max(0, first - second))
+        else:
+            return SignedValue(secondNegative, max(0, second - first))
+
+
+def ExprUnary(op: int, negative: bool, magnitude: int) -> int:
+    if (op == 4):
+        return Sum((not negative), magnitude, True, 1)
+    else:
+        return SignedValue((negative != (op == 3)), magnitude)
+
+
+def Fault(strict: bool, diagnostic: int) -> int:
+    if strict:
+        return diagnostic
+    else:
+        return SignedValue(False, 0)
+
+
+def Divide(quotient: bool, unlike: bool, first: int, negative: bool, second: int, strict: bool) -> int:
+    if (second == 0):
+        return Fault(strict, 5)
+    else:
+        remainder = (first % second)
+        if quotient:
+            if (unlike and (remainder != 0)):
+                return SignedValue(True, ((first // second) + 1))
+            else:
+                return SignedValue(unlike, (first // second))
+        else:
+            if (unlike and (remainder != 0)):
+                return SignedValue(negative, max(0, second - remainder))
+            else:
+                return SignedValue(negative, remainder)
+
+
+def ExprBinary(token: int, firstNegative: bool, first: int, secondNegative: bool, second: int, strict: bool, bounded: bool) -> int:
+    if (token < 10):
+        if (((token == 8) or (token == 9)) and secondNegative):
+            return Fault(strict, 6)
+        else:
+            if (((token == 8) and bounded) and (second > 128)):
+                return 7
+            else:
+                return max(0, token - 5)
+    else:
+        if ((token == 10) or (token == 11)):
+            return Sum(firstNegative, first, (secondNegative != (token == 11)), second)
+        else:
+            unlike = (firstNegative != secondNegative)
+            if (token == 12):
+                return SignedValue(unlike, (first * second))
+            else:
+                return Divide((token == 13), unlike, first, secondNegative, second, strict)

@@ -10,7 +10,15 @@ from types import ModuleType
 
 SCRIPTS = Path(__file__).resolve().parent
 TARGET = SCRIPTS.parent / "src/cheriasm/_encoding.py"
-SOURCES = ("encoding.hf", "immediate.hf", "elf.hf", "pseudo.hf", "layout.hf", "scanner.hf")
+SOURCES = (
+    "encoding.hf",
+    "immediate.hf",
+    "elf.hf",
+    "pseudo.hf",
+    "layout.hf",
+    "scanner.hf",
+    "expression.hf",
+)
 
 
 def toolchain(root: Path) -> ModuleType:

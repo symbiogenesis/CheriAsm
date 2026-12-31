@@ -294,6 +294,54 @@ done: ret
         with self.assertRaisesRegex(dialect.AsmError, r"huge\.s:2: section exceeds the host"):
             asm.Assembler(f".byte 0\n.space {sys.maxsize}", "huge.s", isa=self.isa).assemble()
 
+    def test_signed_expressions_and_precedence(self) -> None:
+        text = (
+            ".data\n.dword -13/5, -13%5, 13/-5, 13%-5, -13/-5, -13%-5\n"
+            ".dword 21/3%4, 8-3+4, 2<<3+1, 2+3*4, 1|3^3&1, ~-2, -~2, 10-(-4-2)"
+        )
+        unit = asm.Assembler(text, isa=self.isa, section_limit=112)
+        sections, _, _ = unit.assemble()
+        self.assertEqual(
+            struct.unpack("<14q", sections[1].data),
+            (-3, 2, -3, -2, 2, -3, 3, 9, 32, 14, 3, 1, 3, 16),
+        )
+
+    def test_expression_cache_does_not_capture_resolved_values(self) -> None:
+        text = ".data\n.set n, 1\n.byte n+., n+.\n.set n, 8\n.byte n+., n+."
+        for base in (0, 10):
+            unit = asm.Assembler(text, isa=self.isa, data_base=base)
+            sections, _, _ = unit.assemble()
+            self.assertEqual(sections[1].data, bytes(base + n for n in (1, 2, 10, 11)))
+
+    def test_expression_fault_order_and_forward_values(self) -> None:
+        unit = asm.Assembler(
+            ".equ quotient, 8 / divisor\n.data\n.byte quotient\ndivisor:",
+            isa=self.isa,
+            data_base=1,
+        )
+        sections, _, _ = unit.assemble()
+        self.assertEqual(sections[1].data, b"\x04")
+        for expr, message in (
+            ("1 / 0 unknown", "invalid constant expression: division by zero"),
+            ("1 / 0 ?", "cannot read '?'"),
+            ("1 << -2", "invalid constant expression: negative shift count"),
+            ("1 << 129", "left shift exceeds the bounded expression width"),
+            ("1 << 128 >> 128", "constant exceeds the bounded expression width"),
+            ("~(1 << 128)", "constant exceeds the bounded expression width"),
+        ):
+            with self.subTest(expr=expr), self.assertRaises(dialect.AsmError) as failed:
+                asm.Assembler(".word " + expr, isa=self.isa, section_limit=4).assemble()
+            self.assertEqual(failed.exception.detail, message)
+
+    def test_expression_depth_counts_pending_operators(self) -> None:
+        expression = "2" + " + 1" * 3000
+        unit = asm.Assembler(".word " + expression, isa=self.isa, section_limit=4)
+        self.assertEqual(unit.assemble()[0][0].data, struct.pack("<I", 3002))
+        for prefix in ("-" * sys.getrecursionlimit(), "(" * (sys.getrecursionlimit() // 2)):
+            nested = prefix + "1" + ")" * prefix.count("(")
+            with self.assertRaisesRegex(dialect.AsmError, "nested too deeply"):
+                asm.Assembler(".word " + nested, isa=self.isa).assemble()
+
     def test_resource_bounds(self) -> None:
         sections, _, _ = asm.Assembler(
             "nop\n.data\n.space 4", isa=self.isa, section_limit=4
