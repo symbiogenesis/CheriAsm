@@ -1019,13 +1019,16 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         **{name: hf.EXAMPLES / name for name in ELF_DIGESTS},
         **{
             path.name: path
-            for path in (Path(m.__file__) for m in (cli, _encoding, _json, asm, dialect, image))
+            for path in (Path(m.__file__) for m in (cli, _json, asm, dialect, image))
         },
+        **{name: generate.PACKAGE / name for name in generate.OUTPUTS},
         **{
             f"toolchain/{name}": root / "tools/toolchain" / name
             for name in (
                 "__init__.py",
+                "parser.py",
                 "pure_host.py",
+                "surface_host.py",
                 "sync_lowering.py",
                 "hosted.py",
                 "runtime_primitives.py",
@@ -1059,7 +1062,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     data = {name: path.read_bytes() for name, path in paths.items()}
     revision = hf._checked_revision(root, data["holdfast-revision"])
     tables = {name: _load(name, data[name]) for name in consumers}
-    generate.check(root, data, data["_encoding.py"])
+    generate.check(root, data)
     first = tables["FreeHold"]
     pure, gallina = hf._prepare_pure(
         first, root, data["encoding.hf"], immediate=data["immediate.hf"]

@@ -1,0 +1,735 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted for CheriAsm from HoldFast and FreeHold.
+module Assembler;
+import Host;
+
+// A line can define several labels before its instruction or directive.
+public Unit ParseLine(Host.Assembler unit, Text raw, Int line)
+{
+    let scan = unit.isa._scanner;
+    var text = Host.without_comment(raw, scan: scan).strip();
+    while (len(text) != 0)
+    {
+        let label = Host.LABEL_RE.prefixmatch(text);
+        if (label == None) { break; }
+        if (label[1] == ".")
+        {
+            Fail(unit, line, "cannot redefine the location counter");
+        }
+        unit.items.append(Host.AssemblyItem("label", line, unit.section, text: label[1]));
+        text = text[Host._slice(label.end(), None)].strip();
+    }
+    if (len(text) == 0) { return; }
+    let parts = text.split(maxsplit: 1);
+    let head = parts[0].lower();
+    let List<Text> args = if (len(parts) == 2) Host.split_operands(parts[1], scan: scan) else list();
+    if (head.startswith("."))
+    {
+        Directive(unit, line, head, args);
+    }
+    else
+    {
+        unit.items.append(Host.AssemblyItem("insn", line, unit.section, text: head, args: args));
+    }
+}
+
+private Host.Never Fail(Host.Assembler unit, Int line, Text reason)
+{
+    Host._fail(unit._error(line, reason));
+}
+
+// The pure directive planner returns a diagnostic, state change or item shape.
+private Unit Directive(Host.Assembler unit, Int line, Text name, List<Text> args)
+{
+    let tag = Host._DIRECTIVES.get(name, 0);
+    let first = if (len(args) > 0) args[0] else "";
+    let names = Host._encoding.NameCount(tag, len(args));
+    var valid = true;
+    foreach (let i in 0..names)
+    {
+        if (args[i] == "." || Host._SYMBOL.fullmatch(args[i]) == None)
+        {
+            valid = false;
+            break;
+        }
+    }
+    let section = first == ".text" || first == ".data";
+    let action = Host._encoding.Directive(tag, len(args), section, valid);
+    if (action < len(Host._DIRECTIVE_ERRORS))
+    {
+        Fail(unit, line, Host._DIRECTIVE_ERRORS[action].format(name, first));
+    }
+    if (action == 11 || action == 12)
+    {
+        unit.section = if (action == 11) name else first;
+        return;
+    }
+    if (action == 13) { unit.global_symbols.update(args); return; }
+    if (action == 14) { return; }
+    let items = unit.items;
+    if (action == 15)
+    {
+        unit.constant_lines.setdefault(first, list()).append(line);
+        items.append(Host.AssemblyItem("equ", line, unit.section, text: first, args: args[Host._slice(1, None)]));
+        return;
+    }
+    if (action == 16 || action == 17)
+    {
+        // Terminate each argument separately, including empty strings.
+        let blob = bytearray();
+        foreach (let arg in args)
+        {
+            blob.extend(Host._string(arg, line, unit));
+            if (action == 17) { blob.append(0); }
+        }
+        items.append(Host.AssemblyItem("data", line, unit.section, text: name,
+                                       payload: bytes(blob), size: len(blob)));
+        return;
+    }
+    if (action == 18)
+    {
+        items.append(Host.AssemblyItem("space", line, unit.section, args: args));
+        return;
+    }
+    if (action == 19)
+    {
+        items.append(Host.AssemblyItem("align", line, unit.section, text: name, args: args));
+        return;
+    }
+    let size = (action - 20) * len(args);
+    items.append(Host.AssemblyItem("data", line, unit.section, text: name, args: args, size: size));
+}
+
+private Map<Int, Host.AssemblyItem> Definitions(Host.Assembler unit)
+{
+    let Map<Text, Host.AssemblyItem> definitions = dict();
+    let Map<Int, Host.AssemblyItem> assignments = dict();
+    foreach (let item in unit.items)
+    {
+        if (item.kind != "label" && item.kind != "equ") { continue; }
+        let first = definitions.get(item.text);
+        let action = Host._encoding.Definition(
+            Host.operator.contains(unit.externals, item.text), item.kind == "label",
+            first != None, first != None && first.kind == "label");
+        if (action == 0)
+        {
+            Fail(unit, item.line, item.text + " is imported from another unit and cannot be defined here");
+        }
+        if (action == 1 && first != None)
+        {
+            Fail(unit, item.line, "duplicate symbol {} (first defined on line {})".format(item.text, first.line));
+        }
+        definitions[item.text] = item;
+        if (action == 3) { assignments[item.line] = item; }
+    }
+    return assignments;
+}
+
+private Unit EvaluateConstants(Host.Assembler unit, List<Host.AssemblyItem> constants)
+{
+    foreach (let item in constants)
+    {
+        unit.constant_values[item.line] = Expression(item.args[0], unit, item, item.address);
+    }
+}
+
+private List<Int> Addresses(List<Host.AssemblyItem> constants)
+{
+    let List<Int> addresses = list();
+    foreach (let item in constants) { addresses.append(item.address); }
+    return addresses;
+}
+
+// Resolve label-dependent widths, then check all expressions in strict mode.
+// Publish sites and assignments only after the final instruction has encoded.
+public Host.AssemblyResult Assemble(Host.Assembler unit, bool recordSites)
+{
+    unit.sites = list();
+    unit.constants = dict();
+    let assignments = Definitions(unit);
+    let constants = unit._ordered_constants(assignments);
+    unit.strict = false;
+    var iteration = 1;
+    while (iteration != 0)
+    {
+        let labels = unit.symbols.copy();
+        let addresses = Addresses(constants);
+        EvaluateConstants(unit, constants);
+        Layout(unit, iteration == 1);
+        iteration = Host._encoding.NextPass(iteration, labels == unit.symbols, addresses == Addresses(constants));
+        if (iteration == 9)
+        {
+            Host._fail(Host.AsmError("layout did not settle in eight rounds", source: unit.name));
+        }
+    }
+
+    unit.strict = true;
+    EvaluateConstants(unit, constants);
+    let ends = Layout(unit, false);
+    let text = Host.image.Section(".text", unit.text_base, bytearray(ends[".text"] - unit.text_base), executable: true);
+    let data = Host.image.Section(".data", unit.data_base, bytearray(ends[".data"] - unit.data_base), writable: true);
+    let Maybe<List<Host.Site>> sites = if (recordSites) list() else None;
+    foreach (let item in unit.items)
+    {
+        if (item.kind == "insn" || item.kind == "align" || item.kind == "data")
+        {
+            Emit(unit, item, if (item.section == ".text") text else data, sites);
+        }
+    }
+    if (sites != None) { unit.sites = sites; }
+    foreach (let name in unit.externals) { unit.constants[name] = (unit.externals[name], ""); }
+    // Publish in source order so the last assignment wins, regardless of dependencies.
+    foreach (let item in assignments.values())
+    {
+        unit.constants[item.text] = (unit.constant_values[item.line], item.section);
+    }
+    let Map<Text, type (Text, Int)> symbols = dict();
+    foreach (let name in unit.symbols)
+    {
+        symbols[name] = (unit.symbol_section[name], unit.symbols[name]);
+    }
+    return (list((text, data)), symbols, unit.symbols.get("_start", unit.text_base));
+}
+
+public Map<Text, Int> Layout(Host.Assembler unit, bool first)
+{
+    let Map<Text, Int> bases = dict();
+    bases[".text"] = unit.text_base;
+    bases[".data"] = unit.data_base;
+    let cursor = bases.copy();
+    let budget = if (unit.section_limit == None) 0 else unit.section_limit;
+    let bits = budget.bit_length();
+    foreach (let item in unit.items)
+    {
+        let here = cursor[item.section];
+        item.address = here;
+        if (item.kind == "label")
+        {
+            unit.symbols[item.text] = here;
+            unit.symbol_section[item.text] = item.section;
+        }
+        // Only pseudo-instructions can change width as labels move.
+        if (item.kind == "insn" && (first || Host.operator.contains(Host.PSEUDO_INSTRUCTIONS, item.text)))
+        {
+            item.size = Host._WORD.size * len(Expand(unit, item, here));
+        }
+        if (item.kind == "space") { item.size = Expression(item.args[0], unit, item, here); }
+        let base = bases[item.section];
+        var result = 0;
+        if (item.kind == "align")
+        {
+            let boundary = Expression(item.args[0], unit, item, here);
+            result = Host._encoding.PlaceAligned(base, here, item.text != ".balign", boundary < 0,
+                                                 abs(boundary), budget, bits, Host._MAX_SIZE);
+        }
+        else
+        {
+            result = Host._encoding.Place(base, here, item.size < 0, abs(item.size), budget, Host._MAX_SIZE);
+        }
+        if (result < len(Host._PLACEMENT_ERRORS)) { Fail(unit, item.line, Host._PLACEMENT_ERRORS[result]); }
+        let end = result - len(Host._PLACEMENT_ERRORS);
+        item.size = end - here;
+        cursor[item.section] = end;
+    }
+    return cursor;
+}
+
+private Unit Record(Host.Assembler unit, List<Host.Site> sites, Host.AssemblyItem item,
+                    Int address, Text opcode, Int word)
+{
+    let key = "{}#{:05d}".format(unit._stem, len(sites));
+    sites.append(Host.Site(key, address, opcode, word, item.line, item.section));
+}
+
+private Unit Emit(Host.Assembler unit, Host.AssemblyItem item, Host.image.Section section,
+                  Maybe<List<Host.Site>> sites)
+{
+    let data = section.data;
+    var offset = item.address - section.addr;
+    if (item.kind == "align")
+    {
+        let words = Host._encoding.PaddingWords(section.executable, item.address, item.size) - 1;
+        if (words < 0) { Fail(unit, item.line, "executable alignment needs whole 32-bit instructions"); }
+        if (words == 0) { return; }
+        let word = unit._encode_word(item, "addi", list((0, 0, 0)), item.address);
+        if (sites != None)
+        {
+            foreach (let address in range(item.address, item.address + item.size, Host._WORD.size))
+            {
+                Record(unit, sites, item, address, "addi", word);
+            }
+        }
+        memoryview(data)[Host._slice(offset, offset + item.size)] = Host._WORD.pack(word) * words;
+        return;
+    }
+    if (item.kind == "data")
+    {
+        if (item.payload != None)
+        {
+            data[Host._slice(offset, offset + item.size)] = item.payload;
+            return;
+        }
+        let width = item.size / len(item.args);
+        let span = Host._encoding.DataSpan(width);
+        let pack = Host._DATA_PACKERS[width];
+        foreach (let arg in item.args)
+        {
+            let value = Expression(arg, unit, item, section.addr + offset);
+            pack(data, offset, Host._encoding.DataBits(span, value < 0, abs(value)));
+            offset += width;
+        }
+        return;
+    }
+    var pc = item.address;
+    let instructions = Expand(unit, item, pc);
+    if (Host._WORD.size * len(instructions) != item.size)
+    {
+        Fail(unit, item.line, item.text + " changed size after layout");
+    }
+    foreach (let instruction in instructions)
+    {
+        let (name, args) = instruction;
+        let word = unit._encode_word(item, name, args, pc);
+        Host._WORD.pack_into(data, pc - section.addr, word);
+        if (sites != None) { Record(unit, sites, item, pc, name, word); }
+        pc += Host._WORD.size;
+    }
+}
+
+// Match the signature before expanding composite operands to field values.
+public List<Host.Instr> Expand(Host.Assembler unit, Host.AssemblyItem item, Int pc)
+{
+    let name = item.text;
+    let pseudo = Host.PSEUDO_INSTRUCTIONS.get(name);
+    if (pseudo != None) { return pseudo(unit, item, pc); }
+    if (!Host.operator.contains(unit.isa.table, name)) { Fail(unit, item.line, "no instruction " + name); }
+    return Host._single((name, Operands(unit, name, item, pc)));
+}
+
+public List<Int> Operands(Host.Assembler unit, Text name, Host.AssemblyItem item, Int pc)
+{
+    let wanted = unit.isa.signature(name);
+    let given = item.args;
+    let arity = Host._encoding.OperandArity(len(wanted), len(given), len(wanted) > 0 && wanted[-1] == "vm");
+    if (arity == 0)
+    {
+        Fail(unit, item.line, Host.dialect._operand_count(name, len(wanted), len(given)));
+    }
+    let List<Int> result = list();
+    foreach (let i in 0..len(wanted))
+    {
+        let text = if (i < len(given)) given[i].strip() else "";
+        let spec = wanted[i];
+        if (spec == "index")
+        {
+            let index = Host._INDEX.fullmatch(text);
+            if (index == None)
+            {
+                Fail(unit, item.line, "{} takes cs1[rs2 << scale], given {!r}".format(item.text, text));
+            }
+            result.append(Register(unit, index[1], item));
+            result.append(Register(unit, index[2], item));
+            let scale = index.group(3);
+            result.append(if (scale == None) 0 else Expression(scale, unit, item, pc));
+        }
+        else if (spec == "mem" || spec == "mem0")
+        {
+            let memory = Host._MEMORY.fullmatch(text);
+            let offset = if (memory == None) "" else memory[1].strip();
+            // Diagnose an invalid base before rejecting a forbidden offset.
+            let base = Register(unit, if (memory == None) text else memory[2], item);
+            let mode = Host._encoding.MemoryOperand(spec == "mem0", len(offset) > 0);
+            if (mode == 0) { Fail(unit, item.line, item.text + " takes no displacement"); }
+            if (mode != 1) { result.append(if (mode == 3) Expression(offset, unit, item, pc) else 0); }
+            result.append(base);
+        }
+        else
+        {
+            let value = Scalar(unit, spec, text, item, pc);
+            if (value != None) { result.append(value); }
+        }
+    }
+    return result;
+}
+
+// The explicit v0 operand has no encoding slot.
+private Maybe<Int> Scalar(Host.Assembler unit, Text spec, Text text, Host.AssemblyItem item, Int pc)
+{
+    let bank = Host._BANKS.get(spec);
+    let number = if (bank == None) None else bank.get(text.strip().lower());
+    let spelling = if (spec == "vm" || spec == "v0") Host._SPELLINGS.get(text.lower(), 3) else 3;
+    let action = Host._encoding.ScalarOperand(Host.dialect._TAGS.get(spec, 0), spelling, number != None);
+    if (action == 1 && number != None) { return number; }
+    if (action == 2) { return Expression(text, unit, item, pc); }
+    if (action == 3 || action == 4) { return action - 3; }
+    if (action == 5) { return None; }
+    if (action == 6) { Fail(unit, item.line, "no {} {}".format(Host.dialect.KINDS[spec], text)); }
+    if (action == 7) { Fail(unit, item.line, "the vector mask is spelled v0.t, given {!r}".format(text)); }
+    if (action == 8)
+    {
+        Fail(unit, item.line, "{} takes the mask register spelled v0, given {!r}".format(item.text, text));
+    }
+    Host._invalid("no operand kind " + spec);
+}
+
+private Int Register(Host.Assembler unit, Text text, Host.AssemblyItem item)
+{
+    let number = Scalar(unit, "reg", text, item, item.address);
+    if (number == None) { Host._invalid("missing register slot"); }
+    return number;
+}
+
+// Resolve names against the use site on each pass, including .set reassignments.
+public Int ValueOf(Host.Assembler unit, Text name, Host.AssemblyItem item, Int here)
+{
+    let source = Host._encoding.SymbolSource(
+        name == ".", Host.operator.contains(unit.symbols, name), Host.operator.contains(unit.externals, name),
+        Host.operator.contains(unit.constant_lines, name), unit.strict);
+    if (source == 1) { return here; }
+    if (source == 2) { return unit.symbols[name]; }
+    if (source == 3) { return unit.externals[name]; }
+    if (source == 4) { return unit.constant_values[unit._constant_line(name, item.line)]; }
+    if (source == 5) { Fail(unit, item.line, "no symbol " + name); }
+    return 0;
+}
+
+// Follow the checked lexer table until the first failed transition.
+// Save the last accepting prefix so 0x without hex digits starts with decimal 0.
+public Host.Tokens Lex(Text text)
+{
+    let codes = Host._lex_codes(text);
+    let List<Host.Token> tokens = list();
+    var start = 0;
+    while (start < len(codes))
+    {
+        var current = 0;
+        var end = start;
+        var tag = 0;
+        foreach (let i in start..len(codes))
+        {
+            current = Host._LEX_ROWS[current][codes[i] + 1];
+            if (current == 0) { break; }
+            let accepted = Host._LEX_ROWS[current][0];
+            if (accepted != 0) { tag = accepted; end = i + 1; }
+        }
+        if (tag == 0) { Host._invalid("cannot read {!r}".format(text[Host._slice(start, None)])); }
+        if (tag != 7) { tokens.append((Host._TOKEN_NAMES[tag], text[Host._slice(start, end)])); }
+        start = end;
+    }
+    return tuple(tokens);
+}
+
+private Int Atom(Host.Token token, Host.Assembler unit, Host.AssemblyItem item, Int here)
+{
+    let (kind, text) = token;
+    if (kind == "name") { return unit.value_of(text, item, here); }
+    if (kind == "char")
+    {
+        return if (len(text) == 4) Host._encoding.Unescape(ord(text[2])) else ord(text[1]);
+    }
+    return Host._integer(text, if (kind == "dec") 10 else 0, unit, item.line);
+}
+
+private Int Binary(Int frame, Int left, Int right, Host.Assembler unit, Int line)
+{
+    let plan = Host._encoding.ExprBinary(frame, left < 0, abs(left), right < 0, abs(right),
+                                         unit.strict, unit.section_limit != None);
+    if (plan >= 16) { return Host.dialect._signed(plan); }
+    if (plan >= len(Host._BIT_OPS))
+    {
+        Fail(unit, line, Host._ARITHMETIC_ERRORS[plan - len(Host._BIT_OPS)]);
+    }
+    return Host._bits(plan, left, right, unit, line);
+}
+
+// Use explicit stacks. Each step consumes a token, reduces a frame, or stops.
+public Int Expression(Text text, Host.Assembler unit, Host.AssemblyItem item, Int here)
+{
+    let tokens = Host._tokenize(text, unit, item.line);
+    let bounded = unit.section_limit != None;
+    let limit = Host.sys.getrecursionlimit();
+    if (len(tokens) == 1 && tokens[0][0] != "op")
+    {
+        let value = Atom(tokens[0], unit, item, here);
+        if (bounded && Host._encoding.ExprStep(false, 0, 0, limit, value.bit_length()) != 0)
+        {
+            Fail(unit, item.line, Host._PARSE_ERRORS[-1]);
+        }
+        return value;
+    }
+    let operators = Host._single(0);
+    let List<Int> values = list();
+    var needed = true;
+    var at = 0;
+    while (true)
+    {
+        let (kind, spelling) = if (at < len(tokens)) tokens[at] else ("op", "\0");
+        let token = if (kind == "op") Host._EXPR_CODES[ord(spelling[0])] else 4;
+        let bits = if (bounded && !needed) values[-1].bit_length() else 0;
+        let action = Host._encoding.ExprStep(needed, operators[-1], token, limit, bits);
+        if (action == 0) { return values[0]; }
+        if (action >= 16)
+        {
+            operators.append(action);
+            needed = true;
+        }
+        else if (action == 1)
+        {
+            values.append(Atom(tokens[at], unit, item, here));
+            needed = false;
+        }
+        else if (action == 2) { operators.pop(); }
+        else if (action == 3)
+        {
+            let value = values[-1];
+            values[-1] = Host.dialect._signed(Host._encoding.ExprUnary(operators.pop(), value < 0, abs(value)));
+            continue;
+        }
+        else if (action == 4)
+        {
+            let right = values.pop();
+            values[-1] = Binary(operators.pop(), values[-1], right, unit, item.line);
+            continue;
+        }
+        else
+        {
+            let message = Host._PARSE_ERRORS[action - 5].format(if (action == 6) spelling else text);
+            Fail(unit, item.line, message);
+        }
+        at += 1;
+    }
+}
+
+// One ordinary run clears at most one escape and otherwise preserves state.
+public List<Text> Groups(Text text, bool comments)
+{
+    let List<Text> fields = list();
+    var current = 0;
+    var start = 0;
+    foreach (let event in Host._EVENTS.finditer(text))
+    {
+        let at = event.start();
+        current = Host._encoding.ScanStep(current, ord(text[at]), comments, text.startswith(Host._SLASH, at + 1));
+        if (current == 5)
+        {
+            fields.append(text[Host._slice(start, at)]);
+            if (comments) { return fields; }
+            current = 0;
+            start = at + 1;
+        }
+        else if (current == 6) { Host._invalid(Host._SCAN_ERRORS[current]); }
+    }
+    let status = Host._encoding.ScanEnd(current);
+    if (status != 5) { Host._invalid(Host._SCAN_ERRORS[status]); }
+    fields.append(text[Host._slice(start, None)]);
+    return fields;
+}
+
+
+// Decode at most eight 23-bit instructions, least significant record first.
+public List<Host.Instr> Instructions(Int rd, Int plan)
+{
+    if (plan <= 0 || plan.bit_length() > 8 * 23) { Host._invalid("invalid HoldFast instruction plan"); }
+    let List<Host.Instr> result = list();
+    var remaining = plan;
+    while (remaining != 0)
+    {
+        let (rest, fields) = divmod(remaining, 8_388_608);
+        let (biased, tag) = divmod(fields, 8);
+        if (tag == 0) { Host._invalid("invalid HoldFast instruction tag"); }
+        let (opcode, mode) = Host._IMMEDIATE_FORMS[tag];
+        let args = Host._single(rd);
+        if (mode != 0) { args.append(if (mode == 1) 0 else rd); }
+        args.append(biased - 524_288);
+        result.append((Host._FORMS[opcode], args));
+        remaining = rest;
+    }
+    return result;
+}
+
+public List<Host.Instr> LoadImmediate(Host.Assembler unit, Host.AssemblyItem item, Int pc)
+{
+    if (len(item.args) != 2) { Fail(unit, item.line, "li takes a register and a value"); }
+    let rd = Register(unit, item.args[0], item);
+    let value = Expression(item.args[1], unit, item, pc);
+    let bits = Host._encoding.DataBits(Host._U64, value < 0, abs(value));
+    return Instructions(rd, unit.isa._load_plan(bits));
+}
+
+public List<Host.Instr> LoadAddress(Host.Assembler unit, Host.AssemblyItem item, Int pc)
+{
+    if (len(item.args) != 2) { Fail(unit, item.line, "la takes a register and a symbol"); }
+    let rd = Register(unit, item.args[0], item);
+    let target = Expression(item.args[1], unit, item, pc);
+    let plan = unit.isa._address_plan(Host.dialect._displacement(target, pc), unit.strict);
+    if (plan == 0) { Fail(unit, item.line, "la target outside PC-relative range"); }
+    return Instructions(rd, plan);
+}
+
+// Resolve operands in output order to preserve diagnostic order for aliases
+// such as bgt that reverse their arguments.
+public Host.Template DecodeTemplate(Int plan)
+{
+    let count = Host._encoding.TemplateArity(plan);
+    if (count > 3) { Host._invalid("invalid HoldFast pseudoinstruction"); }
+    let (opcode, fields) = divmod(plan, 4096);
+    let List<type (Int, Int)> selectors = list();
+    foreach (let unit in (256, 16, 1))
+    {
+        let field = fields / unit % 16;
+        if (field != 0) { selectors.append(divmod(field, 4)); }
+    }
+    return (Host._OPCODES[opcode], count, tuple(selectors));
+}
+
+public List<Host.Instr> Fixed(Host.Template template, Host.Assembler unit, Host.AssemblyItem item, Int pc)
+{
+    let (name, count, selectors) = template;
+    if (len(item.args) != count)
+    {
+        Fail(unit, item.line, Host.dialect._operand_count(item.text, count, len(item.args)));
+    }
+    let List<Int> operands = list();
+    foreach (let selector in selectors)
+    {
+        let (position, kind) = selector;
+        if (position == 0)
+        {
+            operands.append((0, 1, -1)[kind - 1]);
+        }
+        else
+        {
+            let spec = ("reg", "csr", "sym")[kind];
+            let value = Scalar(unit, spec, item.args[position - 1], item, pc);
+            if (value != None) { operands.append(value); }
+        }
+    }
+    return Host._single((name, operands));
+}
+
+private Int FenceSet(Host.Assembler unit, Host.AssemblyItem item, Text text)
+{
+    var mask = 0;
+    foreach (let ch in text.strip().lower())
+    {
+        mask = Host._encoding.FenceStep(mask, ord(ch));
+        if (mask == 16) { return Expression(text, unit, item, item.address); }
+    }
+    return Host._encoding.FenceDefault(mask);
+}
+
+public List<Host.Instr> Fence(Host.Assembler unit, Host.AssemblyItem item, Int pc)
+{
+    if (len(item.args) != 0 && len(item.args) != 2)
+    {
+        Fail(unit, item.line, "fence takes two ordering sets, or none");
+    }
+    let List<Int> operands = list();
+    foreach (let i in 0..2)
+    {
+        operands.append(FenceSet(unit, item, if (len(item.args) == 0) "" else item.args[i]));
+    }
+    return Host._single(("fence", operands));
+}
+
+
+private bool Unquoted(Text text)
+{
+    return text.find(Host._DOUBLE) < 0 && text.find(Host._SINGLE) < 0;
+}
+
+public Text WithoutComment(Text text, Maybe<Host.dialect.Scanner> scan)
+{
+    if (scan != None) { return Host._next(scan(text, true)); }
+    if (Unquoted(text)) { return text.partition(Host._HASH)[0].partition(Host._PAIRED_COMMENT)[0]; }
+    return Groups(text, true)[0];
+}
+
+public List<Text> SplitOperands(Text text, Maybe<Host.dialect.Scanner> scan)
+{
+    if (len(text.strip()) == 0) { return list(); }
+    var List<Text> fields = list();
+    if (scan != None) { fields = list(scan(text, false)); }
+    else if (Unquoted(text) && text.find(Host._OPEN) < 0 && text.find(Host._CLOSE) < 0)
+    {
+        fields = text.split(Host._COMMA);
+    }
+    else { fields = Groups(text, false); }
+    foreach (let i in 0..len(fields))
+    {
+        fields[i] = fields[i].strip();
+        if (len(fields[i]) == 0) { Host._invalid("missing operand"); }
+    }
+    return fields;
+}
+
+public Maybe<Text> Escape(Maybe<Text> scalar)
+{
+    let code = Host._encoding.LiteralEscape(scalar != None, if (scalar == None) 0 else ord(scalar));
+    return if (code == 0) None else chr(code - 1);
+}
+
+// Check all quotes and escapes before asking the host for UTF-8 bytes.
+public Bytes String(Text text, Int line, Host.Assembler unit)
+{
+    let decode = unit.isa._literal;
+    if (decode != None)
+    {
+        let decoded = decode(text);
+        if (decoded != None) { return decoded; }
+    }
+    else if (len(text) > 0 && Host._encoding.LiteralBounds(len(text), ord(text[0]), ord(text[-1])) != 0)
+    {
+        let List<Text> parts = list();
+        var start = 1;
+        foreach (let event in Host._LITERAL.finditer(text, 1, len(text) - 1))
+        {
+            let scalar = Host._literal_escape(event[1]);
+            if (scalar == None) { Fail(unit, line, "expected a quoted string, got {!r}".format(text)); }
+            parts.append(text[Host._slice(start, event.start())]);
+            parts.append(scalar);
+            start = event.end();
+        }
+        parts.append(text[Host._slice(start, -1)]);
+        return "".join(parts).encode();
+    }
+    Fail(unit, line, "expected a quoted string, got {!r}".format(text));
+}
+
+public Bytes LexCodes(Text text)
+{
+    if (text.isascii()) { return text.encode("ascii"); }
+    let codes = bytearray();
+    foreach (let ch in text)
+    {
+        codes.append(if (ch.isascii()) ord(ch) else if (ch.isdecimal()) 128 else if (ch.isspace()) 129 else 130);
+    }
+    return bytes(codes);
+}
+
+public Host.LexRows LexerTable()
+{
+    let List<Bytes> rows = list();
+    foreach (let index in 0..17)
+    {
+        let row = bytearray();
+        row.append(Host._encoding.LexAccept(index));
+        foreach (let code in 0..131) { row.append(Host._encoding.LexStep(index, code)); }
+        rows.append(bytes(row));
+    }
+    return tuple(rows);
+}
+
+public List<Int> Dependencies(Host.Assembler unit, Host.AssemblyItem item)
+{
+    let List<Int> lines = list();
+    foreach (let token in Host._tokenize(item.args[0], unit, item.line))
+    {
+        let (kind, name) = token;
+        if (kind == "name" && Host.operator.contains(unit.constant_lines, name))
+        {
+            lines.append(unit._constant_line(name, item.line));
+        }
+    }
+    return lines;
+}
