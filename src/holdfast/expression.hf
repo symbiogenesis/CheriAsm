@@ -117,7 +117,7 @@ public Nat Infix(Nat top, Nat token)
 
 // An entire prefix chain forms one atom. Test the width after reducing
 // the chain but before closing a parenthesis or reducing a binary pair.
-public Nat ExprStep(bool needed, Nat top, Nat token, Nat depth, Nat limit, Nat checkedBits)
+public Nat ExprAction(bool needed, Nat top, Nat token, Nat depth, Nat limit, Nat checkedBits)
 {
     if (needed)
     {
@@ -147,6 +147,21 @@ public Nat ExprStep(bool needed, Nat top, Nat token, Nat depth, Nat limit, Nat c
                 return Infix(top, token);
             }
         }
+    }
+}
+
+// A stack frame stores its operator in the low digit and the nesting
+// cost above it. The outer sentinel is zero. Popping restores the prior
+// cost, even for parentheses, which take two levels instead of one.
+public Nat ExprStep(bool needed, Nat frame, Nat token, Nat limit, Nat checkedBits)
+{
+    let cost = frame / 16;
+    let action = ExprAction(needed, frame % 16, token, cost + 1, limit, checkedBits);
+    if (action < 16) { return action; }
+    else
+    {
+        if (action == 17) { return 16 * (cost + 1) + action; }
+        else { return 16 * cost + action; }
     }
 }
 
@@ -186,8 +201,9 @@ public Nat Sum(bool firstNegative, Nat first, bool secondNegative, Nat second)
 }
 
 // Prefix complement is -x - 1 at every width, including zero.
-public Nat ExprUnary(Nat op, bool negative, Nat magnitude)
+public Nat ExprUnary(Nat frame, bool negative, Nat magnitude)
 {
+    let op = frame % 16;
     if (op == 4)
     {
         return Sum(!negative, magnitude, true, 1);
@@ -246,9 +262,10 @@ public Nat Divide(bool quotient, bool unlike, Nat first, bool negative, Nat seco
     }
 }
 
-public Nat ExprBinary(Nat token, bool firstNegative, Nat first, bool secondNegative, Nat second,
+public Nat ExprBinary(Nat frame, bool firstNegative, Nat first, bool secondNegative, Nat second,
                       bool strict, bool bounded)
 {
+    let token = frame % 16;
     if (token < 10)
     {
         if ((token == 8 || token == 9) && secondNegative)

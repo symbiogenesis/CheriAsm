@@ -9,8 +9,8 @@
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # directives.hf sha256 facf3c9bf07b261c528ddee918846be579d35c808691c90491ded794be20e50c
 # scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
-# lexer.hf sha256 95850a949e6046932943c1eb005bd5b51eacfb0dd81491c26e8ea1efae22222e
-# expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
+# lexer.hf sha256 9e0e3fbb3d1b933596b495ab9a19237bfc2268f7370795b7679b630c0afd5ecb
+# expression.hf sha256 b5775af0254e32ed997850474502e30b8065bf9b8f3c7100da4c0c64924ccde3
 # fmt: off
 
 
@@ -834,8 +834,15 @@ def Whitespace(code: int) -> bool:
     return ((((code >= 9) and (code <= 13)) or ((code >= 28) and (code <= 32))) or (code == 129))
 
 
-def Operator(code: int) -> bool:
-    return (((((((((((code == 45) or (code == 43)) or (code == 42)) or (code == 47)) or (code == 37)) or (code == 38)) or (code == 124)) or (code == 94)) or (code == 126)) or (code == 40)) or (code == 41))
+def TokenIf(code: int, spelling: int, token: int) -> int:
+    if (code == spelling):
+        return token
+    else:
+        return 0
+
+
+def Operator(code: int) -> int:
+    return ((((((((((((TokenIf(code, 40, 1) + TokenIf(code, 41, 2)) + TokenIf(code, 126, 3)) + TokenIf(code, 124, 5)) + TokenIf(code, 94, 6)) + TokenIf(code, 38, 7)) + TokenIf(code, 60, 8)) + TokenIf(code, 62, 9)) + TokenIf(code, 43, 10)) + TokenIf(code, 45, 11)) + TokenIf(code, 42, 12)) + TokenIf(code, 47, 13)) + TokenIf(code, 37, 14))
 
 
 def LexStart(code: int) -> int:
@@ -848,22 +855,20 @@ def LexStart(code: int) -> int:
             if NameHead(code):
                 return 5
             else:
-                if Operator(code):
-                    return 6
+                op = Operator(code)
+                if ((op == 8) or (op == 9)):
+                    return (op + 3)
                 else:
-                    if Whitespace(code):
-                        return 7
+                    if (op != 0):
+                        return 6
                     else:
-                        if (code == 60):
-                            return 11
+                        if Whitespace(code):
+                            return 7
                         else:
-                            if (code == 62):
-                                return 12
+                            if (code == 39):
+                                return 13
                             else:
-                                if (code == 39):
-                                    return 13
-                                else:
-                                    return 0
+                                return 0
 
 
 def LexNumber(state: int, code: int) -> int:
@@ -929,7 +934,7 @@ def LexStep(state: int, code: int) -> int:
                 if ((state == 7) and Whitespace(code)):
                     return 7
                 else:
-                    if (((state == 11) and (code == 60)) or ((state == 12) and (code == 62))):
+                    if (((state == 11) or (state == 12)) and (state == (Operator(code) + 3))):
                         return 6
                     else:
                         return LexQuote(state, code)
@@ -1000,7 +1005,7 @@ def Infix(top: int, token: int) -> int:
                     return 8
 
 
-def ExprStep(needed: bool, top: int, token: int, depth: int, limit: int, checkedBits: int) -> int:
+def ExprAction(needed: bool, top: int, token: int, depth: int, limit: int, checkedBits: int) -> int:
     if needed:
         if (depth >= limit):
             return 9
@@ -1014,6 +1019,18 @@ def ExprStep(needed: bool, top: int, token: int, depth: int, limit: int, checked
                 return 10
             else:
                 return Infix(top, token)
+
+
+def ExprStep(needed: bool, frame: int, token: int, limit: int, checkedBits: int) -> int:
+    cost = (frame // 16)
+    action = ExprAction(needed, (frame % 16), token, (cost + 1), limit, checkedBits)
+    if (action < 16):
+        return action
+    else:
+        if (action == 17):
+            return ((16 * (cost + 1)) + action)
+        else:
+            return ((16 * cost) + action)
 
 
 def SignedValue(negative: bool, magnitude: int) -> int:
@@ -1033,7 +1050,8 @@ def Sum(firstNegative: bool, first: int, secondNegative: bool, second: int) -> i
             return SignedValue(secondNegative, max(0, second - first))
 
 
-def ExprUnary(op: int, negative: bool, magnitude: int) -> int:
+def ExprUnary(frame: int, negative: bool, magnitude: int) -> int:
+    op = (frame % 16)
     if (op == 4):
         return Sum((not negative), magnitude, True, 1)
     else:
@@ -1064,7 +1082,8 @@ def Divide(quotient: bool, unlike: bool, first: int, negative: bool, second: int
                 return SignedValue(negative, remainder)
 
 
-def ExprBinary(token: int, firstNegative: bool, first: int, secondNegative: bool, second: int, strict: bool, bounded: bool) -> int:
+def ExprBinary(frame: int, firstNegative: bool, first: int, secondNegative: bool, second: int, strict: bool, bounded: bool) -> int:
+    token = (frame % 16)
     if (token < 10):
         if (((token == 8) or (token == 9)) and secondNegative):
             return Fault(strict, 6)

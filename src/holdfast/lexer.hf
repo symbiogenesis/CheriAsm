@@ -10,9 +10,25 @@ public bool NameHead(Nat code) =>
     code == 95 || code == 46 || code == 36;
 public bool Whitespace(Nat code) =>
     (code >= 9 && code <= 13) || (code >= 28 && code <= 32) || code == 129;
-public bool Operator(Nat code) =>
-    code == 45 || code == 43 || code == 42 || code == 47 || code == 37 ||
-    code == 38 || code == 124 || code == 94 || code == 126 || code == 40 || code == 41;
+
+// The first scalar identifies a token for the expression machine.
+// Only shifts require a second, identical scalar. Zero means this
+// character does not start an operator. Token 4 is reserved for atoms.
+public Nat TokenIf(Nat code, Nat spelling, Nat token)
+{
+    if (code == spelling) { return token; }
+    else { return 0; }
+}
+
+public Nat Operator(Nat code) =>
+    // ( ) ~
+    TokenIf(code, 40, 1) + TokenIf(code, 41, 2) + TokenIf(code, 126, 3) +
+    // | ^ & << >>
+    TokenIf(code, 124, 5) + TokenIf(code, 94, 6) + TokenIf(code, 38, 7) +
+    TokenIf(code, 60, 8) + TokenIf(code, 62, 9) +
+    // + - * / %
+    TokenIf(code, 43, 10) + TokenIf(code, 45, 11) +
+    TokenIf(code, 42, 12) + TokenIf(code, 47, 13) + TokenIf(code, 37, 14);
 
 // Start state zero also means no transition. Accepting states 1..7
 // correspond to hex, binary, decimal, character, name, op and space.
@@ -29,21 +45,18 @@ public Nat LexStart(Nat code)
             if (NameHead(code)) { return 5; }
             else
             {
-                if (Operator(code)) { return 6; }
+                let op = Operator(code);
+                if (op == 8 || op == 9) { return op + 3; }
                 else
                 {
-                    if (Whitespace(code)) { return 7; }
+                    if (op != 0) { return 6; }
                     else
                     {
-                        if (code == 60) { return 11; }
+                        if (Whitespace(code)) { return 7; }
                         else
                         {
-                            if (code == 62) { return 12; }
-                            else
-                            {
-                                if (code == 39) { return 13; }
-                                else { return 0; }
-                            }
+                            if (code == 39) { return 13; }
+                            else { return 0; }
                         }
                     }
                 }
@@ -133,7 +146,7 @@ public Nat LexStep(Nat state, Nat code)
                 if (state == 7 && Whitespace(code)) { return 7; }
                 else
                 {
-                    if ((state == 11 && code == 60) || (state == 12 && code == 62)) { return 6; }
+                    if ((state == 11 || state == 12) && state == Operator(code) + 3) { return 6; }
                     else { return LexQuote(state, code); }
                 }
             }

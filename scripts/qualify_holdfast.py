@@ -1038,6 +1038,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     if native._lexer is None:
         raise ValueError("native expression lexer unavailable")
     lexer, lexer_translation = hf._evaluator(root, data["lexer.hf"])
+    for code, token in enumerate(asm._EXPR_CODES):
+        if lexer("Operator", code) != token:
+            raise ValueError(f"operator mismatch for character {code}")
     for state, row in enumerate(asm._LEX_ROWS):
         if lexer("LexAccept", state) != row[0] or any(
             lexer("LexStep", state, c) != step for c, step in enumerate(row[1:])
