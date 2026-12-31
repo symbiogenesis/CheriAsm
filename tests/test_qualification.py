@@ -85,6 +85,17 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(unit.items[0].payload, b"x,#\0y\0")
         self.assertEqual([args.args[1] for args in scan.call_args_list], [True, False])
 
+    def test_elf_writer_preserves_complete_records(self) -> None:
+        result = qualification._check_writer()
+        self.assertEqual(result["images"], 513)
+        with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
+            qualification._compare_elf(lambda *_: 0, writer=True)
+        with (
+            patch.object(_encoding, "SymbolRecord", return_value=0),
+            self.assertRaisesRegex(ValueError, "ELF writer result changed"),
+        ):
+            qualification._check_writer()
+
     def test_elf_readers_preserve_results_and_refusal_order(self) -> None:
         result = qualification._check_readers()
         self.assertGreater(int(result["accepted"]), 0)
@@ -95,7 +106,7 @@ class QualificationTests(unittest.TestCase):
         ):
             qualification._check_readers()
         with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
-            qualification._compare_readers(lambda *_: 0)
+            qualification._compare_elf(lambda *_: 0, writer=False)
 
     def test_fixed_pseudos_preserve_expansion_and_diagnostic_order(self) -> None:
         qualification._check_pseudos()

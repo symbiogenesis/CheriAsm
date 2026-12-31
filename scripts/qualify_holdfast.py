@@ -355,6 +355,42 @@ def _compare_assembly(
     return results
 
 
+# Frozen from the struct-based writer at 0737610bd6263d295eadbb7c746c013e5c64ef2e.
+WRITER_DIGEST = "da0c7ffa32adb0441e10360ed130e2eb966c8b06540e4369eac75fbf52253962"
+
+
+def _check_writer() -> dict[str, int | str]:
+    """Exercise every alignment and permission pair, empty sections and both symbol groups."""
+    digest = hashlib.sha256()
+    count = 0
+    last = (1 << 64) - 1
+    for low, writable, executable, exports in product(
+        range(16),
+        (False, True),
+        (False, True),
+        (None, set(), {"\u03b1"}, {"\u03b1", "end", "begin"}),
+    ):
+        sections = [
+            image.FixedSection(".tail", last, b"!", executable=True),
+            image.FixedSection(".empty", 0, b""),
+            image.FixedSection(".bytes", 0x1000 + low, bytes(range(low + 1)), writable, executable),
+            image.FixedSection(".unused", 1, b""),
+        ]
+        symbols = {
+            "end": (".tail", last),
+            "\u03b1": (".bytes", 0x1000 + low),
+            "begin": (".empty", 0),
+        }
+        for group in (sections, list(reversed(sections))):
+            raw = image.elf_bytes(group, symbols, last - low, global_symbols=exports)
+            digest.update(hashlib.sha256(raw).digest())
+            count += 1
+    digest.update(hashlib.sha256(image.elf_bytes([], {}, 0)).digest())
+    if digest.hexdigest() != WRITER_DIGEST:
+        raise ValueError(f"ELF writer result changed: {digest.hexdigest()}")
+    return {"images": count + 1, "sha256": digest.hexdigest()}
+
+
 def _reader_inputs() -> Iterator[bytes]:
     """Exercise an unaligned load, a last-byte load and all truncated prefixes."""
     sections = [
@@ -412,10 +448,10 @@ def _check_readers() -> dict[str, int | str]:
     return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
 
 
-ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds")
+ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds", "word_fields", "program_fields")
 
 
-def _compare_readers(call: Callable[..., int]) -> dict[str, int | str]:
+def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | str]:
     """Compare every distinct decision made by the host with the pure evaluator."""
     seen: set[str] = set()
 
@@ -438,19 +474,34 @@ def _compare_readers(call: Callable[..., int]) -> dict[str, int | str]:
 
     # Only the isolated qualification process installs the observer.
     with patch.object(image, "_encoding", Compared()):
-        results = _check_readers()
-    if seen != {
-        "ProgramTable",
-        "SectionTable",
+        results = _check_writer() if writer else _check_readers()
+    expected = {
+        "FileRecord",
+        "ProgramRecord",
+        "PayloadRecord",
+        "SymbolsRecord",
+        "StringsRecord",
+        "Permissions",
         "ContainsExtent",
-        "LoadExtent",
-        "FixedLoad",
-        "DisjointAfter",
-        "ReadOnly",
-        "Carrier",
         "SectionAlignment",
         "AlignFile",
-    }:
+    }
+    if writer:
+        expected.add("SymbolRecord")
+    else:
+        expected.update(
+            {
+                "ExecutableHeader",
+                "ProgramTable",
+                "SectionTable",
+                "LoadExtent",
+                "FixedLoad",
+                "DisjointAfter",
+                "ReadOnly",
+                "Carrier",
+            }
+        )
+    if seen != expected:
         raise ValueError(f"incomplete ELF policy coverage: {sorted(seen)}")
     results["distinct_calls"] = check.cache_info().currsize
     return results
@@ -795,7 +846,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     templates, _ = hf._evaluator(root, data["pseudo.hf"])
     pseudos = _check_pseudos(templates)
     policy, elf_translation = hf._evaluator(root, data["elf.hf"])
-    readers = _compare_readers(policy)
+    writers = _compare_elf(policy, writer=True)
+    readers = _compare_elf(policy, writer=False)
     hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
     hf._prove(gallina, data["EncodingProofs.v"])
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
@@ -878,7 +930,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/6",
+        "schema": "cheriasm-packing/7",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
@@ -890,6 +942,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "native_scanner": native_scanning,
         "native_vectors": vectors,
         "elf_readers": readers,
+        "elf_writer": writers,
         "immediate_plans": plans,
         "fixed_pseudoinstructions": pseudos,
         "accepted": True,

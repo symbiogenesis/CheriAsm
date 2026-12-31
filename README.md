@@ -116,7 +116,11 @@ The cutoff no longer depends on how many Python frames the caller used.
 
 The [ELF policy](scripts/elf.hf) chooses section and table alignment,
 checks table and load extents and enforces the fixed-image permission
-rules. The writer shares each placement between both headers.
+rules. The writer shares each placement between both headers. HoldFast
+packs the ELF file header, program headers, section headers and symbol
+entries as little-endian records. Each step prepends a 64-bit word.
+The host checks string and symbol indices before packing and converts
+the result to a fixed number of bytes.
 For a named read-only section, the policy distinguishes disjoint,
 duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
@@ -124,7 +128,8 @@ natural numbers, so the last byte of the 64-bit address space is usable.
 
 The host still parses tables and directives, lexes expressions, indexes
 guard alternatives, resolves symbols, iterates layout, sorts
-segments, compares the loaded bytes and reads and writes ELF records.
+segments, compares the loaded bytes, decodes ELF fields and assembles
+the packed records and payloads into an image.
 Python also supplies package imports, the CLI, build tools and tests.
 The pure compiler supports natural numbers and Booleans.
 A standalone port also needs host interfaces for text, files and
@@ -139,8 +144,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/8777cebefca277d6eb59bd00e19e44c57b036007)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/8777cebefca277d6eb59bd00e19e44c57b036007/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/3725a0f9d89cb47565adf6a8ee0dd14e4cbc0131)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/3725a0f9d89cb47565adf6a8ee0dd14e4cbc0131/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
@@ -347,16 +352,24 @@ cover exact displacement subtraction, signed pattern recovery and the
 two-candidate rule decision. The host index and supplied slot geometry
 remain outside these proofs.
 
-The ELF checks vary each byte of a fixed image, try every truncated
+The ELF writer checks compare complete images against the [previous
+writer](https://github.com/symbiogenesis/CheriAsm/tree/0737610bd6263d295eadbb7c746c013e5c64ef2e).
+They exercise all sixteen address residues, each permission pair,
+reordered sections, empty sections, Unicode names and symbol visibility.
+Each distinct record is also checked against direct evaluation.
+
+The ELF reader checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
 and check the accepted results and first diagnostics against the previous
-readers. [Three more proofs](scripts/ElfProofs.v) replay on the freshly
+readers. [Five ELF proofs](scripts/ElfProofs.v) replay on the freshly
 translated ELF module. `load_extent` characterizes file and address
 bounds. `carrier_spec` characterizes a complete, unique read-only
 mapping given the prior-load flag. `carrier_bounds` puts the resulting
-slice inside the stored bytes of the segment. These theorems cover the
-pure decisions. The byte parser, iteration and external inputs remain
+slice inside the stored bytes of the segment. `word_fields` recovers a
+prepended word and its full suffix. `program_fields` recovers all seven
+program-header words, including both address and length copies.
+These theorems cover the pure decisions and arithmetic. The byte parser, iteration and external inputs remain
 outside the proofs.
 
 Two mandatory controls change source snapshots in memory. A stricter
@@ -365,7 +378,7 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/6` JSON with the input,
+A successful run writes `cheriasm-packing/7` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host

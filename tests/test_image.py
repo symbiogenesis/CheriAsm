@@ -111,6 +111,11 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no emitted section"):
             image.elf_bytes([self.text], {"absent": (".missing", 0x6000)}, 0x1000)
 
+    def test_elf_index_limit(self) -> None:
+        self.assertEqual(image._index32((1 << 32) - 1), (1 << 32) - 1)
+        with self.assertRaises(struct.error):
+            image._index32(1 << 32)
+
     def test_elf64_address_bounds(self) -> None:
         for invalid in (-1, 1 << 64, True):
             with self.subTest(invalid=invalid):
