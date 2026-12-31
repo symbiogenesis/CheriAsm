@@ -7,6 +7,21 @@ public bool load_extent(Nat file, Nat physical, Nat stored, Nat memory, Nat leng
     LoadExtent(file, physical, stored, memory, length) ==
         (stored <= memory && file + stored <= length && physical + memory <= Unit64);
 
+// Instruction lookup returns a complete four-byte interval in the chosen
+// region if and only if the absolute address is aligned and in bounds.
+public bool instruction_end(Nat pc, Nat baseAddress, Nat length)
+{
+    let stop = InstructionEnd(pc, baseAddress, length);
+    if (stop > 0)
+    {
+        return pc % 4 == 0 && stop >= 4 && stop <= length && baseAddress + stop == pc + 4;
+    }
+    else
+    {
+        return pc % 4 != 0 || pc < baseAddress || pc + 4 > baseAddress + length;
+    }
+}
+
 // Any overlap must be unique, complete, file-backed and read-only.
 public bool carrier_spec(Nat address, Nat size, Nat physical, Nat memory,
                          Nat stored, Nat flags, Nat file, bool loaded) =>

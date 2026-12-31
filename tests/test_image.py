@@ -119,8 +119,14 @@ class ImageTests(unittest.TestCase):
 
     def test_elf_index_limit(self) -> None:
         self.assertEqual(image._index32((1 << 32) - 1), (1 << 32) - 1)
-        with self.assertRaises(struct.error):
-            image._index32(1 << 32)
+        for index in (-1, 1 << 32):
+            with self.subTest(index=index), self.assertRaises(struct.error):
+                image._index32(index)
+        # The four extra headers must still fit below SHN_LORESERVE.
+        with self.assertRaisesRegex(ValueError, "too many ELF sections"):
+            image.elf_bytes([self.text] * (0xFF00 - 4), {}, 0)
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            image.elf_bytes([self.text] * (0xFF00 - 5), {}, 0)
 
     def test_elf64_address_bounds(self) -> None:
         for invalid in (-1, 1 << 64, True):
@@ -145,6 +151,20 @@ class ImageTests(unittest.TestCase):
                 raw = bytearray(self.raw)
                 struct.pack_into("<Q", raw, 32, offset)  # e_phoff
                 self.assert_readers_reject(bytes(raw), "program header table")
+
+    def test_packed_header_fields_are_checked_only_when_needed(self) -> None:
+        raw = bytearray(self.raw)
+        raw[7:16] = b"\xff" * 9  # OS ABI, ABI version and padding
+        struct.pack_into("<I", raw, 48, 0xFFFFFFFF)  # e_flags
+        self.assertEqual(image.read_only_section(bytes(raw), ".rodata").data, self.ro.data)
+        struct.pack_into("<HHH", raw, 58, 0, 0, 0)  # no section table
+        self.assertEqual(image.read_fixed_loads(bytes(raw)), image.read_fixed_loads(self.raw))
+        with self.assertRaisesRegex(ValueError, "section header table"):
+            image.read_only_section(bytes(raw), ".rodata")
+        struct.pack_into("<H", raw, 56, 0xFFFF)  # unsupported extended program count
+        self.assert_readers_reject(bytes(raw), "program header table")
+        struct.pack_into("<H", raw, 52, 0)  # bad e_ehsize takes priority
+        self.assert_readers_reject(bytes(raw), "ELF64 RISC-V executable")
 
     def test_program_table_without_loads(self) -> None:
         raw = bytearray(self.raw)
@@ -178,6 +198,21 @@ class ImageTests(unittest.TestCase):
         overlap = image.FixedSection(".conflict", self.ro.addr + 3, b"!")
         conflicting = image.elf_bytes([*self.sections, overlap], self.symbols, 0x1004)
         self.assert_readers_reject(conflicting, "overlap")
+
+    def test_non_loads_and_fixed_load_diagnostic_order(self) -> None:
+        raw = bytearray(self.raw)
+        struct.pack_into("<I", raw, HEADER.size + 4, 7)  # bad permissions
+        second = HEADER.size + PROGRAM.size
+        struct.pack_into("<Q", raw, second + 8, len(raw))  # bad extent takes priority
+        with self.assertRaisesRegex(ValueError, "extent"):
+            image.read_fixed_loads(bytes(raw))
+        struct.pack_into("<II", raw, second, 0, 0xFFFFFFFF)  # PT_NULL ignores both
+        with self.assertRaisesRegex(ValueError, "permissions"):
+            image.read_fixed_loads(bytes(raw))
+        struct.pack_into("<QQ", raw, HEADER.size + 32, 0, 0)
+        with self.assertRaisesRegex(ValueError, "permissions"):
+            image.read_fixed_loads(bytes(raw), allow_empty_loads=True)
+        self.assertEqual(image.read_only_section(bytes(raw), ".rodata").data, self.ro.data)
 
     def test_read_only_section_matches_loaded_bytes(self) -> None:
         data = image.read_only_section(self.raw, ".rodata")
@@ -215,6 +250,11 @@ class ImageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "string table"):
             image.read_only_section(bytes(raw), ".rodata")
 
+        raw = bytearray(self.raw)
+        struct.pack_into("<I", raw, shoff + SECTION.size, strings[5])
+        with self.assertRaisesRegex(ValueError, "outside the string table"):
+            image.read_only_section(bytes(raw), ".rodata")
+
         duplicate = bytearray(self.raw)
         ro_name = SECTION.unpack_from(self.raw, shoff + 3 * SECTION.size)[0]
         struct.pack_into("<I", duplicate, shoff + SECTION.size, ro_name)
@@ -245,3 +285,9 @@ class ImageTests(unittest.TestCase):
         for pc in (0xFFC, 0x1002, 0x1008, 0x100C, 0x1014):
             with self.subTest(pc=pc):
                 self.assertIsNone(program.word(pc))
+
+        last = (1 << 64) - 4
+        final = image.ExecutableImage(((last - 1, b"\0\x13\0\0\0"),))
+        self.assertEqual(final.word(last), 0x13)
+        self.assertIsNone(final.word(last - 1))
+        self.assertIsNone(final.word(last + 4))

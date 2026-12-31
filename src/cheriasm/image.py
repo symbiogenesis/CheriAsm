@@ -10,7 +10,7 @@ import struct
 from bisect import bisect_right
 from collections.abc import Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
-from itertools import pairwise
+from itertools import chain, pairwise
 from operator import itemgetter
 from pathlib import Path
 from typing import NamedTuple
@@ -30,88 +30,61 @@ STB_LOCAL = 0
 STB_GLOBAL = 1
 STT_NOTYPE = 0
 
-_ELF_HEADER = struct.Struct("<16sHHIQQQIHHHHHH")
-_PROGRAM_HEADER = struct.Struct("<IIQQQQQQ")
-_SECTION_HEADER = struct.Struct("<IIQQQQIIQQ")
+# Read whole little-endian words. The HoldFast reader decodes their fields.
+_ELF_HEADER = struct.Struct("<8Q")
+_PROGRAM_HEADER = struct.Struct("<6Q8x")
+_SECTION_HEADER = struct.Struct("<5Q24x")
 _REGION_ADDRESS = itemgetter(0)
 EHDR_SIZE, PHDR_SIZE = _ELF_HEADER.size, _PROGRAM_HEADER.size
 SHDR_SIZE, SYM_SIZE = _SECTION_HEADER.size, 24
-_SHN_LORESERVE = 0xFF00
-_ADDRESS_SPACE = 1 << 64
 _TABLE_NAMES = (".symtab", ".strtab", ".shstrtab")
 
 
 class _Header(NamedTuple):
-    ident: bytes
-    kind: int
-    machine: int
-    version: int
     entry: int
-    phoff: int
+    programs: range
     shoff: int
-    flags: int
-    ehsize: int
-    phentsize: int
-    phnum: int
-    shentsize: int
-    shnum: int
-    shstrndx: int
+    numbers: int
 
 
 class _ProgramHeader(NamedTuple):
-    kind: int
     flags: int
     offset: int
     virtual: int
     physical: int
     file_size: int
     memory_size: int
-    alignment: int
 
 
 class _SectionHeader(NamedTuple):
-    name: int
-    kind: int
+    tag: int
     flags: int
     address: int
     offset: int
     size: int
-    link: int
-    info: int
-    alignment: int
-    entry_size: int
 
 
 def _read_header(raw: bytes) -> _Header:
     if len(raw) < EHDR_SIZE:
         raise ValueError("ELF header is truncated")
-    header = _Header(*_ELF_HEADER.unpack_from(raw))
-    if not _encoding.ExecutableHeader(
-        int.from_bytes(header.ident[:7], "little"),
-        header.kind,
-        header.machine,
-        header.version,
-        header.ehsize,
-    ):
+    ident, _, target, entry, phoff, shoff, sizes, numbers = _ELF_HEADER.unpack_from(raw)
+    end = _encoding.ProgramTable(ident, target, sizes, numbers, phoff, len(raw))
+    if not end:
         raise ValueError("image must be an ELF64 RISC-V executable")
-    if not _encoding.ProgramTable(header.phentsize, header.phnum, header.phoff, len(raw)):
+    if end == 1:
         raise ValueError("ELF program header table is invalid or truncated")
-    return header
+    return _Header(entry, range(phoff, end, PHDR_SIZE), shoff, numbers)
 
 
 def _load_headers(raw: bytes, header: _Header) -> Iterator[_ProgramHeader]:
     """Check load extents without allocating copies of segment data."""
-    for index in range(header.phnum):
-        program = _ProgramHeader(
-            *_PROGRAM_HEADER.unpack_from(raw, header.phoff + index * PHDR_SIZE)
-        )
-        if program.kind != PT_LOAD:
-            continue
-        if not _encoding.LoadExtent(
-            program.offset, program.physical, program.file_size, program.memory_size, len(raw)
-        ):
+    for at in header.programs:
+        tag, offset, virtual, physical, stored, memory = _PROGRAM_HEADER.unpack_from(raw, at)
+        plan = _encoding.LoadHeader(tag, offset, physical, stored, memory, len(raw))
+        if plan == 1:
             raise ValueError("unexpected ELF load segment extent")
-        yield program
+        if plan:
+            yield _ProgramHeader(plan - 2, offset, virtual, physical, stored, memory)
 
 
 @dataclass(frozen=True)
@@ -130,8 +103,9 @@ class FixedElfLoads:
 
     def executable_image(self) -> ExecutableImage:
         """Reuse the executable segments in the address order established by read_fixed_loads."""
+        executable = _encoding.Permissions(False, True, True)
         return ExecutableImage(
-            tuple((seg.address, seg.data) for seg in self.segments if seg.flags == PF_R | PF_X)
+            tuple((seg.address, seg.data) for seg in self.segments if seg.flags == executable)
         )
 
 
@@ -141,6 +115,7 @@ def read_fixed_loads(raw: bytes, *, allow_empty_loads: bool = False) -> FixedElf
     programs = list(_load_headers(raw, header))
     if not programs:
         raise ValueError("ELF executable has no load segments")
+    loads = []
     for program in programs:
         status = _encoding.FixedLoad(
             program.physical,
@@ -152,9 +127,10 @@ def read_fixed_loads(raw: bytes, *, allow_empty_loads: bool = False) -> FixedElf
         )
         if status == 1:
             raise ValueError("unexpected ELF load segment extent")
-        if status:
+        if status == 2:
             raise ValueError("unexpected ELF load segment permissions")
-    loads = [program for program in programs if program.memory_size]
+        if not status:
+            loads.append(program)
     loads.sort(key=lambda seg: seg.physical)
     if any(
         not _encoding.DisjointAfter(left.physical, left.memory_size, right.physical)
@@ -176,13 +152,11 @@ class ExecutableImage:
 
     def word(self, pc: int) -> int | None:
         index = bisect_right(self.regions, pc, key=_REGION_ADDRESS)
-        if not index or pc % 4:
+        if not index:
             return None
         base, data = self.regions[index - 1]
-        offset = pc - base
-        if offset + 4 > len(data):
-            return None
-        return int.from_bytes(data[offset : offset + 4], "little")
+        end = _encoding.InstructionEnd(pc, base, len(data))
+        return int.from_bytes(data[end - 4 : end], "little") if end else None
 
 
 class _SectionFlags:
@@ -227,7 +201,7 @@ class FixedSection(_SectionFlags):
 
 def _index32(index: int) -> int:
     """Keep a string or symbol index from spilling into the next ELF field."""
-    if index >= 1 << 32:
+    if index < 0 or not _encoding.TableIndex(index):
         raise struct.error("'I' format requires 0 <= number <= 4294967295")
     return index
 
@@ -247,13 +221,8 @@ class _Strtab:
 
 
 def _check_address(address: int, label: str) -> None:
-    if type(address) is not int or not 0 <= address < _ADDRESS_SPACE:
+    if type(address) is not int or address < 0 or not _encoding.PhysicalExtent(address, 1):
         raise ValueError(f"ELF {label} address must be an unsigned 64-bit integer")
-
-
-def _check_section_extent(name: str, address: int, size: int) -> None:
-    if not _encoding.ContainsExtent(address, size, _ADDRESS_SPACE):
-        raise ValueError(f"ELF {name} section wraps its physical address extent")
 
 
 def elf_bytes(
@@ -274,15 +243,16 @@ def elf_bytes(
     # Keep empty sections referenced by symbols to avoid writing SHN_UNDEF.
     named = {section for section, _ in symbols.values()}
     sections = [s for s in sections if s.data or s.name in named]
-    # The null section and three metadata tables also need ordinary section indices.
-    if len(sections) + 1 + len(_TABLE_NAMES) >= _SHN_LORESERVE:
+    cursor = _encoding.FileLayout(len(sections))
+    if not cursor:
         raise ValueError("too many ELF sections for ordinary section numbering")
     # Symbols identify sections by name, and the loader finds .symtab by name.
     # Ambiguous names would silently bind either lookup to the wrong section.
     section_names = set(_TABLE_NAMES)
     for section in sections:
         _check_address(section.addr, f"section {section.name}")
-        _check_section_extent(section.name, section.addr, len(section.data))
+        if not _encoding.PhysicalExtent(section.addr, len(section.data)):
+            raise ValueError(f"ELF {section.name} section wraps its physical address extent")
         if section.name in section_names:
             raise ValueError(f"duplicate or reserved ELF section name: {section.name}")
         section_names.add(section.name)
@@ -300,18 +270,17 @@ def elf_bytes(
     symtab = bytearray(SYM_SIZE)  # the null symbol
     locals_first: set[str] = set() if global_symbols is None else symbols.keys() - global_symbols
     first_global = _index32(1 + len(locals_first))
-    for binding, names in ((STB_LOCAL, locals_first), (STB_GLOBAL, symbols.keys() - locals_first)):
-        for name in sorted(names):
-            section_name, value = symbols[name]
-            record = _encoding.SymbolRecord(
-                strtab.add(name), binding, index_of[section_name], value
-            )
-            symtab += record.to_bytes(SYM_SIZE, "little")
+    ordered = chain(sorted(locals_first), sorted(symbols.keys() - locals_first))
+    for index, name in enumerate(ordered, start=1):
+        section_name, value = symbols[name]
+        record = _encoding.SymbolRecord(
+            strtab.add(name), index, first_global, index_of[section_name], value
+        )
+        symtab += record.to_bytes(SYM_SIZE, "little")
 
     programs: list[bytes] = []
     payloads: list[bytes | bytearray] = []
     headers = [0]  # the null section header
-    cursor = EHDR_SIZE + PHDR_SIZE * len(sections)
 
     def place(blob: bytes | bytearray, *, loadable: bool = False) -> int:
         """Append the aligned payload and return its file offset for both headers."""
@@ -364,29 +333,29 @@ def write_elf(
 
 
 def _find_section(blob: bytes, header: _Header, name: str) -> _SectionHeader:
-    if not _encoding.SectionTable(
-        header.shentsize, header.shstrndx, header.shnum, header.shoff, len(blob)
-    ):
+    table = _encoding.SectionTable(header.numbers, header.shoff, len(blob))
+    if not table:
         raise ValueError("ELF section header table is invalid or truncated")
 
     def section_at(index: int) -> _SectionHeader:
         return _SectionHeader(*_SECTION_HEADER.unpack_from(blob, header.shoff + index * SHDR_SIZE))
 
-    strings = section_at(header.shstrndx)
-    if strings.kind != SHT_STRTAB or not _encoding.ContainsExtent(
-        strings.offset, strings.size, len(blob)
-    ):
+    names, count = divmod(table, 1 << 16)
+    strings = section_at(names)
+    start, size = strings.offset, strings.size
+    if not _encoding.NameTable(strings.tag, start, size, len(blob)):
         raise ValueError("invalid ELF section-name string table")
-    names = blob[strings.offset : strings.offset + strings.size]
-    if not names.startswith(b"\0") or not names.endswith(b"\0"):
+    end = start + size
+    if not size or blob[start] or blob[end - 1]:
         raise ValueError("ELF section-name string table must start and end with NUL")
     needle = name.encode() + b"\0"
     match = None
-    for index in range(header.shnum):
+    for index in range(count):
         section = section_at(index)
-        if section.name >= len(names):
+        at = _encoding.NameOffset(section.tag, start, size)
+        if not at:
             raise ValueError("ELF section name is outside the string table")
-        if names.startswith(needle, section.name):
+        if blob.startswith(needle, at, end):
             if match is not None:
                 raise ValueError(f"ELF must contain exactly one {name} section")
             match = section
@@ -408,10 +377,12 @@ def read_only_section(blob: bytes, name: str) -> Section:
     header = _read_header(blob)
     section = _find_section(blob, header, name)
     address, size = section.address, section.size
-    if not _encoding.ReadOnly(section.kind, size, section.flags):
+    status = _encoding.ReadOnly(*section, len(blob))
+    if status == 1:
         raise ValueError(f"ELF {name} section must be allocated, read-only and non-executable")
-    _check_section_extent(name, address, size)
-    if not _encoding.ContainsExtent(section.offset, size, len(blob)):
+    if status == 2:
+        raise ValueError(f"ELF {name} section wraps its physical address extent")
+    if status:
         raise ValueError("ELF extent exceeds the image bytes")
     view = memoryview(blob)
     data = view[section.offset : section.offset + size]

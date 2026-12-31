@@ -5,22 +5,92 @@ module Elf;
 // Use mathematical addition even when the supplied segment would wrap.
 public bool ContainsExtent(Nat start, Nat size, Nat limit) => start + size <= limit;
 
+public bool PhysicalExtent(Nat address, Nat size) =>
+    ContainsExtent(address, size, 18_446_744_073_709_551_616);
+
+// The host supplies little-endian 64-bit words. Ignore the OS ABI and
+// padding after the seven-byte ELF identification prefix, and e_flags.
+public bool ExecutableHeader(Nat ident, Nat target, Nat sizes) =>
+    ident % 72_057_594_037_927_936 == 282_584_257_676_671 &&
+    target == 2 + 65_536 * 243 + 4_294_967_296 &&
+    sizes / 4_294_967_296 % 65_536 == 64;
+
 public bool TableExtent(Nat stride, Nat count, Nat offset, Nat length) =>
     offset >= 64 && ContainsExtent(offset, stride * count, length);
 
-public bool ProgramTable(Nat stride, Nat count, Nat offset, Nat length) =>
-    stride == 56 && count > 0 && count < 65_535 && TableExtent(stride, count, offset, length);
+// Validate the program table for both readers. Return zero for a bad
+// executable header, one for a bad table, or its exclusive byte end.
+public Nat ProgramTable(Nat ident, Nat target, Nat sizes, Nat numbers, Nat offset, Nat length)
+{
+    let stride = sizes / 281_474_976_710_656;
+    let count = numbers % 65_536;
+    if (!ExecutableHeader(ident, target, sizes))
+    {
+        return 0;
+    }
+    else
+    {
+        if (stride == 56 && count > 0 && count < 65_535 && TableExtent(stride, count, offset, length))
+        {
+            return offset + stride * count;
+        }
+        else { return 1; }
+    }
+}
 
-public bool SectionTable(Nat stride, Nat names, Nat count, Nat offset, Nat length) =>
-    stride == 64 && names > 0 && names < count && count < 65_280 &&
-    TableExtent(stride, count, offset, length);
+// Only named-section lookup requires section headers. Return the validated
+// pair of 16-bit fields (string table index, section count) or zero.
+public Nat SectionTable(Nat numbers, Nat offset, Nat length)
+{
+    let stride = numbers / 65_536 % 65_536;
+    let pair = numbers / 4_294_967_296;
+    let count = pair % 65_536;
+    let names = pair / 65_536;
+    if (stride == 64 && names > 0 && names < count && count < 65_280 &&
+        TableExtent(stride, count, offset, length))
+    {
+        return pair;
+    }
+    else { return 0; }
+}
+
+public bool NameTable(Nat tag, Nat offset, Nat size, Nat length) =>
+    tag / 4_294_967_296 == 3 && ContainsExtent(offset, size, length);
+
+// The first byte of the validated string table is NUL, so it cannot
+// coincide with the first ELF byte (0x7f). Zero denotes a bad index.
+public Nat NameOffset(Nat tag, Nat offset, Nat size)
+{
+    let index = tag % 4_294_967_296;
+    if (index < size) { return offset + index; }
+    else { return 0; }
+}
 
 // Validate every PT_LOAD before enforcing fixed-image policy.
 public bool LoadExtent(Nat offset, Nat physical, Nat stored, Nat memory, Nat length) =>
     stored <= memory && ContainsExtent(offset, stored, length) &&
-    ContainsExtent(physical, memory, 18_446_744_073_709_551_616);
+    PhysicalExtent(physical, memory);
 
-// 0 accepts, 1 reports the extent first, 2 reports permissions.
+// Ignore other program types (0), reject invalid extents (1), or return
+// the PT_LOAD flags biased by two. Both readers share this first pass.
+public Nat LoadHeader(Nat tag, Nat offset, Nat physical, Nat stored, Nat memory, Nat length)
+{
+    if (tag % 4_294_967_296 != 1)
+    {
+        return 0;
+    }
+    else
+    {
+        if (LoadExtent(offset, physical, stored, memory, length))
+        {
+            return 2 + tag / 4_294_967_296;
+        }
+        else { return 1; }
+    }
+}
+
+// 0 keeps a load, 1 reports the extent first, 2 reports permissions.
+// Even an allowed empty load (3) must have valid permissions.
 public Nat FixedLoad(Nat physical, Nat mapped, Nat stored, Nat memory, Nat flags, bool allowEmpty)
 {
     if (physical != mapped || stored != memory || (memory == 0 && !allowEmpty))
@@ -31,7 +101,8 @@ public Nat FixedLoad(Nat physical, Nat mapped, Nat stored, Nat memory, Nat flags
     {
         if (flags == 4 || flags == 5 || flags == 6)
         {
-            return 0;
+            if (memory == 0) { return 3; }
+            else { return 0; }
         }
         else
         {
@@ -43,8 +114,38 @@ public Nat FixedLoad(Nat physical, Nat mapped, Nat stored, Nat memory, Nat flags
 // Sorted nonempty segments may meet at an endpoint.
 public bool DisjointAfter(Nat earlier, Nat size, Nat later) => ContainsExtent(earlier, size, later);
 
-// Check the three ELF section permission bits. Other metadata is independent.
-public bool ReadOnly(Nat kind, Nat size, Nat flags) => kind == 1 && size > 0 && flags % 8 == 2;
+// Instruction alignment is absolute, even when the region base is not.
+// Return the exclusive end in the selected region, or zero on a miss.
+public Nat InstructionEnd(Nat pc, Nat baseAddress, Nat length)
+{
+    if (pc % 4 == 0 && pc >= baseAddress && pc + 4 <= baseAddress + length)
+    {
+        return (pc - baseAddress) + 4;
+    }
+    else { return 0; }
+}
+
+// Check the three section permission bits before physical and file
+// extents. Other metadata is independent of the read-only policy.
+public Nat ReadOnly(Nat tag, Nat flags, Nat address, Nat offset, Nat size, Nat length)
+{
+    if (tag / 4_294_967_296 != 1 || size == 0 || flags % 8 != 2)
+    {
+        return 1;
+    }
+    else
+    {
+        if (!PhysicalExtent(address, size))
+        {
+            return 2;
+        }
+        else
+        {
+            if (ContainsExtent(offset, size, length)) { return 0; }
+            else { return 3; }
+        }
+    }
+}
 
 // For a nonempty section, ignore a disjoint load (0), reject a second
 // overlapping load (1), or reject partial, zero-fill or mutable coverage (2).
@@ -123,26 +224,32 @@ public Nat SectionAlignment(Nat address)
     }
 }
 
-// Ignore OS ABI and padding after the seven-byte ELF identification prefix.
-public bool ExecutableHeader(Nat prefix, Nat kind, Nat machine, Nat version, Nat size) =>
-    prefix == 282_584_257_676_671 && kind == 2 && machine == 243 && version == 1 && size == 64;
+// Reserve ordinary section indices for the null header and three tables.
+// A successful layout starts just after the file and program headers.
+public Nat FileLayout(Nat count)
+{
+    if (count + 4 < 65_280) { return 64 + 56 * count; }
+    else { return 0; }
+}
 
-// Physical and section permissions occupy different bit positions.
-public Nat PermissionBit(bool enabled, Nat mask)
+public bool TableIndex(Nat index) => index < 4_294_967_296;
+
+public Nat FlagBit(bool enabled, Nat mask)
 {
     if (enabled) { return mask; }
     else { return 0; }
 }
 
+// Physical and section permissions occupy different bit positions.
 public Nat Permissions(bool writable, bool executable, bool program)
 {
     if (program)
     {
-        return 4 + PermissionBit(writable, 2) + PermissionBit(executable, 1);
+        return 4 + FlagBit(writable, 2) + FlagBit(executable, 1);
     }
     else
     {
-        return 2 + PermissionBit(writable, 1) + PermissionBit(executable, 4);
+        return 2 + FlagBit(writable, 1) + FlagBit(executable, 4);
     }
 }
 
@@ -168,9 +275,13 @@ public Nat ProgramRecord(Nat flags, Nat offset, Nat address, Nat size, Nat align
     return Word(1 + 4_294_967_296 * flags, Word(offset, addresses));
 }
 
-// All symbols have type STT_NOTYPE, default visibility and zero size.
-public Nat SymbolRecord(Nat name, Nat binding, Nat section, Nat value) =>
-    Word(name + 4_294_967_296 * (16 * binding + 65_536 * section), value);
+// Use the same first-global index as sh_info. All symbols have type
+// STT_NOTYPE, default visibility and zero size.
+public Nat SymbolRecord(Nat name, Nat index, Nat firstGlobal, Nat section, Nat value)
+{
+    let info = FlagBit(index >= firstGlobal, 16);
+    return Word(name + 4_294_967_296 * (info + 65_536 * section), value);
+}
 
 // Every section header uses the same eight words. Only the symbol table
 // supplies a link, an info field and a nonzero entry size.
