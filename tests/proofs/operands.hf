@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+module Operands;
+
+public bool arity_spec(Nat wanted, Nat given, bool mask) =>
+    ((OperandArity(wanted, given, mask) == 1) == (wanted == given)) &&
+    ((OperandArity(wanted, given, mask) == 2) == (mask && given + 1 == wanted)) &&
+    ((OperandArity(wanted, given, mask) == 0) ==
+        (wanted != given && (!mask || given + 1 != wanted)));
+
+public bool shape_spec(Nat tag) =>
+    ((SlotKinds(tag) == 15) == (tag == 0 || tag > 11)) &&
+    ((SlotKinds(tag) == 0) == (tag == 11)) &&
+    (tag == 0 || tag > 7 || SlotKinds(tag) == tag);
+
+public bool composite_spec() =>
+    SlotKinds(8) == 22 && SlotKinds(9) == 1 && SlotKinds(10) == 1_553;
+
+public bool mask_spec(Nat spelling, bool found) =>
+    ((ScalarOperand(3, spelling, found) == 3) == (spelling == 2)) &&
+    ((ScalarOperand(3, spelling, found) == 4) == (spelling == 0)) &&
+    ((ScalarOperand(3, spelling, found) == 7) == (spelling != 0 && spelling != 2)) &&
+    ((ScalarOperand(11, spelling, found) == 5) == (spelling == 1)) &&
+    ((ScalarOperand(11, spelling, found) == 8) == (spelling != 1));
+
+public bool register_spec(Nat spelling, bool found)
+{
+    if (found)
+    {
+        return ScalarOperand(1, spelling, found) == 1 &&
+               ScalarOperand(2, spelling, found) == 1 &&
+               ScalarOperand(4, spelling, found) == 1 &&
+               ScalarOperand(5, spelling, found) == 1;
+    }
+    else
+    {
+        return ScalarOperand(1, spelling, found) == 6 &&
+               ScalarOperand(2, spelling, found) == 6 &&
+               ScalarOperand(4, spelling, found) == 2 &&
+               ScalarOperand(5, spelling, found) == 6;
+    }
+}
+
+public bool address_spec(bool baseOnly, bool offset) =>
+    ((MemoryOperand(baseOnly, offset) == 0) == (baseOnly && offset)) &&
+    ((MemoryOperand(baseOnly, offset) == 1) == (baseOnly && !offset)) &&
+    ((MemoryOperand(baseOnly, offset) == 2) == (!baseOnly && !offset)) &&
+    ((MemoryOperand(baseOnly, offset) == 3) == (!baseOnly && offset));

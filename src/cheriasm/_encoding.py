@@ -4,6 +4,8 @@
 # immediate.hf sha256 4ac8186d930c8ae7b4aa3c058628d013b03f47e1d18ff66b34515991405a4ecc
 # elf.hf sha256 f7743364d499d5039feaef15392ec45eed14a94993dd3d8963c983342a9228fd
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
+# registers.hf sha256 e1952cf6a82fd4aa1aadacd7e15ecbd5cfb57091d464b4cd6f89d4005cd4346e
+# operands.hf sha256 1fea4667971b5746b9a7e18f6cc3be1322e8fc65d14b46213503785bde4ebfd9
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # directives.hf sha256 facf3c9bf07b261c528ddee918846be579d35c808691c90491ded794be20e50c
 # scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
@@ -380,6 +382,191 @@ def Ordering(inputs: bool, outputs: bool, reads: bool, writes: bool) -> int:
         return 15
     else:
         return bits
+
+
+def LastPair(name: int) -> int:
+    return ((((name // 1000) % 1000) * 256) + (name % 1000))
+
+
+def RegisterEntry(name: int, number: int) -> int:
+    top = LastPair((name // 1000000000000000000000000))
+    hi = ((top * 65536) + LastPair((name // 1000000000000000000)))
+    mid = ((hi * 65536) + LastPair((name // 1000000000000)))
+    lo = ((mid * 65536) + LastPair((name // 1000000)))
+    return ((((lo * 65536) + LastPair(name)) * 4096) + number)
+
+
+def Numbered(prefix: int, number: int) -> int:
+    if (number < 10):
+        return (((prefix * 1000) + 48) + number)
+    else:
+        return ((((((prefix * 1000) + 48) + (number // 10)) * 1000) + 48) + (number % 10))
+
+
+def PickFour(index: int, first: int, second: int, third: int, fourth: int) -> int:
+    if ((index % 4) < 2):
+        if ((index % 2) == 0):
+            return first
+        else:
+            return second
+    else:
+        if ((index % 2) == 0):
+            return third
+        else:
+            return fourth
+
+
+def AbiSpelling(number: int) -> int:
+    if (number < 4):
+        return PickFour(number, 122101114111, 114097, 115112, 103112)
+    else:
+        if (number < 8):
+            return PickFour(number, 116112, 116048, 116049, 116050)
+        else:
+            if (number < 10):
+                return Numbered(115, max(0, number - 8))
+            else:
+                if (number < 18):
+                    return Numbered(97, max(0, number - 10))
+                else:
+                    if (number < 28):
+                        return Numbered(115, max(0, number - 16))
+                    else:
+                        return Numbered(116, max(0, number - 25))
+
+
+def IntegerRegister(index: int) -> int:
+    if (index < 160):
+        number = (index // 5)
+        variant = (index % 5)
+        if (variant < 3):
+            return RegisterEntry(Numbered(PickFour(variant, 120, 99, 99120, 0), number), number)
+        else:
+            abi = AbiSpelling(number)
+            if (variant == 3):
+                return RegisterEntry(abi, number)
+            else:
+                if (abi < 1000000):
+                    return RegisterEntry((99000000 + abi), number)
+                else:
+                    if (abi < 1000000000):
+                        return RegisterEntry((99000000000 + abi), number)
+                    else:
+                        return RegisterEntry((99000000000000 + abi), number)
+    else:
+        if (index >= 163):
+            return 0
+        else:
+            return PickFour(index, RegisterEntry(102112, 8), RegisterEntry(99102112, 8), RegisterEntry(99110117108108, 0), 0)
+
+
+def VectorRegister(index: int) -> int:
+    if (index < 32):
+        return RegisterEntry(Numbered(118, index), index)
+    else:
+        return 0
+
+
+def SpecialRegister(index: int) -> int:
+    if (index < 4):
+        return PickFour(index, RegisterEntry(112099099, 0), RegisterEntry(109116099099, 28), RegisterEntry(109116100099, 29), RegisterEntry(109101112099099, 31))
+    else:
+        return 0
+
+
+def ControlRegister(index: int) -> int:
+    if (index < 12):
+        if (index < 4):
+            return PickFour(index, RegisterEntry(109115116097116117115, 768), RegisterEntry(109105115097, 769), RegisterEntry(109105101, 772), RegisterEntry(109116118101099, 773))
+        else:
+            if (index < 8):
+                return PickFour(index, RegisterEntry(109101112099, 833), RegisterEntry(109099097117115101, 834), RegisterEntry(109116118097108, 835), RegisterEntry(109105112, 836))
+            else:
+                return PickFour(index, RegisterEntry(109118101110100111114105100, 3857), RegisterEntry(109097114099104105100, 3858), RegisterEntry(109105109112105100, 3859), RegisterEntry(109104097114116105100, 3860))
+    else:
+        if (index < 16):
+            return PickFour(index, RegisterEntry(109099111110102105103112116114, 3861), RegisterEntry(118115116097114116, 8), RegisterEntry(118120115097116, 9), RegisterEntry(118120114109, 10))
+        else:
+            if (index < 20):
+                return PickFour(index, RegisterEntry(118099115114, 15), RegisterEntry(118108, 3104), RegisterEntry(118116121112101, 3105), RegisterEntry(118108101110098, 3106))
+            else:
+                if (index < 24):
+                    return PickFour(index, RegisterEntry(100099115114, 1968), RegisterEntry(100112099, 1969), RegisterEntry(100115099114097116099104048, 1970), RegisterEntry(100115099114097116099104049, 1971))
+                else:
+                    return 0
+
+
+def SlotKinds(tag: int) -> int:
+    if ((tag == 0) or (tag > 11)):
+        return 15
+    else:
+        if (tag <= 7):
+            return tag
+        else:
+            if (tag == 8):
+                return (6 + (16 * 1))
+            else:
+                if (tag == 9):
+                    return 1
+                else:
+                    if (tag == 10):
+                        return ((1 + (16 * 1)) + (256 * 6))
+                    else:
+                        return 0
+
+
+def OperandArity(wanted: int, given: int, trailingMask: bool) -> int:
+    if (wanted == given):
+        return 1
+    else:
+        if (trailingMask and (wanted == (given + 1))):
+            return 2
+        else:
+            return 0
+
+
+def ScalarOperand(tag: int, spelling: int, found: bool) -> int:
+    if (tag == 3):
+        if (spelling == 0):
+            return 4
+        else:
+            if (spelling == 2):
+                return 3
+            else:
+                return 7
+    else:
+        if (tag == 11):
+            if (spelling == 1):
+                return 5
+            else:
+                return 8
+        else:
+            if ((tag == 6) or (tag == 7)):
+                return 2
+            else:
+                if ((((tag == 1) or (tag == 2)) or (tag == 4)) or (tag == 5)):
+                    if found:
+                        return 1
+                    else:
+                        if (tag == 4):
+                            return 2
+                        else:
+                            return 6
+                else:
+                    return 0
+
+
+def MemoryOperand(baseOnly: bool, offset: bool) -> int:
+    if baseOnly:
+        if offset:
+            return 0
+        else:
+            return 1
+    else:
+        if offset:
+            return 3
+        else:
+            return 2
 
 
 def Advance(baseAddress: int, here: int, size: int, budget: int, hostLimit: int) -> int:

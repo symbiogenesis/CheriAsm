@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+module Registers;
+
+// Spelling literals use one decimal group of three digits per ASCII byte.
+// Convert up to ten characters into a big-endian integer. Empty names
+// signal the end of a register bank and never denote register zero.
+public Nat LastPair(Nat name) => (name / 1_000) % 1_000 * 256 + name % 1_000;
+
+public Nat RegisterEntry(Nat name, Nat number)
+{
+    let top = LastPair(name / 1_000_000_000_000_000_000_000_000);
+    let hi = top * 65_536 + LastPair(name / 1_000_000_000_000_000_000);
+    let mid = hi * 65_536 + LastPair(name / 1_000_000_000_000);
+    let lo = mid * 65_536 + LastPair(name / 1_000_000);
+    return (lo * 65_536 + LastPair(name)) * 4_096 + number;
+}
+
+// Integer, capability and vector register numbers have no leading zero.
+public Nat Numbered(Nat prefix, Nat number)
+{
+    if (number < 10) { return prefix * 1_000 + 48 + number; }
+    else { return (prefix * 1_000 + 48 + number / 10) * 1_000 + 48 + number % 10; }
+}
+
+public Nat PickFour(Nat index, Nat first, Nat second, Nat third, Nat fourth)
+{
+    if (index % 4 < 2)
+    {
+        if (index % 2 == 0) { return first; }
+        else { return second; }
+    }
+    else
+    {
+        if (index % 2 == 0) { return third; }
+        else { return fourth; }
+    }
+}
+
+public Nat AbiSpelling(Nat number)
+{
+    if (number < 4)
+    {
+        // zero, ra, sp, gp
+        return PickFour(number, 122_101_114_111, 114_097, 115_112, 103_112);
+    }
+    else
+    {
+        if (number < 8)
+        {
+            // tp, t0..t2
+            return PickFour(number, 116_112, 116_048, 116_049, 116_050);
+        }
+        else
+        {
+            if (number < 10) { return Numbered(115, Nat.SaturatingSub(number, 8)); } // s0..s1
+            else
+            {
+                if (number < 18) { return Numbered(97, Nat.SaturatingSub(number, 10)); } // a0..a7
+                else
+                {
+                    if (number < 28) { return Numbered(115, Nat.SaturatingSub(number, 16)); } // s2..s11
+                    else { return Numbered(116, Nat.SaturatingSub(number, 25)); } // t3..t6
+                }
+            }
+        }
+    }
+}
+
+public Nat IntegerRegister(Nat index)
+{
+    if (index < 160)
+    {
+        let number = index / 5;
+        let variant = index % 5;
+        if (variant < 3)
+        {
+            // xN, cN, cxN
+            return RegisterEntry(Numbered(PickFour(variant, 120, 99, 99_120, 0), number), number);
+        }
+        else
+        {
+            let abi = AbiSpelling(number);
+            if (variant == 3) { return RegisterEntry(abi, number); }
+            else
+            {
+                // Prefix c to the ABI spelling (two to four characters).
+                if (abi < 1_000_000) { return RegisterEntry(99_000_000 + abi, number); }
+                else
+                {
+                    if (abi < 1_000_000_000) { return RegisterEntry(99_000_000_000 + abi, number); }
+                    else { return RegisterEntry(99_000_000_000_000 + abi, number); }
+                }
+            }
+        }
+    }
+    else
+    {
+        if (index >= 163) { return 0; }
+        else
+        {
+            // fp, cfp, cnull
+            return PickFour(index, RegisterEntry(102_112, 8), RegisterEntry(99_102_112, 8),
+                            RegisterEntry(99_110_117_108_108, 0), 0);
+        }
+    }
+}
+
+public Nat VectorRegister(Nat index)
+{
+    if (index < 32) { return RegisterEntry(Numbered(118, index), index); }
+    else { return 0; }
+}
+
+public Nat SpecialRegister(Nat index)
+{
+    if (index < 4)
+    {
+        // pcc, mtcc, mtdc, mepcc
+        return PickFour(index, RegisterEntry(112_099_099, 0), RegisterEntry(109_116_099_099, 28),
+                        RegisterEntry(109_116_100_099, 29), RegisterEntry(109_101_112_099_099, 31));
+    }
+    else { return 0; }
+}
+
+public Nat ControlRegister(Nat index)
+{
+    if (index < 12)
+    {
+        if (index < 4)
+        {
+            return PickFour(index,
+                RegisterEntry(109_115_116_097_116_117_115, 768), // mstatus
+                RegisterEntry(109_105_115_097, 769),             // misa
+                RegisterEntry(109_105_101, 772),                 // mie
+                RegisterEntry(109_116_118_101_099, 773));        // mtvec
+        }
+        else
+        {
+            if (index < 8)
+            {
+                return PickFour(index,
+                    RegisterEntry(109_101_112_099, 833),         // mepc
+                    RegisterEntry(109_099_097_117_115_101, 834), // mcause
+                    RegisterEntry(109_116_118_097_108, 835),     // mtval
+                    RegisterEntry(109_105_112, 836));            // mip
+            }
+            else
+            {
+                return PickFour(index,
+                    RegisterEntry(109_118_101_110_100_111_114_105_100, 3857), // mvendorid
+                    RegisterEntry(109_097_114_099_104_105_100, 3858),         // marchid
+                    RegisterEntry(109_105_109_112_105_100, 3859),             // mimpid
+                    RegisterEntry(109_104_097_114_116_105_100, 3860));        // mhartid
+            }
+        }
+    }
+    else
+    {
+        if (index < 16)
+        {
+            return PickFour(index,
+                RegisterEntry(109_099_111_110_102_105_103_112_116_114, 3861), // mconfigptr
+                RegisterEntry(118_115_116_097_114_116, 8),                    // vstart
+                RegisterEntry(118_120_115_097_116, 9),                        // vxsat
+                RegisterEntry(118_120_114_109, 10));                          // vxrm
+        }
+        else
+        {
+            if (index < 20)
+            {
+                return PickFour(index,
+                    RegisterEntry(118_099_115_114, 15),       // vcsr
+                    RegisterEntry(118_108, 3104),             // vl
+                    RegisterEntry(118_116_121_112_101, 3105), // vtype
+                    RegisterEntry(118_108_101_110_098, 3106)); // vlenb
+            }
+            else
+            {
+                if (index < 24)
+                {
+                    return PickFour(index,
+                        RegisterEntry(100_099_115_114, 1968),                     // dcsr
+                        RegisterEntry(100_112_099, 1969),                         // dpc
+                        RegisterEntry(100_115_099_114_097_116_099_104_048, 1970), // dscratch0
+                        RegisterEntry(100_115_099_114_097_116_099_104_049, 1971)); // dscratch1
+                }
+                else { return 0; }
+            }
+        }
+    }
+}
