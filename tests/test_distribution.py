@@ -15,11 +15,34 @@ from cheriasm.__main__ import main
 from scripts import sync
 from tests.test_support import ROOT, TABLE, check_invalid_requests, load_single_row
 
+REVISION = "a" * 40
+MODULES = ("pin.py", "image.py", "dialect.py", "asm.py", "__init__.py")
+
+
+def _snapshot(tools: Path, contents: dict[str, bytes]) -> tuple[Path, Path]:
+    """Create a package and matching inventory independently of the Git exporter."""
+    package = tools / "cheriasm"
+    package.mkdir(parents=True)
+    manifest = tools / "cheriasm-pin.json"
+    files: dict[str, str] = {}
+    for name, data in contents.items():
+        (package / name).write_bytes(data)
+        files[name] = hashlib.sha256(data).hexdigest()
+    pin_data = {"repository": pin.REPOSITORY, "revision": REVISION, "files": files}
+    manifest.write_text(json.dumps(pin_data), encoding="utf-8")
+    return package, manifest
+
 
 class DistributionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
         self.directory = Path(self.enterContext(TemporaryDirectory()))
+
+    def assert_command_error(self, command: list[str], reason: str) -> None:
+        failed = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=False)
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn(reason, failed.stderr)
+        self.assertNotIn("Traceback", failed.stderr)
 
     def test_dialects_are_independent(self) -> None:
         raw = json.loads(TABLE.read_bytes())
@@ -83,46 +106,23 @@ class DistributionTests(unittest.TestCase):
         contents = output.read_bytes()
         loads = image.read_fixed_loads(contents)
         self.assertEqual(loads.segments[1].data, b"CheriAsm\0")
-        failed = subprocess.run(
-            [*command, "--section-limit", "4"],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertEqual(failed.returncode, 2)
-        self.assertIn("bounded section size", failed.stderr)
+        self.assert_command_error([*command, "--section-limit", "4"], "bounded section size")
         self.assertEqual(output.read_bytes(), contents)
 
     def test_cli_rejects_ambiguous_options_and_protects_inputs(self) -> None:
         check_invalid_requests(self, main, self.directory)
 
     def test_sync_cli_rejects_short_revision_before_writing(self) -> None:
-        failed = subprocess.run(
+        self.assert_command_error(
             [sys.executable, "scripts/sync.py", str(self.directory), "--revision", "abc1234"],
-            cwd=ROOT,
-            text=True,
-            capture_output=True,
-            check=False,
+            "full Git commit ID",
         )
-        self.assertEqual(failed.returncode, 2)
-        self.assertIn("full Git commit ID", failed.stderr)
-        self.assertNotIn("Traceback", failed.stderr)
         self.assertFalse(any(self.directory.iterdir()))
 
     def test_offline_pin_requires_complete_unambiguous_inventory(self) -> None:
-        package = self.directory / "cheriasm"
-        package.mkdir()
-        manifest = self.directory / "cheriasm-pin.json"
-        revision = "a" * 40
-        files: dict[str, str] = {}
-        for name in ("__init__.py", "asm.py", "dialect.py", "image.py", "pin.py", "py.typed"):
-            (package / name).touch()
-            files[name] = hashlib.sha256(b"").hexdigest()
-        data = {"repository": pin.REPOSITORY, "revision": revision, "files": files}
-        text = json.dumps(data)
-        manifest.write_text(text, encoding="utf-8")
-        self.assertEqual(pin.verify(self.directory), revision)
+        package, manifest = _snapshot(self.directory, dict.fromkeys((*MODULES, "py.typed"), b""))
+        text = manifest.read_text(encoding="utf-8")
+        self.assertEqual(pin.verify(self.directory), REVISION)
 
         (package / "py.typed").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "package differs"):
@@ -136,27 +136,19 @@ class DistributionTests(unittest.TestCase):
                     pin.verify(self.directory)
 
         (package / "asm.py").unlink()
-        del files["asm.py"]
+        data = json.loads(text)
+        del data["files"]["asm.py"]
         manifest.write_text(json.dumps(data), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "package differs"):
             pin.verify(self.directory)
 
     def test_verified_paths_copy_complete_snapshots(self) -> None:
-        revision = "a" * 40
-        modules = ("pin.py", "image.py", "dialect.py", "asm.py", "__main__.py", "__init__.py")
+        modules = (*MODULES, "__main__.py")
         for version, names in (("old", modules), ("typed", ("py.typed", *modules))):
             with self.subTest(version=version):
                 tools = self.directory / version
-                package = tools / "cheriasm"
-                (package / "__pycache__").mkdir(parents=True)
-                manifest = tools / "cheriasm-pin.json"
-                files: dict[str, str] = {}
-                for name in names:
-                    content = name.encode()
-                    (package / name).write_bytes(content)
-                    files[name] = hashlib.sha256(content).hexdigest()
-                data = {"repository": pin.REPOSITORY, "revision": revision, "files": files}
-                manifest.write_text(json.dumps(data), encoding="utf-8")
+                package, manifest = _snapshot(tools, {name: name.encode() for name in names})
+                (package / "__pycache__").mkdir()
 
                 paths = pin.verified_paths(tools)
                 self.assertEqual(paths, (manifest, *(package / name for name in sorted(names))))
@@ -165,7 +157,7 @@ class DistributionTests(unittest.TestCase):
                     target = copy / path.relative_to(tools)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(path.read_bytes())
-                self.assertEqual(pin.verify(copy), revision)
+                self.assertEqual(pin.verify(copy), REVISION)
                 (copy / "cheriasm" / names[0]).write_bytes(b"changed")
                 with self.assertRaisesRegex(ValueError, "package differs"):
                     pin.verified_paths(copy)
