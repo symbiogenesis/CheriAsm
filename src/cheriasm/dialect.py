@@ -71,7 +71,7 @@ class Slot:
 
     @cached_property
     def _span(self) -> int:
-        return _encoding.FieldSpan(max(self.width, 0), max(self.align, 0))
+        return _slot_start(self.width, self.align, True, False)[0]
 
     @cached_property
     def _fields(self) -> tuple[tuple[int, int, int], ...]:
@@ -177,8 +177,19 @@ def _slot_kinds(tag: int) -> tuple[str, ...]:
 _SHAPES: Final = frozendict((spec, _slot_kinds(tag)) for spec, tag in _TAGS.items())
 
 
-# The same field shapes recur across instruction rows. A failed
-# reservation raises before the cache can retain malformed coordinates.
+# Reuse common shapes across rows. Failed checks raise before either
+# cache can retain malformed field coordinates.
+@lru_cache(maxsize=512)
+def _slot_start(width: int, align: int, named: bool, duplicate: bool) -> tuple[int, int]:
+    alignment = max(align, 0)
+    span = _encoding.FieldSpan(max(width, 0), alignment)
+    start = _encoding.StartSlot(named, duplicate, span, alignment)
+    if start < 2:
+        reason = "invalid operand width or alignment" if start else "ambiguous operand name"
+        raise ValueError(reason)
+    return span, start - 2
+
+
 @lru_cache(maxsize=2048)
 def _reserve(used: int, source: int, width: int, piece: _Piece) -> tuple[int, int]:
     state = _encoding.ReserveSlice(used, source, width, *piece) if min(piece) >= 0 else 0
@@ -205,18 +216,11 @@ def _validate(row: Row) -> None:
     used = row.mask
     names: set[str] = set()
     for slot in row.slots:
-        start = _encoding.StartSlot(
-            bool(slot.name), slot.name in names, slot._span, max(slot.align, 0)
-        )
-        if start < 2:
-            raise ValueError(
-                "invalid operand width or alignment" if start else "ambiguous operand name"
-            )
+        span, source = _slot_start(slot.width, slot.align, bool(slot.name), slot.name in names)
         names.add(slot.name)
-        source = start - 2
         for piece in slot.pieces:
             used, source = _reserve(used, source, slot.width, piece)
-        if source != slot._span - 1:
+        if source != span - 1:
             raise ValueError("incomplete operand")
     if used != 0xFFFF_FFFF:
         raise ValueError("incomplete instruction")

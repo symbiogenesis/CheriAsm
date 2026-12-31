@@ -110,7 +110,9 @@ It compares symbols, bytes and first diagnostics with the
 [previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/e10e166596b6064c31cc49506ac0f98e81c33f81).
 The [assembly proofs](../tests/proofs/assembly.hf) check conflicts between
 definitions, assignment indices, the transition between layout passes
-and the number of whole instructions needed for padding. They assume
+and the number of whole instructions needed for padding. For any
+positive span, `truncation_spec` proves that the data bits fit and
+represent the signed value modulo that span. The proofs assume
 that the host reports the preceding definitions and address changes
 correctly.
 

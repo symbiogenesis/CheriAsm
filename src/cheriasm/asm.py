@@ -33,8 +33,13 @@ TEXT_BASE = 0x8000_0000
 DATA_BASE = 0x8000_8000
 
 _WORD = struct.Struct("<I")
+_DATA_PACKERS: Final = frozendict(
+    (s.size, s.pack_into)
+    for s in (struct.Struct("<B"), struct.Struct("<H"), _WORD, struct.Struct("<Q"))
+)
 CANONICAL_BITS: Final = 8 * _WORD.size
-MASK64 = (1 << 64) - 1
+_U64: Final = _encoding.DataSpan(8)
+MASK64 = _U64 - 1
 _PLACEMENT_ERRORS: Final = (
     "alignment exponent exceeds the bounded section size",
     "invalid alignment exponent",
@@ -419,10 +424,11 @@ class Assembler:
                 out[offset : offset + item.size] = item.payload
                 return
             width = item.size // len(item.args)
-            for i, arg in enumerate(item.args):
-                value = self._eval(arg, item, item.address + i * width)
-                bits = _encoding.DataBits(width, value < 0, abs(value))
-                out[offset : offset + width] = bits.to_bytes(width, "little")
+            span = _encoding.DataSpan(width)
+            pack = _DATA_PACKERS[width]
+            for arg in item.args:
+                value = self._eval(arg, item, section.addr + offset)
+                pack(out, offset, _encoding.DataBits(span, value < 0, abs(value)))
                 offset += width
             return
         pc = item.address
@@ -761,6 +767,13 @@ def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[st
     return out
 
 
+@lru_cache(maxsize=256)
+def _literal_escape(scalar: str | None) -> str | None:
+    """Cache one decoded scalar at a time, never a match or its source string."""
+    value = _encoding.LiteralEscape(scalar is not None, ord(scalar or "\0"))
+    return chr(value - 1) if value else None
+
+
 def _string(text: str, line: int, asm: Assembler) -> bytes:
     """Encode only after validating all quotes and escapes."""
 
@@ -768,11 +781,10 @@ def _string(text: str, line: int, asm: Assembler) -> bytes:
         return asm._error(line, f"expected a quoted string, got {text!r}")
 
     def escape(match: re.Match[str]) -> str:
-        scalar = match[1]
-        value = _encoding.LiteralEscape(scalar is not None, ord(scalar or "\0"))
-        if not value:
+        decoded = _literal_escape(match[1])
+        if decoded is None:
             raise invalid()
-        return chr(value - 1)
+        return decoded
 
     if asm.isa._literal is not None:
         if (decoded := asm.isa._literal(text)) is not None:
@@ -810,7 +822,7 @@ def _instructions(rd: int, plan: int) -> Iterator[Instr]:
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
-    bits = _encoding.DataBits(8, value < 0, abs(value))
+    bits = _encoding.DataBits(_U64, value < 0, abs(value))
     out.extend(_instructions(rd, dialect._load_plan(bits)))
 
 
@@ -822,7 +834,7 @@ def _load_operands(asm: Assembler, item: AssemblyItem, pc: int, error: str) -> t
 
 def _expand_li(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     rd, value = _load_operands(asm, item, pc, "li takes a register and a value")
-    bits = _encoding.DataBits(8, value < 0, abs(value))
+    bits = _encoding.DataBits(_U64, value < 0, abs(value))
     return list(_instructions(rd, asm.isa._load_plan(bits)))
 
 

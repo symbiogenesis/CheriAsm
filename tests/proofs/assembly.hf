@@ -36,3 +36,17 @@ public bool fill_spec(bool executable, Nat here, Nat size)
     }
     else { return result == 1; }
 }
+
+// Truncation always fits the destination. A negative value contributes
+// the additive inverse of its magnitude modulo the span.
+public bool truncation_spec(Nat span, bool negative, Nat magnitude)
+{
+    let bits = DataBits(span, negative, magnitude);
+    if (span == 0) { return bits == 0; }
+    else
+    {
+        return bits < span &&
+               ((!negative && bits == magnitude % span) ||
+                (negative && (bits + magnitude) % span == 0));
+    }
+}

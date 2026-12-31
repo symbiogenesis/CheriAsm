@@ -107,6 +107,15 @@ class DialectTests(unittest.TestCase):
             ):
                 self.load_table(**fields)
 
+    def test_shared_slot_geometry_preserves_name_checks(self) -> None:
+        self.load_table()
+        for name in ("target", ""):
+            other = {**self.slot, "name": name, "pieces": [[3, 2, 2, 1]]}
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "ambiguous operand"):
+                self.load_table(
+                    mask=0xFFFF_FFF0, slots=[self.slot, other], signature=["sym", "sym"]
+                )
+
     def test_table_geometry_requires_disjoint_complete_fields(self) -> None:
         full = (1 << 32) - 1
         # The largest possible pair of coverage masks must survive packing.

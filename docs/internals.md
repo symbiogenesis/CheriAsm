@@ -14,7 +14,8 @@ ordinary runs in one transition and uses built-in splits for simple lines.
 HoldFast classifies the punctuation for those operations, checks string
 boundaries and validates each escape. Strings and characters share an
 escape mapping. An unknown escape drops the backslash and keeps the next
-character.
+character. The host caches individual decoded escapes without retaining
+the source string.
 
 The [directive planner](../src/holdfast/directives.hf) checks operand counts,
 selects diagnostics and returns the section, symbol or payload action.
@@ -115,8 +116,9 @@ checking operand width and alignment, it reserves each slice against
 two maps of occupied bits.
 One starts with the fixed instruction bits. The other starts with the
 implicit zeroes below the operand alignment. Reserving a field requires
-equal widths and a free run in both maps. The host caches only accepted
-reservations and requires complete coverage before admitting the row.
+equal widths and a free run in both maps. Python reuses successful slot
+and slice checks across rows and requires complete coverage before
+admitting the row.
 
 The [encoder](../src/holdfast/encoding.hf) checks alignment and signed
 or unsigned range, converts negative operands to two's complement, and
