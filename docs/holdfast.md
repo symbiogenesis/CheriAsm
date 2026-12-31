@@ -1,7 +1,8 @@
 # Developing with HoldFast
 
-CheriAsm ships [Python bindings](../src/cheriasm/_encoding.py) generated
-from [HoldFast sources](../src/holdfast). Ordinary assembly needs only
+Edit the [HoldFast sources](../src/holdfast) to change how CheriAsm
+assembles code. The wheel and [pinned Git snapshots](consumers.md)
+include all four generated Python modules. Ordinary assembly needs only
 Python. See [how the assembler works](internals.md) for the role of each
 module.
 
@@ -19,32 +20,61 @@ Use these checks when you change the bindings or their inputs.
 
 Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/0f9243480a2cdd1ed988f92738842f195b56ee5c)**
 with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/0f9243480a2cdd1ed988f92738842f195b56ee5c/tools/README.md#native-tooling).
-The adapter imports the checkout's Python code and uses its pure evaluator
-internals. The linked revision was tested with Python 3.15.3 and WSL.
-The commands assume sibling CheriAsm and HoldFast checkouts. Run them
-from the CheriAsm root.
+The scripts import Python code from that checkout. Use HoldFast's pinned
+Python 3.15.3. On Windows, the generator runs the native parsers in WSL
+automatically. On Linux or inside WSL, use HoldFast's locked Python
+environment. Run the commands from the CheriAsm root with HoldFast in a
+sibling directory.
+
+## Which source to edit
+
+| Task | HoldFast input | Generated Python |
+| --- | --- | --- |
+| Scan source, evaluate expressions, expand instructions, settle layout and emit sections | [asm.hf](../src/holdfast/asm.hf) | [_asm.py](../src/cheriasm/_asm.py) |
+| Decode and validate table rows, check guards, encode and match words | [dialect.hf](../src/holdfast/dialect.hf) | [_dialect.py](../src/cheriasm/_dialect.py) |
+| Write ELF files, read physical loads and verify section bytes | [image.hf](../src/holdfast/image.hf) | [_image.py](../src/cheriasm/_image.py) |
+| Change a pure rule such as field insertion or alignment | Modules listed in `PURE` in the [generator](../scripts/generate_holdfast.py) | [_encoding.py](../src/cheriasm/_encoding.py) |
+
+The first three modules use HoldFast's experimental hosted functions.
+The development parser reads their syntax. `toolchain.surface_host.emit`
+checks names, scope and assignment syntax and emits Python. The generator
+binds `Host` to the matching [Python API module](../src/cheriasm). These
+functions use Python semantics for integers, collections and method calls.
+Run `uv run --locked ty check` to check the generated types alongside the
+API. This syntax-only path skips HoldFast elaboration, ownership checks,
+effect checks and proof generation.
+
+For the pure modules, the generator calls HoldFast's `check_source` and
+passes the checked functions to `toolchain.pure_host.emit`. They operate on
+natural numbers and Booleans. The generator builds spelling tables from
+functions that take no arguments and return `Nat`. For example,
+`DotP2align` supplies the tag for `.p2align`, `ExpandMv` supplies the
+template for `mv`, and `OpcodeAddi` identifies its destination instruction.
+The `Form` prefix in `immediate.hf` identifies opcodes used by `li` and `la`.
+
+[bounded.hf](../src/holdfast/bounded.hf) supplies the optional
+[native comparison](#compare-native-packing). It compiles to C11 during
+that check and contributes no code to the four Python modules.
 
 ## Regenerate or compare the bindings
 
-Edit the relevant `.hf` source in [src/holdfast](../src/holdfast).
-The [generator](../scripts/generate_holdfast.py)
-checks each module with HoldFast's `check_source` and passes the result
-to `toolchain.pure_host.emit`. It records the source digests and builds
-spelling tables from checked functions that take no arguments and return
-`Nat`. In `directives.hf`, `DotP2align` supplies the tag for `.p2align`.
-In `pseudo.hf`, `ExpandMv` supplies the template for `mv` and `OpcodeAddi`
-identifies its destination instruction. The `Form` prefix in `immediate.hf`
-identifies opcodes used by `li` and `la`.
-Commit the regenerated module with the sources.
-Consumers verify the module through the same inventory as the rest
-of the package.
+The first command compares all four files byte for byte. Remove `--check`
+to regenerate them. Each file records the SHA-256 of its HoldFast inputs.
+Commit changed outputs with their sources so consumers can verify them
+through the [package inventory](consumers.md#update-and-check-the-pin).
 
-These commands check the generated file and compare the encoders. To
-regenerate the file, remove `--check` from the first command.
+On Windows, run both checks with uv.
 
 ```console
 uv run --locked --python 3.15.3 python -B scripts/generate_holdfast.py --holdfast-root ../HoldFast --check
 uv run --locked --python 3.15.3 python -B scripts/check_holdfast.py --holdfast-root ../HoldFast
+```
+
+On Linux or inside WSL, run the same checks in HoldFast's environment.
+
+```console
+python3 -B scripts/generate_holdfast.py --holdfast-root ../HoldFast --check
+python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast
 ```
 
 The [comparison](../scripts/check_holdfast.py) exercises every bundled row,
@@ -68,15 +98,16 @@ own source and table. It accepts the same source, table, output and
 uv run --locked --python 3.15.3 python -B scripts/assemble_holdfast.py examples/copy.s --table examples/dialect-table.json -o copy.elf --holdfast-root ../HoldFast
 ```
 
-By default the command evaluates the packing and immediate modules directly.
-It uses the generated bindings for fixed templates and ELF policy.
-On Linux or in WSL, choose at most one of these options.
+By default the command evaluates the pure packing and immediate modules
+directly. It still uses the generated assembler, dialect and ELF modules.
+On Linux or in WSL, replace `uv run --locked --python 3.15.3 python` with
+`python3` in HoldFast's environment and choose at most one of these options.
 
 - `--prove` [replays the proofs](#replay-the-operand-proofs) for the pure
   packing translation before assembly.
 - `--native` selects the [compiled encoder](#compare-native-packing).
-  A compiled scanner handles comments and operand groups. It validates and
-  decodes string arguments in one pass through a private UTF-8 buffer.
+  Compiled functions scan comments and operand groups, tokenize
+  expressions and decode string arguments in a private UTF-8 buffer.
   The immediate and section planners still use the generated bindings.
 
 If the requested encoder fails to load, assembly stops. Run
@@ -155,8 +186,10 @@ all of its slices, including scattered branch and jump fields. The
 scanner checks the start offset in a UTF-8 span and returns an absolute
 byte offset or a diagnostic for the current group. The string decoder compacts a
 writable span in place, returning its full input length on refusal.
-The adapter discards rejected scratch bytes. The comparison checks refusals, words
-and complete ELF bytes across all three paths.
+The adapter discards rejected scratch bytes. The compiled lexer marks
+token boundaries in a separate buffer using the same transition table
+as the hosted assembler. The comparison checks refusals, words and
+complete ELF bytes across all three paths.
 
 To use the compiled encoder directly, import `with_native` from
 `scripts.check_holdfast` and substitute `with_native(table, Path("../HoldFast"))`

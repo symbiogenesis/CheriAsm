@@ -12,7 +12,7 @@ Use Git and trusted local checkouts of
 and [HoldFast](holdfast.md#prerequisites). Set up the
 [proof tools](holdfast.md#replay-the-operand-proofs) and
 [native compiler](holdfast.md#compare-native-packing) on Linux or in WSL.
-From the CheriAsm root, run the following command.
+Use HoldFast's locked Python environment from the CheriAsm root.
 
 ```console
 python3 -B scripts/check_holdfast.py --qualify --holdfast-root ../HoldFast --freehold-root ../FreeHold
@@ -25,9 +25,10 @@ staged, modified or untracked files under `tools/`. Ignored build
 caches are allowed. The report records the commit and pin digest.
 
 Capture standard output and require exit status zero. A successful run
-writes a `cheriasm-packing/11` JSON report with digests of the inputs,
-translation, generated proofs, native artifact, and ELF files. It also
-records proof names, coverage, and control results.
+writes a `cheriasm-packing/11` JSON report. The input digests include
+the pure, hosted and bounded sources, both Python emitters and all four
+generated modules. The report also records translation, proof, native
+artifact and ELF digests, proof names, coverage and control results.
 
 ## Update a pin or table
 
@@ -47,27 +48,33 @@ the corresponding `TABLES` entry.
 
 ## Checks and limits
 
-The report covers the selected snapshots and host tools. The field tests
-sample combinations of operands. All three paths share the table parser,
-generated guard and PC bindings, assembler, and ELF writer. The proofs
-exclude the host emitter, pseudoinstruction plans, native equivalence, and
-execution under Sail.
+Qualification regenerates the [four Python modules](holdfast.md#which-source-to-edit)
+and checks them byte for byte. All three encoding paths share the hosted
+assembler, dialect loader and ELF writer. Frozen result digests check
+their behavior. Direct evaluator comparisons cover calls to pure rules.
+Run [the development checks](development.md#development-checks) separately
+to type-check the generated Python with its host API.
+
+The field tests sample combinations of operands. The proofs cover
+selected pure translations. They leave hosted functions, both Python emitters,
+pseudoinstruction plans, native equivalence and execution under Sail
+outside their scope.
 
 ### Instruction encodings
 
 The command performs the fresh [proof replay](holdfast.md#replay-the-operand-proofs)
 and [native build](holdfast.md#compare-native-packing). On each table it compares
 the generated bindings, direct evaluator and compiled packing functions.
-It checks the generated module byte for byte. It exercises every row
-and varies one slot at a time, covering individual encoded bits, bounds,
-misalignment and explicit guard values. Refusal diagnostics must match.
+It exercises every row and varies one slot at a time, covering individual
+encoded bits, bounds, misalignment and explicit guard values. Refusal
+diagnostics must match.
 It reads back each accepted word bit by bit against the table and compares
 complete ELF bytes and executable entries for [copy.s](../examples/copy.s), [packing.s](../examples/packing.s)
 and [immediate.s](../examples/immediate.s).
 
 The native vector checks include a full 32-bit field, a 32-slice bit
 reversal and malformed shifts, widths, lengths and destination conflicts.
-The host validates table coverage before calling this interface.
+The hosted dialect validates table coverage before calling this interface.
 
 ### Registers and operands
 
@@ -113,7 +120,7 @@ definitions, assignment indices, the transition between layout passes
 and the number of whole instructions needed for padding. For any
 positive span, `truncation_spec` proves that the data bits fit and
 represent the signed value modulo that span. The proofs assume
-that the host reports the preceding definitions and address changes
+that the assembler reports the preceding definitions and address changes
 correctly.
 
 The layout and scanner comparisons use [the previous
@@ -145,7 +152,7 @@ diagnostic precedence and initialization of the operand bit map.
 
 The lexer checks compare every transition and acceptance tag with the
 direct evaluator. They compare the complete token streams and invalid
-suffixes of both paths against the [previous lexer](https://github.com/symbiogenesis/CheriAsm/tree/2996a86ee3d07fa1f472005aa9a9b279db58392e).
+suffixes of the hosted and native lexers against the [previous lexer](https://github.com/symbiogenesis/CheriAsm/tree/2996a86ee3d07fa1f472005aa9a9b279db58392e).
 Both lexers feed the expression checks.
 
 The expression checks compare values and first errors with [the
@@ -167,7 +174,7 @@ assembler](https://github.com/symbiogenesis/CheriAsm/tree/4e35d6a7654195c275b212
 They vary PC, displacement, sign, alignment, rule polarity, duplicates
 and large alternatives. Every four-bit pattern is checked. The proofs
 cover exact displacement subtraction, signed pattern recovery and the
-two-candidate rule decision. The host index and supplied slot geometry
+two-candidate rule decision. The hosted binary search and supplied slot geometry
 remain outside these proofs.
 
 ### ELF files
