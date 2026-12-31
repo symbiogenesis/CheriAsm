@@ -22,10 +22,12 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
+from scripts.generate_holdfast import HOLDFAST
 from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
 
 SCRIPTS = Path(__file__).resolve().parent
+PROOFS = SCRIPTS.parent / "tests/proofs"
 EXAMPLES = SCRIPTS.parent / "examples"
 THEOREMS = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
 
@@ -154,14 +156,12 @@ class _NativeDialect(dialect.Dialect):
 
 def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
     """Compile the u64 specialization and keep only the loaded Linux library in memory."""
-    native, _ = _compile_native(
-        isa, root, (SCRIPTS / "bounded.hf").read_bytes(), (SCRIPTS / "encoding_abi.c").read_bytes()
-    )
+    native, _ = _compile_native(isa, root, (HOLDFAST / "bounded.hf").read_bytes())
     return native
 
 
 def _compile_native(
-    isa: dialect.Dialect, root: Path, bounded: bytes, abi: bytes
+    isa: dialect.Dialect, root: Path, bounded: bytes
 ) -> tuple[_NativeDialect, dict[str, str]]:
     if sys.platform != "linux" or ctypes.sizeof(ctypes.c_ulong) != 8:
         raise ValueError("run --native on LP64 Linux or in WSL")
@@ -170,34 +170,44 @@ def _compile_native(
         raise ValueError("--native requires a C11 compiler named cc")
     _toolchain(root)
     lowering = import_module("toolchain.sync_lowering")
+    hosted = import_module("toolchain.hosted")
     with TemporaryDirectory(prefix="cheriasm-native-") as tmp:
         source = Path(tmp) / "bounded.c"
         library = Path(tmp) / "encoder.so"
         module = Path(tmp) / "bounded.hf"
-        shim = Path(tmp) / "encoding_abi.c"
         module.write_bytes(bounded)
-        shim.write_bytes(abi)
-        lowering.lower_file(root.resolve(), module, output_c=source)
+        receipt = lowering.lower_file(root.resolve(), module, output_c=source)
+        lowered = source.read_bytes()
+        if receipt["source_sha256"] != hashlib.sha256(bounded).hexdigest() or (
+            receipt["lowered_c_sha256"] != hashlib.sha256(lowered).hexdigest()
+        ):
+            raise ValueError("HoldFast lowering differs from its receipt")
+        exports = (
+            hosted.span_export("Pack", ("u64", "u64", "u64", "bool", "bool", "u64"), result="u64")
+            + hosted.span_export("Scan", ("usize", "bool"))
+            + hosted.span_export("DecodeLiteral", writable=True)
+        ).encode()
+        source.write_bytes(lowered + exports)
         command = [
             cc,
             "-std=c11",
             "-fPIC",
             "-shared",
-            "-include",
+            "-O2",
             str(source),
-            str(shim),
             "-o",
             str(library),
         ]
         subprocess.run(command, check=True, timeout=60)
         loaded = ctypes.CDLL(str(library))
         artifacts = {
-            "lowered_c": hashlib.sha256(source.read_bytes()).hexdigest(),
+            "lowered_c": hashlib.sha256(lowered).hexdigest(),
+            "exports": hashlib.sha256(exports).hexdigest(),
             "library": hashlib.sha256(library.read_bytes()).hexdigest(),
         }
 
     word = ctypes.c_ulong
-    loaded.encode_slot.argtypes = [
+    loaded.hf_Pack.argtypes = [
         ctypes.c_char_p,
         word,
         word,
@@ -207,17 +217,28 @@ def _compile_native(
         ctypes.c_int,
         word,
     ]
-    loaded.encode_slot.restype = word
-    loaded.scan_group.argtypes = [ctypes.c_char_p, word, word, ctypes.c_int]
-    loaded.scan_group.restype = word
-    loaded.decode_literal.argtypes = [ctypes.POINTER(ctypes.c_char), word]
-    loaded.decode_literal.restype = word
+    loaded.hf_Pack.restype = word
+    loaded.hf_Scan.argtypes = [ctypes.c_char_p, word, word, ctypes.c_int]
+    loaded.hf_Scan.restype = word
+    loaded.hf_DecodeLiteral.argtypes = [ctypes.POINTER(ctypes.c_char), word]
+    loaded.hf_DecodeLiteral.restype = word
+
+    refused = (1 << 64) - 1
+    if (
+        loaded.hf_Pack(None, 0, 0, 2, 1, 0, 0, 0) != refused
+        or loaded.hf_DecodeLiteral(None, 0) != refused
+        or loaded.hf_Scan(None, 0, 0, 0) != refused
+        or loaded.hf_Scan(b"", 0, 1, 0) != refused
+        or loaded.hf_Scan(b"", 0, 0, 2) != refused
+        or loaded.hf_Scan(b",", 1, 1, 0) != 1
+    ):
+        raise ValueError("invalid HoldFast byte span boundary")
 
     def pack(fields: bytes, *args: int | bool) -> int:
         if type(fields) is not bytes:
             raise ValueError("expected an immutable vector of field coordinates")
         _check_abi(args)
-        result = loaded.encode_slot(fields, len(fields), *args)
+        result = loaded.hf_Pack(fields, len(fields), *args)
         if type(result) is not int:
             raise ValueError("expected a u64 from Pack")
         return result
@@ -227,7 +248,7 @@ def _compile_native(
         length = len(data)
         start = 0
         while True:
-            stop = loaded.scan_group(data, length, start, comments)
+            stop = loaded.hf_Scan(data, length, start, comments)
             if stop in (length + 1, length + 2):
                 raise ValueError(asm._SCAN_ERRORS[stop - length + 5])
             if not start <= stop <= length:
@@ -246,7 +267,7 @@ def _compile_native(
             data = text.encode("utf-8", "surrogatepass")
             strict = False
         scratch = ctypes.create_string_buffer(data, len(data))
-        count = loaded.decode_literal(scratch, len(data))
+        count = loaded.hf_DecodeLiteral(scratch, len(data))
         if count == len(data):
             return None
         if not 0 <= count <= len(data) - 2:
@@ -259,9 +280,9 @@ def _compile_native(
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:
     """Use a trusted HoldFast checkout. Parse and elaborate once per encoder."""
-    candidate, gallina = _prepare_pure(isa, root, (SCRIPTS / "encoding.hf").read_bytes())
+    candidate, gallina = _prepare_pure(isa, root, (HOLDFAST / "encoding.hf").read_bytes())
     if prove:
-        _prove(gallina, (SCRIPTS / "EncodingProofs.v").read_bytes())
+        _prove(gallina, (PROOFS / "EncodingProofs.v").read_bytes())
     return candidate
 
 
@@ -270,7 +291,7 @@ def _prepare_pure(
 ) -> tuple[_EvaluatedDialect, str]:
     call, gallina = _evaluator(root, source)
     if immediate is None:
-        immediate = (SCRIPTS / "immediate.hf").read_bytes()
+        immediate = (HOLDFAST / "immediate.hf").read_bytes()
     plan, _ = _evaluator(root, immediate)
     return _EvaluatedDialect(isa.table, call, plan), gallina
 

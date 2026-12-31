@@ -109,15 +109,19 @@ public u64 Pack(in Span<byte> fields, u64 word, u64 span, u64 alignment,
 // UTF-8 never places ASCII punctuation inside a multi-byte encoding.
 // Return the index of the first unquoted comment marker or top-level
 // comma, length for a complete group, or length plus 1 or 2 for errors.
-// The LP64 adapter supplies a readable slice of at most 2^63 - 1 bytes.
-public usize Scan(in Span<byte> data, bool comments)
+// Check the offset before reading. Keep absolute offsets and reserve
+// the top usize for invalid span geometry, separate from syntax errors.
+public usize Scan(in Span<byte> data, usize start, bool comments)
     ~> reads(data)
-    requires data.CanRead && data.Length <= 0x7FFFFFFFFFFFFFFFusize
 {
+    if (!data.CanRead || start > data.Length || data.Length > 0x7FFFFFFFFFFFFFFFusize)
+    {
+        return 0xFFFFFFFFFFFFFFFFusize;
+    }
     var usize depth = 0usize;
     var u8 quote = 0u8;
     var bool escaped = false;
-    foreach (let i in 0usize..data.Length)
+    foreach (let i in start..data.Length)
     {
         let code = data[i];
         if (quote != 0u8)

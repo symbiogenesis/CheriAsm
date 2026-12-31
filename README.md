@@ -53,19 +53,19 @@ Both tools use the minimum Python version from [`pyproject.toml`](pyproject.toml
 
 The CLI, wheel and pinned packages use the same
 [generated host bindings](src/cheriasm/_encoding.py). A cold checkout
-needs only Python. The [encoder](scripts/encoding.hf) checks alignment
+needs only Python. The [encoder](src/holdfast/encoding.hf) checks alignment
 and signed or unsigned range, converts negative operands to two's
 complement and inserts disjoint fields. Reversing the source and
 destination units reads back fields for guard checks.
 
-The [field validator](scripts/layout.hf) checks the operand width and
+The [field validator](src/holdfast/layout.hf) checks the operand width and
 alignment and reserves each slice against two maps of occupied bits.
 One starts with the fixed instruction bits. The other starts with the
 implicit zeroes below the operand alignment. Reserving a field requires
 equal widths and a free run in both maps. The host caches only accepted
 reservations and requires complete coverage before admitting the row.
 
-The [operand functions](scripts/expression.hf) subtract the PC before
+The [operand functions](src/holdfast/expression.hf) subtract the PC before
 applying a target guard. Guards compare exact signed values before field
 masking. Reverse matching sign-extends a recovered pattern and refuses a
 failed read even for an exclusion rule. Both consumer tables need at most
@@ -73,7 +73,7 @@ two alternatives per rule. Longer lists use a sorted index and binary
 search to select the candidate for HoldFast to compare. Misalignment
 takes precedence over the diagnostic for an out-of-range operand.
 
-The [immediate planner](scripts/immediate.hf) chooses the instruction
+The [immediate planner](src/holdfast/immediate.hf) chooses the instruction
 sequence. For `li` it rounds signed low fields, folds trailing zeroes
 into each shift, skips zero addends and stops at a signed 32-bit base.
 Three reductions suffice for any 64-bit value. For `la` it checks the
@@ -81,7 +81,7 @@ signed high and low displacement window before emitting the two parts.
 The adapter unpacks each 23-bit record into an opcode and its operands.
 It caches immutable `li` plans and computes slot geometry on first use.
 
-The [fixed templates](scripts/pseudo.hf) select the opcode, operand
+The [fixed templates](src/holdfast/pseudo.hf) select the opcode, operand
 order, literal arguments and register, CSR or expression inputs for
 each single-instruction alias. The host decodes each template once
 and resolves its arguments in output order. This preserves which
@@ -89,18 +89,18 @@ operand a diagnostic names when both reversed branch sources are
 invalid. The ordering-set function handles repeated letters and the
 bare `fence` default.
 
-The [source scanner](scripts/scanner.hf) handles quote escapes, nested
+The [source scanner](src/holdfast/scanner.hf) handles quote escapes, nested
 parentheses, operand delimiters and both comment forms. The host skips
 ordinary runs in one transition and uses built-in splits for simple lines.
 The string and character decoders share an escape mapping. An unknown
 escape drops the backslash and keeps the next character. String runs
 without backslashes bypass escape processing.
-The [section planner](scripts/layout.hf) advances each section cursor,
+The [section planner](src/holdfast/layout.hf) advances each section cursor,
 including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
 preserve the diagnostic order for budgets, alignment and address limits.
 
-The [expression machine](scripts/expression.hf) chooses when to push
+The [expression machine](src/holdfast/expression.hf) chooses when to push
 or reduce an operator, close a group or report a syntax error. Prefix
 operators bind first. Binary operators of the same precedence associate
 to the left. The machine checks bounded widths after a complete prefix
@@ -117,7 +117,7 @@ uses the interpreter recursion limit. Each pending operator costs one
 level, each parenthesis pair costs two, and the outer level costs one.
 The cutoff no longer depends on how many Python frames the caller used.
 
-The [ELF policy](scripts/elf.hf) chooses section and table alignment,
+The [ELF policy](src/holdfast/elf.hf) chooses section and table alignment,
 checks table and load extents and enforces the fixed-image permission
 rules. The writer shares each placement between both headers. HoldFast
 packs the ELF file header, program headers, section headers and symbol
@@ -215,8 +215,8 @@ python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --prove
 ```
 
 The runner gives Rocq the Gallina emitted while preparing the evaluator
-for [encoding.hf](scripts/encoding.hf). It compiles that translation and
-[the proofs](scripts/EncodingProofs.v) without the proof cache, checks
+for [encoding.hf](src/holdfast/encoding.hf). It compiles that translation and
+[the proofs](tests/proofs/EncodingProofs.v) without the proof cache, checks
 `Print Assumptions` for every theorem and runs `rocqchk`. Any unexpected
 assumption fails the command.
 
@@ -247,16 +247,17 @@ run both checks together with
 python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --native --prove
 ```
 
-`--native` adds the [bounded HoldFast encoder](scripts/bounded.hf) to the
-generated binding and evaluator comparisons. It lowers the `u64` functions to C,
-compiles them with [the ABI shim](scripts/encoding_abi.c), and
-loads the library through `ctypes`. The temporary directory is removed
+`--native` adds the [bounded HoldFast encoder](src/holdfast/bounded.hf) to the
+generated binding and evaluator comparisons. HoldFast lowers the bounded
+functions to C11 and generates the byte-span entry points. The adapter
+checks the source and output against the lowering receipt, compiles the
+combined unit and loads it through `ctypes`. The temporary directory is removed
 after loading. The adapter rejects arguments outside the unsigned 64-bit
 range before conversion, so an oversized magnitude cannot wrap into a
 legal immediate. Each slot uses a cached vector of destination shifts,
 source shifts and widths. A single call fits the operand and inserts
 all of its slices, including scattered branch and jump fields. The
-scanner reads a bounded UTF-8 span and returns a byte offset or a
+scanner checks the start offset in a UTF-8 span and returns an absolute byte offset or a
 diagnostic for the current group. The string decoder compacts a
 writable span in place, returning its full input length on refusal.
 The adapter discards rejected scratch bytes. The comparison checks refusals, words
@@ -328,7 +329,7 @@ assembler](https://github.com/symbiogenesis/CheriAsm/tree/53686483c3a77c04cb54fd
 as the source of frozen result digests. They compare distinct binding
 calls with pure evaluation and replay the scanner cases through the
 native adapter, including quoted Unicode, embedded NUL and long escapes.
-The [layout proofs](scripts/LayoutProofs.v) characterize successful
+The [layout proofs](tests/proofs/LayoutProofs.v) characterize successful
 advances, prove that positive alignments reach a multiple and show that
 the chosen padding is minimal. They cover the translated arithmetic.
 The parser, layout iteration and native scanner remain outside the proofs.
@@ -351,7 +352,7 @@ previous parser](https://github.com/symbiogenesis/CheriAsm/tree/8755a07a444cf47f
 They exercise every binary pair, prefix chains, signed operands, malformed
 input, forward names and width boundaries in provisional and strict
 modes. They compare each distinct transition and arithmetic call with
-the direct evaluator. The [expression proofs](scripts/ExpressionProofs.v)
+the direct evaluator. The [expression proofs](tests/proofs/ExpressionProofs.v)
 cover binary reduction versus push at the declared precedences, signed
 encoding, addition, prefix operations and floor division with remainder.
 The complete stack machine, lexer and host primitives remain outside
@@ -375,7 +376,7 @@ The ELF reader checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
 and check the accepted results and first diagnostics against the previous
-readers. [Five ELF proofs](scripts/ElfProofs.v) replay on the freshly
+readers. [Five ELF proofs](tests/proofs/ElfProofs.v) replay on the freshly
 translated ELF module. `load_extent` characterizes file and address
 bounds. `carrier_spec` characterizes a complete, unique read-only
 mapping given the prior-load flag. `carrier_bounds` puts the resulting

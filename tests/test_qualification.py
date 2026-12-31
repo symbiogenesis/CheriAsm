@@ -37,7 +37,7 @@ class QualificationTests(unittest.TestCase):
     def test_checked_in_bindings_and_immediate_sequences(self) -> None:
         artifact = generate.TARGET.read_bytes()
         for name in generate.SOURCES:
-            digest = qualification._digest((generate.SCRIPTS / name).read_bytes())
+            digest = qualification._digest((generate.HOLDFAST / name).read_bytes())
             self.assertIn(f"# {name} sha256 {digest}\n".encode(), artifact)
         with (
             patch.object(generate, "render", return_value=artifact),
@@ -216,7 +216,8 @@ class QualificationTests(unittest.TestCase):
 
     def test_negative_control_rejects_an_unrelated_failure_or_survival(self) -> None:
         inputs = {
-            name: (hf.SCRIPTS / name).read_bytes() for name in ("encoding.hf", "EncodingProofs.v")
+            "encoding.hf": (hf.HOLDFAST / "encoding.hf").read_bytes(),
+            "EncodingProofs.v": (hf.PROOFS / "EncodingProofs.v").read_bytes(),
         }
         isa = dialect.Dialect({})
         mutated = Mock()

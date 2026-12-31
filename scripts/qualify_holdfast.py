@@ -816,7 +816,7 @@ def _controls(
     bounded = _change(
         inputs["bounded.hf"], b"field.SaturatingMul(wordUnit)", b"field.SaturatingMul(1u64)"
     )
-    native, _ = hf._compile_native(reference, root, bounded, inputs["encoding_abi.c"])
+    native, _ = hf._compile_native(reference, root, bounded)
     probe = "addi x14, x0, 8"
     if native.encode("addi", [14, 0, 8], PC) != 19 + 14 + 8:
         raise ValueError("changed native field placement was not exercised")
@@ -844,22 +844,27 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
                 "__init__.py",
                 "pure_host.py",
                 "sync_lowering.py",
+                "hosted.py",
+                "runtime_primitives.py",
                 "rocq_cache.py",
                 "solver_ledger.py",
+            )
+        },
+        **{name: hf.HOLDFAST / name for name in (*generate.SOURCES, "bounded.hf")},
+        **{
+            name: hf.PROOFS / name
+            for name in (
+                "EncodingProofs.v",
+                "ElfProofs.v",
+                "LayoutProofs.v",
+                "ExpressionProofs.v",
             )
         },
         **{
             name: hf.SCRIPTS / name
             for name in (
-                *generate.SOURCES,
                 "holdfast-revision",
                 "generate_holdfast.py",
-                "EncodingProofs.v",
-                "ElfProofs.v",
-                "LayoutProofs.v",
-                "ExpressionProofs.v",
-                "bounded.hf",
-                "encoding_abi.c",
                 "check_holdfast.py",
                 "qualify_holdfast.py",
             )
@@ -881,7 +886,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     readers = _compare_elf(policy, writer=False)
     hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
     hf._prove(gallina, data["EncodingProofs.v"])
-    native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
+    native, artifacts = hf._compile_native(first, root, data["bounded.hf"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
     dialect._field_span.cache_clear()
@@ -967,7 +972,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/7",
+        "schema": "cheriasm-packing/8",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
