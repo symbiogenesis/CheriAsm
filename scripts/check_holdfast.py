@@ -21,6 +21,7 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
+from cheriasm.__main__ import DEFAULT_SECTION_LIMIT
 from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
 from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
@@ -344,13 +345,8 @@ def _compile_native(
             start = token.end()
         return tuple(tokens)
 
-    cached = lru_cache(maxsize=512)(lex)
-
-    def tokenize(text: str) -> tuple[asm.Token, ...]:
-        return cached(text) if len(text) <= 256 else lex(text)
-
     return _NativeDialect(
-        isa.table, pack, _scanner=scan, _literal=literal, _lexer=tokenize
+        isa.table, pack, _scanner=scan, _literal=literal, _lexer=asm._cached_lexer(lex)
     ), artifacts
 
 
@@ -403,7 +399,7 @@ def _evaluator(root: Path, source: bytes) -> tuple[Callable[..., int], str]:
 
 
 def assemble(isa: dialect.Dialect, source: str) -> bytes:
-    unit = asm.Assembler(source, isa=isa, section_limit=16 * 1024 * 1024)
+    unit = asm.Assembler(source, isa=isa, section_limit=DEFAULT_SECTION_LIMIT)
     return image.elf_bytes(*unit.assemble(record_sites=False))
 
 

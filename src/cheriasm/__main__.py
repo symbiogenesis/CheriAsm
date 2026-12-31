@@ -8,6 +8,8 @@ from pathlib import Path
 lazy from .asm import assemble_file
 lazy from .dialect import AsmError, Dialect, load
 
+DEFAULT_SECTION_LIMIT = 16 * 1024 * 1024
+
 
 class AssemblyArgs(argparse.Namespace):
     source: Path
@@ -27,8 +29,8 @@ def assembly_parser(description: str | None) -> argparse.ArgumentParser:
     parser.add_argument(
         "--section-limit",
         type=int,
-        default=16 * 1024 * 1024,
-        help="maximum bytes per section (default 16777216)",
+        default=DEFAULT_SECTION_LIMIT,
+        help="maximum bytes per section (default %(default)s)",
     )
     return parser
 

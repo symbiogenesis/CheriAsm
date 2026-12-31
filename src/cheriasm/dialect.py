@@ -47,6 +47,10 @@ class AsmError(Exception):
         super().__init__(f"{location}: {detail}" if location is not None else detail)
 
 
+def _operand_count(name: str, wanted: int, given: int) -> str:
+    return f"{name} takes {wanted} operands, given {given}"
+
+
 # ---------------------------------------------------------------------------
 # Encoding table structures
 
@@ -371,7 +375,7 @@ class Dialect:
             raise AsmError(f"no instruction {mnemonic}")
         row = self.table[mnemonic]
         if len(operands) != len(row.slots):
-            raise AsmError(f"{mnemonic} takes {len(row.slots)} operands, given {len(operands)}")
+            raise AsmError(_operand_count(mnemonic, len(row.slots), len(operands)))
         if type(pc) is not int:
             raise AsmError("instruction address must be an integer")
         word = row.word

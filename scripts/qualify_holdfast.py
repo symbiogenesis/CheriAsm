@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from types import ModuleType
 from unittest.mock import patch
 
+from cheriasm import __main__ as cli
 from cheriasm import _encoding, _json, asm, dialect, image
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
@@ -936,11 +937,10 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     paths = {
         **{name: base / "tools/generated/dialect-table.json" for name, base in consumers.items()},
         **{name: hf.EXAMPLES / name for name in ELF_DIGESTS},
-        "_encoding.py": Path(_encoding.__file__),
-        "_json.py": Path(_json.__file__),
-        "asm.py": Path(asm.__file__),
-        "dialect.py": Path(dialect.__file__),
-        "image.py": Path(image.__file__),
+        **{
+            path.name: path
+            for path in (Path(m.__file__) for m in (cli, _encoding, _json, asm, dialect, image))
+        },
         **{
             f"toolchain/{name}": root / "tools/toolchain" / name
             for name in (
