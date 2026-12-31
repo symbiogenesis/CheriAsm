@@ -5,7 +5,7 @@
 # elf.hf sha256 f7743364d499d5039feaef15392ec45eed14a94993dd3d8963c983342a9228fd
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
-# scanner.hf sha256 7fba807e08516d913066b3c875472c863930be5dc35c429127a4f3826c691928
+# scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
 # expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
 # fmt: off
 
@@ -527,6 +527,22 @@ def ScanEnd(state: int) -> int:
             return 6
         else:
             return 5
+
+
+def Unescape(code: int) -> int:
+    if (code == 110):
+        return 10
+    else:
+        if (code == 116):
+            return 9
+        else:
+            if (code == 114):
+                return 13
+            else:
+                if (code == 48):
+                    return 0
+                else:
+                    return code
 
 
 def Priority(token: int) -> int:

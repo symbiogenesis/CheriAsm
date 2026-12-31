@@ -25,3 +25,12 @@ unsigned long scan_group(unsigned char *bytes, unsigned long length,
     struct holdfast_span_byte data = {0UL, 0UL, length - start, 1, 1, 0};
     return start + Scan(bytes + start, &data, comments);
 }
+
+unsigned long decode_literal(unsigned char *bytes, unsigned long length)
+{
+    if (!bytes) {
+        return ULONG_MAX;
+    }
+    struct holdfast_span_byte data = {0UL, 0UL, length, 1, 1, 1};
+    return DecodeLiteral(bytes, &data);
+}

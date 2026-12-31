@@ -85,6 +85,21 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(unit.items[0].payload, b"x,#\0y\0")
         self.assertEqual([args.args[1] for args in scan.call_args_list], [True, False])
 
+    def test_string_decoder_and_refusal(self) -> None:
+        qualification._check_literals()
+        with (
+            patch.object(_encoding, "Unescape", return_value=0),
+            self.assertRaisesRegex(ValueError, "quoted string result changed"),
+        ):
+            qualification._check_literals()
+        literal = Mock(side_effect=[b"", b"hi", None])
+        isa = dialect.Dialect({}, _literal=literal)
+        unit = asm.Assembler('.asciz "1", "2"', isa=isa)
+        self.assertEqual(unit.items[0].payload, b"\0hi\0")
+        with self.assertRaisesRegex(dialect.AsmError, "expected a quoted string"):
+            asm.Assembler('.ascii "3"', isa=isa)
+        self.assertEqual(literal.call_count, 3)
+
     def test_elf_writer_preserves_complete_records(self) -> None:
         result = qualification._check_writer()
         self.assertEqual(result["images"], 513)

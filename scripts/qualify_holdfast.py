@@ -114,6 +114,37 @@ def _scan_inputs() -> Iterator[str]:
     )
 
 
+# Frozen from the quoted-string decoder at 0737610bd6263d295eadbb7c746c013e5c64ef2e.
+LITERAL_DIGEST = "857425996b34139e34a732caeb2d7678dc5376a9fb718892c81156c3e3f67b65"
+
+
+def _literals() -> Iterator[str]:
+    """Mix escapes with delimiters, UTF-8, NUL and malformed closing quotes."""
+    for n in range(5):
+        for codes in product(("a", "\\", '"', "\n", "\0", "\u96ea", "n", "0"), repeat=n):
+            yield '"' + "".join(codes) + '"'
+    for code in (*range(128), 0xFF, 0x3B1, 0x1F331, 0x10FFFF, 0xD800, 0xDFFF):
+        yield '"\\' + chr(code) + '"'
+    yield from ("", '"', "a", '"foo', 'foo"', '"a" "b"', '"\\n' + "\\" * 4096 + '"')
+
+
+def _check_literals(isa: dialect.Dialect | None = None) -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    unit = asm.Assembler("", isa=isa or dialect.Dialect({}))
+    for text in _literals():
+        try:
+            result = ("ok", asm._string(text, 7, unit).hex())
+            accepted += 1
+        except (dialect.AsmError, UnicodeEncodeError) as error:
+            result = ("error", str(error))
+            refused += 1
+        digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != LITERAL_DIGEST:
+        raise ValueError(f"quoted string result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
 def _check_scanner(scan: dialect.Scanner | None = None) -> dict[str, int | str]:
     """Record split fields, comment-free prefixes and errors including diagnostic priority."""
     digest = hashlib.sha256()
@@ -883,8 +914,13 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         },
         dialect,
     )
+    scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
+
+    def operations(name: str, *args: int) -> int:
+        return (scanner if name == "Unescape" else expression)(name, *args)
+
     expressions = _compare_assembly(
-        expression, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary"}
+        operations, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary", "Unescape"}
     )
     hf._prove(
         expr_translation,
@@ -902,10 +938,11 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     hf._prove(
         placement_translation, data["LayoutProofs.v"], module="Layout", theorems=LAYOUT_THEOREMS
     )
-    scanner, scan_translation = hf._evaluator(root, data["scanner.hf"])
     scanning = _compare_assembly(scanner, _check_scanner, {"ScanStep", "ScanEnd"})
-    if native._scanner is None:
-        raise ValueError("native scanner unavailable")
+    literals = _compare_assembly(scanner, _check_literals, {"Unescape"})
+    if native._scanner is None or native._literal is None:
+        raise ValueError("native scanner or string decoder unavailable")
+    native_literals = _check_literals(native)
     native_scanning = _check_scanner(native._scanner)
     results = {}
     for name, table in tables.items():
@@ -940,6 +977,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "layout_theorems": LAYOUT_THEOREMS,
         "scanner": scanning,
         "native_scanner": native_scanning,
+        "literals": literals,
+        "native_literals": native_literals,
         "native_vectors": vectors,
         "elf_readers": readers,
         "elf_writer": writers,

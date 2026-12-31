@@ -64,9 +64,7 @@ _TOKEN = re.compile(
     re.VERBOSE,
 )
 
-_ESCAPES: Final = frozendict(
-    {"n": "\n", "t": "\t", "r": "\r", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
-)
+_ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
 
 
 @dataclass(frozen=True, slots=True)
@@ -716,21 +714,19 @@ def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[st
 
 
 def _unescape(text: str) -> str:
-    out, at = "", 0
-    while at < len(text):
-        if text[at] == "\\" and at + 1 < len(text):
-            out += _ESCAPES.get(text[at + 1], text[at + 1])
-            at += 2
-        else:
-            out += text[at]
-            at += 1
-    return out
+    if "\\" not in text:
+        return text
+    return _ESCAPED.sub(lambda match: chr(_encoding.Unescape(ord(match[1]))), text)
 
 
 def _string(text: str, line: int, asm: Assembler) -> bytes:
-    if not re.fullmatch(r'"(?:[^"\\]|\\.)*+"', text):
-        raise asm._error(line, f"expected a quoted string, got {text!r}")
-    return _unescape(text[1:-1]).encode()
+    if asm.isa._literal is not None:
+        decoded = asm.isa._literal(text)
+        if decoded is not None:
+            return decoded
+    elif re.fullmatch(r'"(?:[^"\\]|\\.)*+"', text):
+        return _unescape(text[1:-1]).encode()
+    raise asm._error(line, f"expected a quoted string, got {text!r}")
 
 
 # ---------------------------------------------------------------------------

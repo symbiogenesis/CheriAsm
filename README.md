@@ -92,6 +92,9 @@ bare `fence` default.
 The [source scanner](scripts/scanner.hf) handles quote escapes, nested
 parentheses, operand delimiters and both comment forms. The host skips
 ordinary runs in one transition and uses built-in splits for simple lines.
+The string and character decoders share an escape mapping. An unknown
+escape drops the backslash and keeps the next character. String runs
+without backslashes bypass escape processing.
 The [section planner](scripts/layout.hf) advances each section cursor,
 including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
@@ -180,7 +183,9 @@ It uses the generated bindings for fixed templates and ELF policy. On Linux or i
 add `--prove` for a [proof replay](#replay-the-operand-proofs) before
 assembly, or `--native` to select the [compiled encoder](#compare-native-packing).
 Select one at a time. The proofs cover only the pure packing translation.
-Native mode uses a compiled scanner for comments and operand groups. It keeps
+Native mode uses a compiled scanner for comments and operand groups.
+It validates and decodes string arguments in a single pass through
+a private UTF-8 buffer. It keeps
 the generated immediate and section planners.
 Failure to load the requested encoder stops assembly. Use
 `scripts/check_holdfast.py` separately for comparisons with the generated bindings.
@@ -252,7 +257,9 @@ legal immediate. Each slot uses a cached vector of destination shifts,
 source shifts and widths. A single call fits the operand and inserts
 all of its slices, including scattered branch and jump fields. The
 scanner reads a bounded UTF-8 span and returns a byte offset or a
-diagnostic for the current group. The comparison checks refusals, words
+diagnostic for the current group. The string decoder compacts a
+writable span in place, returning its full input length on refusal.
+The adapter discards rejected scratch bytes. The comparison checks refusals, words
 and complete ELF bytes across all three paths.
 
 To use the compiled encoder directly, import `with_native` from
@@ -325,6 +332,12 @@ The [layout proofs](scripts/LayoutProofs.v) characterize successful
 advances, prove that positive alignments reach a multiple and show that
 the chosen padding is minimal. They cover the translated arithmetic.
 The parser, layout iteration and native scanner remain outside the proofs.
+
+The string checks replay both implementations against the [previous
+decoder](https://github.com/symbiogenesis/CheriAsm/tree/0737610bd6263d295eadbb7c746c013e5c64ef2e).
+They exercise every escaped ASCII character, UTF-8, malformed quotes,
+embedded NUL, long backslash runs and surrogate diagnostics. The
+generated escape mapping is also checked by direct evaluation.
 
 Field validation checks use the [previous table
 loader](https://github.com/symbiogenesis/CheriAsm/tree/0f7d61b92bc315ad27abfb22edad18fac5e30b38)
