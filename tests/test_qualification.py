@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qualification controls that run without installing either consumer."""
 
-import unittest
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,9 +9,10 @@ from cheriasm import _encoding, asm, dialect
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
 from scripts import qualify_holdfast as qualification
+from tests.test_support import TABLE, ExampleDialectTestCase
 
 
-class QualificationTests(unittest.TestCase):
+class QualificationTests(ExampleDialectTestCase):
     def test_qualification_requires_exact_holdfast_checkout(self) -> None:
         pin = (hf.SCRIPTS / "holdfast-revision").read_bytes()
         self.assertRegex(pin, rb"^[0-9a-f]{40}\n\Z")
@@ -206,32 +206,30 @@ class QualificationTests(unittest.TestCase):
                 list(asm._instructions(7, invalid))
 
     def test_generated_binding_is_the_only_default_packing_path(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
         with (
             patch.object(_encoding, "Fit", wraps=_encoding.Fit) as fit,
             patch.object(_encoding, "Insert", wraps=_encoding.Insert) as insert,
         ):
-            word = isa.encode("lc", [1, 0, 2], 0)
+            word = self.isa.encode("lc", [1, 0, 2], 0)
             self.assertEqual(fit.call_count, 3)
             count = insert.call_count
             self.assertGreaterEqual(count, 3)
-            self.assertTrue(dialect.matches_encoding(isa.table["lc"], word))
+            self.assertTrue(dialect.matches_encoding(self.isa.table["lc"], word))
             self.assertGreater(insert.call_count, count)
         with (
             patch.object(_encoding, "Fit", return_value=32),
             self.assertRaisesRegex(dialect.AsmError, "outside"),
         ):
-            isa.encode("lc", [1, 0, 2], 0)
+            self.isa.encode("lc", [1, 0, 2], 0)
 
     def test_table_identity_is_consumer_specific(self) -> None:
-        raw = (hf.EXAMPLES / "dialect-table.json").read_bytes()
+        raw = TABLE.read_bytes()
         self.assertIn("addi", qualification._load("FreeHold", raw).table)
         for name, data in (("HoldFast", raw), ("FreeHold", raw + b"\n")):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reviewed table"):
                 qualification._load(name, data)
 
     def test_direct_assembler_uses_selected_planner_for_layout_and_emission(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
         program = "li x7, 0x74268ffdefff\nla c8, . + 2048"
         planner = Mock(
             side_effect=lambda name, *_: (
@@ -239,29 +237,28 @@ class QualificationTests(unittest.TestCase):
             )
         )
         packer = Mock(side_effect=lambda name, *args: getattr(_encoding, name)(*args))
-        selected = hf._EvaluatedDialect(isa.table, packer, planner)
+        selected = hf._EvaluatedDialect(self.isa.table, packer, planner)
         result = hf.assemble(selected, program)
-        self.assertEqual(result, hf.assemble(isa, "li x7, 0\nla c8, ."))
-        self.assertNotEqual(result, hf.assemble(isa, program))
+        self.assertEqual(result, hf.assemble(self.isa, "li x7, 0\nla c8, ."))
+        self.assertNotEqual(result, hf.assemble(self.isa, program))
         self.assertEqual({args.args[0] for args in planner.call_args_list}, {"Load", "Address"})
 
     def test_boundary_inputs_and_independent_readback(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
-        slot = isa.table["beq"].slots[-1]
+        row = self.isa.table["beq"]
+        slot = row.slots[-1]
         cases = qualification._boundaries(slot)
         for value in (-4096, 2, 32, 2048, 4094):
             self.assertTrue(cases[value])
         for value in (-4098, -1, 1, 4096):
             self.assertFalse(cases[value])
         args = [1, 2, qualification.PC - 4096]
-        word = isa.encode("beq", args, qualification.PC)
-        qualification._read_back(isa.table["beq"], word, args)
+        word = self.isa.encode("beq", args, qualification.PC)
+        qualification._read_back(row, word, args)
         with self.assertRaisesRegex(ValueError, "read back"):
-            qualification._read_back(isa.table["beq"], word ^ (1 << 31), args)
+            qualification._read_back(row, word ^ (1 << 31), args)
 
     def test_changed_encoder_fails_both_word_and_elf_checks(self) -> None:
-        isa = dialect.load(hf.EXAMPLES / "dialect-table.json")
-        row = isa.table["addi"]
+        row = self.isa.table["addi"]
         reference = dialect.Dialect({"addi": row})
         changed = dialect.Dialect({"addi": replace(row, word=row.word ^ 1)})
         with self.assertRaisesRegex(ValueError, "addi"):

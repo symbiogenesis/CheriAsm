@@ -6,8 +6,6 @@ import json
 import subprocess
 import sys
 import unittest
-from contextlib import redirect_stderr
-from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import override
@@ -15,25 +13,18 @@ from typing import override
 from cheriasm import asm, dialect, image, pin
 from cheriasm.__main__ import main
 from scripts import sync
-
-ROOT = Path(__file__).resolve().parents[1]
-TABLE = ROOT / "examples" / "dialect-table.json"
+from tests.test_support import ROOT, TABLE, check_invalid_requests, load_single_row
 
 
 class DistributionTests(unittest.TestCase):
     @override
     def setUp(self) -> None:
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
 
     def test_dialects_are_independent(self) -> None:
         raw = json.loads(TABLE.read_bytes())
-        small = {"header": {"version": 1, "admitted": 1}, "rows": {"add": raw["rows"]["add"]}}
-        path = self.directory / "small.json"
-        path.write_text(json.dumps(small), encoding="utf-8")
         first = dialect.load(TABLE)
-        second = dialect.load(path)
+        second = load_single_row(self.directory / "small.json", "add", raw["rows"]["add"])
         self.assertEqual(set(second.table), {"add", "fence"})
         self.assertEqual(len(first.table), 934)
         with self.assertRaisesRegex(dialect.AsmError, "no instruction"):
@@ -52,14 +43,11 @@ class DistributionTests(unittest.TestCase):
             ("requires", [["unknown", "rd", [0]]]),
             ("slots", [dict(row["slots"][0], align=3), *row["slots"][1:]]),
         ):
-            with self.subTest(field=field, value=value):
-                raw = {
-                    "header": {"version": 1, "admitted": 1},
-                    "rows": {"add": {**row, field: value}},
-                }
-                path.write_text(json.dumps(raw), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "invalid instruction add"):
-                    dialect.load(path)
+            with (
+                self.subTest(field=field, value=value),
+                self.assertRaisesRegex(ValueError, "invalid instruction add"),
+            ):
+                load_single_row(path, "add", {**row, field: value})
         for invalid in (
             '{"header":{"version":1,"version":2}}',
             '{"header":{"version":2},"rows":{}}',
@@ -107,27 +95,7 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(output.read_bytes(), contents)
 
     def test_cli_rejects_ambiguous_options_and_protects_inputs(self) -> None:
-        source = self.directory / "input.s"
-        table = self.directory / "table.json"
-        output = self.directory / "output.elf"
-        source.write_bytes(b"ret")
-        table.write_bytes(TABLE.read_bytes())
-        command = [str(source), "--table", str(table)]
-        for args, reason in (
-            (["-o", str(source)], "output must differ"),
-            (["-o", str(table)], "output must differ"),
-            (["-o", str(output), "--section-limit", "0"], "must be positive"),
-            (["-o", str(output), "--sec", "16"], "unrecognized arguments"),
-        ):
-            with self.subTest(args=args):
-                errors = StringIO()
-                with redirect_stderr(errors), self.assertRaises(SystemExit) as failure:
-                    main([*command, *args])
-                self.assertEqual(failure.exception.code, 2)
-                self.assertIn(reason, errors.getvalue())
-        self.assertEqual(source.read_bytes(), b"ret")
-        self.assertEqual(table.read_bytes(), TABLE.read_bytes())
-        self.assertFalse(output.exists())
+        check_invalid_requests(self, main, self.directory)
 
     def test_sync_cli_rejects_short_revision_before_writing(self) -> None:
         failed = subprocess.run(
