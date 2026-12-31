@@ -12,6 +12,7 @@ from functools import cache
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from unittest.mock import patch
 
 from cheriasm import _encoding, asm, dialect, image
@@ -208,6 +209,57 @@ def _check_expressions() -> dict[str, int | str]:
     return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
 
 
+# Captured with the bit-mask validator in 0f7d61b92bc315ad27abfb22edad18fac5e30b38.
+FIELD_DIGEST = "e63a5f56343e1d237efd6214cf0da374d6aa1ab8e5ab3817cfb3bfb06712f32e"
+
+
+def _fields() -> Iterator[tuple[int, int, int, tuple[dialect._Piece, ...]]]:
+    """Vary every field width and alignment, both overlap axes and index limits."""
+    full = (1 << 32) - 1
+    for width in range(1, 33):
+        for low in range(width):
+            bits = width - low
+            for start in sorted({0, 32 - bits}):
+                mask = full ^ (((1 << bits) - 1) << start)
+                run = (start + bits - 1, start, width - 1, low)
+                one = (start, start, low, low)
+                yield width, 1 << low, mask, (run,)
+                yield width, 1 << low, mask | (1 << start), (run,)
+                yield width, 1 << low, mask, (run, one)
+                if bits > 1:
+                    rest = (start + bits - 1, start + 1, width - 1, low + 1)
+                    yield width, 1 << low, mask, (rest, one)
+                    yield width, 1 << low, mask, (rest,)
+                    yield width, 1 << low, mask, (rest, (start, start, low + 1, low + 1))
+                    yield width, 1 << low, mask, (rest, (start + 1, start + 1, low, low))
+    for width, align in product(
+        (-1, 0, 1, 3, 31, 32, 33, 64), (-1, 0, 1, 2, 3, 4, 6, 1 << 31, 1 << 32)
+    ):
+        yield width, align, full, ()
+    for hi, lo, top, bottom in product((-1, 0, 1, 2, 31, 32), repeat=4):
+        yield 3, 2, full - 3, ((hi, lo, top, bottom),)
+    yield 1, 1, 0, ((0, 0, 0, 0),)
+
+
+def _check_fields() -> dict[str, int | str]:
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    for width, align, mask, pieces in _fields():
+        slot = dialect.Slot("imm", "x", width, False, align, pieces)
+        row = dialect.Row("X", "test", 0, mask, "", ("imm",), (slot,), ())
+        try:
+            dialect._validate(row)
+            result = "accepted"
+            accepted += 1
+        except ValueError as exc:
+            result = str(exc)
+            refused += 1
+        digest.update(result.encode() + b"\n")
+    if digest.hexdigest() != FIELD_DIGEST:
+        raise ValueError(f"field validation changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
 EXPRESSION_THEOREMS = ("precedence_spec", "signed_spec", "sum_spec", "prefix_spec", "division_spec")
 LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
 
@@ -216,6 +268,7 @@ def _compare_assembly(
     call: Callable[..., int],
     run: Callable[[], dict[str, int | str]],
     expected: set[str],
+    target: ModuleType = asm,
 ) -> dict[str, int | str]:
     """Compare each distinct assembly transition with its HoldFast evaluation."""
     seen: set[str] = set()
@@ -233,7 +286,7 @@ def _compare_assembly(
         def __getattr__(self, name: str) -> Callable[..., int]:
             return lambda *args: check(name, *args)
 
-    with patch.object(asm, "_encoding", Compared()):
+    with patch.object(target, "_encoding", Compared()):
         results = run()
     if seen != expected:
         raise ValueError(f"incomplete assembly coverage: {sorted(seen)}")
@@ -685,6 +738,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"], data["encoding_abi.c"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
+    dialect._field_span.cache_clear()
+    dialect._reserve.cache_clear()
+    fields = _compare_assembly(layout, _check_fields, {"FieldSpan", "ReserveSlice"}, dialect)
     expression, expr_translation = hf._evaluator(root, data["expression.hf"])
     expressions = _compare_assembly(
         expression, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary"}
@@ -733,6 +789,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             raise ValueError(f"{name} changed during qualification")
     return {
         "schema": "cheriasm-packing/5",
+        "fields": fields,
         "expressions": expressions,
         "expression_theorems": EXPRESSION_THEOREMS,
         "layout": positions,

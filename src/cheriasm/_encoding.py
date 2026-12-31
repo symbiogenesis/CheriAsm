@@ -4,7 +4,7 @@
 # immediate.hf sha256 4ac8186d930c8ae7b4aa3c058628d013b03f47e1d18ff66b34515991405a4ecc
 # elf.hf sha256 d7ec89da36b1b8ad394544d6496c0eabbba8cd368dfb98ca5fc05e3b2b8f9ffb
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
-# layout.hf sha256 dbc20c1486edad7e8aca2ba0be16419b228d3e2761a41329d04e1350f87de8d7
+# layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # scanner.hf sha256 7fba807e08516d913066b3c875472c863930be5dc35c429127a4f3826c691928
 # expression.hf sha256 e2b0a6e8411ae327eacb9a0b66c2ec466567029ea3eb7a9800db4e58b045592d
 # fmt: off
@@ -385,6 +385,33 @@ def Place(baseAddress: int, here: int, negative: bool, size: int, budget: int, h
             return 4
     else:
         return Advance(baseAddress, here, size, budget, hostLimit)
+
+
+def FieldSpan(width: int, alignment: int) -> int:
+    if (((width == 0) or (width > 32)) or (alignment == 0)):
+        return 0
+    else:
+        span = PowerOfTwo(width)
+        if ((alignment < span) and ((span % alignment) == 0)):
+            return span
+        else:
+            return 0
+
+
+def ReserveSlice(used: int, source: int, width: int, hi: int, lo: int, top: int, bottom: int) -> int:
+    if ((((((width <= 32) and (lo <= hi)) and (hi < 32)) and (bottom <= top)) and (top < width)) and ((hi + bottom) == (top + lo))):
+        radix = PowerOfTwo(max(0, (hi + 1) - lo))
+        destination = PowerOfTwo(lo)
+        origin = PowerOfTwo(bottom)
+        if (((((destination != 0) and (origin != 0)) and (radix != 0)) and (((used // destination) % radix) == 0)) and (((source // origin) % radix) == 0)):
+            mask = max(0, radix - 1)
+            wordMap = (used + (destination * mask))
+            slotMap = (source + (origin * mask))
+            return ((2 + (wordMap * 4294967296)) + slotMap)
+        else:
+            return 1
+    else:
+        return 0
 
 
 def Quoted(state: int, code: int) -> int:
