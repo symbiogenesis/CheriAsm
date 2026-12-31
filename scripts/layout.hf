@@ -123,3 +123,57 @@ public Nat Place(Nat baseAddress, Nat here, bool negative, Nat size, Nat budget,
         return Advance(baseAddress, here, size, budget, hostLimit);
     }
 }
+
+// A positive proper divisor of a power of two is itself a power of
+// two. Check the width before computing the span. Zero signals refusal.
+public Nat FieldSpan(Nat width, Nat alignment)
+{
+    if (width == 0 || width > 32 || alignment == 0)
+    {
+        return 0;
+    }
+    else
+    {
+        let span = PowerOfTwo(width);
+        if (alignment < span && span % alignment == 0)
+        {
+            return span;
+        }
+        else
+        {
+            return 0;
+        }
+    }
+}
+
+// Track the used instruction and operand bits separately. Fixed bits
+// start occupied and so do the implied zero bits below the alignment.
+// Reserve a run only when both ranges are clear. Zero denotes invalid
+// coordinates, one denotes overlap, and the two updated 32-bit maps
+// share an exact result biased by two.
+public Nat ReserveSlice(Nat used, Nat source, Nat width, Nat hi, Nat lo, Nat top, Nat bottom)
+{
+    if (width <= 32 && lo <= hi && hi < 32 && bottom <= top && top < width &&
+        hi + bottom == top + lo)
+    {
+        let radix = PowerOfTwo(Nat.SaturatingSub(hi + 1, lo));
+        let destination = PowerOfTwo(lo);
+        let origin = PowerOfTwo(bottom);
+        if (destination != 0 && origin != 0 && radix != 0 &&
+            (used / destination) % radix == 0 && (source / origin) % radix == 0)
+        {
+            let mask = Nat.SaturatingSub(radix, 1);
+            let wordMap = used + destination * mask;
+            let slotMap = source + origin * mask;
+            return 2 + wordMap * 4_294_967_296 + slotMap;
+        }
+        else
+        {
+            return 1;
+        }
+    }
+    else
+    {
+        return 0;
+    }
+}

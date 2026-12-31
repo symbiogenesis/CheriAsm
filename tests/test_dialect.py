@@ -59,6 +59,28 @@ class DialectTests(unittest.TestCase):
             ):
                 self.load_table(**fields)
 
+    def test_table_geometry_requires_disjoint_complete_fields(self) -> None:
+        full = (1 << 32) - 1
+        # The largest possible pair of coverage masks must survive packing.
+        wide = {**self.slot, "width": 32, "align": 1, "pieces": [[31, 0, 31, 0]]}
+        isa = self.load_table(slots=[wide], mask=0)
+        self.assertEqual(isa.encode("branch", [-1], 0), full)
+        for slot, reason in (
+            ({"align": 3}, "width or alignment"),
+            ({"width": 33}, "width or alignment"),
+            ({"width": -1}, "width or alignment"),
+            ({"pieces": [[0, -1, 2, 1]]}, "invalid bit slice"),
+            ({"pieces": [[1, 0, 2, 2]]}, "invalid bit slice"),
+            ({"pieces": [[1, 0, 2, 1], [2, 2, 0, 0]]}, "overlapping"),
+            ({"pieces": [[1, 1, 2, 2], [0, 0, 2, 2]]}, "overlapping"),
+            ({"pieces": [[1, 1, 2, 2], [1, 1, 1, 1]]}, "overlapping"),
+            ({"pieces": [[1, 1, 2, 2]]}, "incomplete operand"),
+        ):
+            with self.subTest(slot=slot), self.assertRaisesRegex(ValueError, reason):
+                self.load_table(slots=[{**self.slot, **slot}])
+        with self.assertRaisesRegex(ValueError, "incomplete instruction"):
+            self.load_table(mask=0)
+
     def test_signed_target_guard_uses_displacement_in_both_directions(self) -> None:
         isa = self.load_table(guard="target == -2", requires=[["in", "target", [-2]]])
         word = isa.encode("branch", (98,), 100)

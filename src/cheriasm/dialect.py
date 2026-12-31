@@ -212,6 +212,24 @@ _COMPOSITES: Final = frozendict[str, tuple[str, ...]](
 )
 
 
+# The same field shapes recur across instruction rows. A failed
+# validation raises before the cache can retain malformed coordinates.
+@lru_cache(maxsize=512)
+def _field_span(width: int, alignment: int) -> int:
+    span = _encoding.FieldSpan(max(width, 0), max(alignment, 0))
+    if not span:
+        raise ValueError("invalid operand width or alignment")
+    return span
+
+
+@lru_cache(maxsize=2048)
+def _reserve(used: int, source: int, width: int, piece: _Piece) -> tuple[int, int]:
+    state = _encoding.ReserveSlice(used, source, width, *piece) if min(piece) >= 0 else 0
+    if state < 2:
+        raise ValueError("overlapping bit slices" if state else "invalid bit slice")
+    return divmod(state - 2, 1 << 32)
+
+
 def _validate(row: Row) -> None:
     """Reject gaps, overlapping fields and constraints the encoder cannot enforce."""
     if not 0 <= row.mask < 1 << 32 or row.word & ~row.mask:
@@ -225,24 +243,11 @@ def _validate(row: Row) -> None:
         if not slot.name or slot.name in names:
             raise ValueError("ambiguous operand name")
         names.add(slot.name)
-        if (
-            not 1 <= slot.width <= 32
-            or not 0 < slot.align < 1 << slot.width
-            or slot.align & (slot.align - 1)
-        ):
-            raise ValueError("invalid operand width or alignment")
+        span = _field_span(slot.width, slot.align)
         source = slot.align - 1
-        for hi, lo, top, bottom in slot.pieces:
-            if not (
-                0 <= lo <= hi < 32 and 0 <= bottom <= top < slot.width and hi - lo == top - bottom
-            ):
-                raise ValueError("invalid bit slice")
-            run = (1 << (hi - lo + 1)) - 1
-            if used & (run << lo) or source & (run << bottom):
-                raise ValueError("overlapping bit slices")
-            used |= run << lo
-            source |= run << bottom
-        if source != (1 << slot.width) - 1:
+        for piece in slot.pieces:
+            used, source = _reserve(used, source, slot.width, piece)
+        if source != span - 1:
             raise ValueError("incomplete operand")
     if used != 0xFFFF_FFFF:
         raise ValueError("incomplete instruction")

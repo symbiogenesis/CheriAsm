@@ -4,8 +4,9 @@ CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
 segments. HoldFast defines operand packing, pseudoinstruction plans, source
-scanning, expression evaluation, section placement and ELF layout and load checks. The Python
-host runs the generated bindings with the standard library.
+scanning, field validation, expression evaluation, section placement
+and ELF layout and load checks. The Python host runs the generated
+bindings with the standard library.
 
 ## Try it
 
@@ -56,6 +57,13 @@ needs only Python. The [encoder](scripts/encoding.hf) checks alignment
 and signed or unsigned range, converts negative operands to two's
 complement and inserts disjoint fields. Reversing the source and
 destination units reads back fields for guard checks.
+
+The [field validator](scripts/layout.hf) checks the operand width and
+alignment and reserves each slice against two maps of occupied bits.
+One starts with the fixed instruction bits. The other starts with the
+implicit zeroes below the operand alignment. Reserving a field requires
+equal widths and a free run in both maps. The host caches only accepted
+reservations and requires complete coverage before admitting the row.
 
 The [immediate planner](scripts/immediate.hf) chooses the instruction
 sequence. For `li` it rounds signed low fields, folds trailing zeroes
@@ -292,6 +300,13 @@ The [layout proofs](scripts/LayoutProofs.v) characterize successful
 advances, prove that positive alignments reach a multiple and show that
 the chosen padding is minimal. They cover the translated arithmetic.
 The parser, layout iteration and native scanner remain outside the proofs.
+
+Field validation checks use the [previous table
+loader](https://github.com/symbiogenesis/CheriAsm/tree/0f7d61b92bc315ad27abfb22edad18fac5e30b38)
+to freeze acceptance and first diagnostics. They cover every width and
+permitted alignment, overlapping source or destination fields, gaps and
+invalid indices. Each distinct call is checked against the evaluator.
+The layout arithmetic proofs above cover only section placement.
 
 The expression checks compare values and first errors with [the
 previous parser](https://github.com/symbiogenesis/CheriAsm/tree/8755a07a444cf47ff80516cb4fa3cf097083acf9).
