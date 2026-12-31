@@ -65,9 +65,9 @@ class _EvaluatedDialect(_HoldFastDialect):
         return self.plan("Load", bits)
 
     @override
-    def _address_plan(self, delta: int) -> int:
+    def _address_plan(self, delta: int, strict: bool) -> int:
         # Magnitudes at least 2^32 cannot fit either side of the signed window.
-        return self.plan("Address", delta < 0, min(abs(delta), 1 << 32))
+        return self.plan("Address", delta < 0, min(abs(delta), 1 << 32), strict)
 
 
 def _checked_revision(root: Path, pin: bytes) -> str:

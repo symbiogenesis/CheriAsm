@@ -78,14 +78,7 @@ _BANKS: Final = frozendict(
 _SPELLINGS: Final = frozendict({"": 0, "v0": 1, "v0.t": 2})
 _MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
 
-# Match the input slots of the HoldFast directive planner.
-_DIRECTIVE_NAMES: Final = (
-    ".text .data .section .globl .global .type .size .equ .set .byte .half .word .dword "
-    ".ascii .asciz .string .space .zero .align .p2align .balign"
-)
-_DIRECTIVES: Final = frozendict[str, int](
-    (name, tag) for tag, name in enumerate(_DIRECTIVE_NAMES.split(), start=1)
-)
+_DIRECTIVES: Final = _encoding.DIRECTIVES
 _DIRECTIVE_ERRORS: Final = (
     "no directive {0}",
     "{0} takes no operands",
@@ -205,10 +198,8 @@ class Assembler:
     def _directive(self, name: str, args: list[str], lineno: int) -> None:
         tag = _DIRECTIVES.get(name, 0)
         first = args[0] if args else ""
-        valid = True
-        if tag in (4, 5, 8, 9):
-            names = args if tag <= 5 else args[:1]
-            valid = all(s != "." and re.fullmatch(_NAME, s) for s in names)
+        names = _encoding.NameCount(tag, len(args))
+        valid = all(arg != "." and re.fullmatch(_NAME, arg) for arg in args[:names])
         action = _encoding.Directive(tag, len(args), first in (".text", ".data"), valid)
         if action < len(_DIRECTIVE_ERRORS):
             raise self._error(lineno, _DIRECTIVE_ERRORS[action].format(name, first))
@@ -258,30 +249,39 @@ class Assembler:
         for item in self.items:
             if item.kind not in ("label", "equ"):
                 continue
-            if item.text in self.externals:
+            first = definitions.get(item.text)
+            action = _encoding.Definition(
+                item.text in self.externals,
+                item.kind == "label",
+                first is not None,
+                first is not None and first.kind == "label",
+            )
+            if action == 0:
                 raise self._error(
                     item.line,
                     f"{item.text} is imported from another unit and cannot be defined here",
                 )
-            first = definitions.get(item.text)
-            if first is not None and (first.kind == "label" or item.kind == "label"):
+            if action == 1 and first is not None:
                 raise self._error(
                     item.line, f"duplicate symbol {item.text} (first defined on line {first.line})"
                 )
             definitions[item.text] = item
-            if item.kind == "equ":
+            if action == 3:
                 assignments[item.line] = item
 
         constants = self._ordered_constants(assignments) if assignments else []
         self.strict = False
-        for iteration in range(8):
-            previous = self.symbols.copy(), [item.address for item in constants]
+        iteration = 1
+        while iteration:
+            labels = self.symbols.copy()
+            addresses = [item.address for item in constants]
             self._evaluate_constants(constants)
-            self._layout(first=iteration == 0)
-            if previous == (self.symbols, [item.address for item in constants]):
-                break
-        else:
-            raise AsmError("layout did not settle in eight rounds", source=self.name)
+            self._layout(first=iteration == 1)
+            iteration = _encoding.NextPass(
+                iteration, labels == self.symbols, addresses == [item.address for item in constants]
+            )
+            if iteration == 9:
+                raise AsmError("layout did not settle in eight rounds", source=self.name)
 
         self.strict = True
         self._evaluate_constants(constants)
@@ -311,22 +311,20 @@ class Assembler:
         entry = self.symbols.get("_start", self.text_base)
         return [text, data], symbols, entry
 
-    def _constant_line(self, name: str, use_line: int) -> int | None:
+    def _constant_line(self, name: str, use_line: int) -> int:
         """Bind a use to its preceding assignment, or the first forward definition."""
-        lines = self.constant_lines.get(name)
-        if lines is None:
-            return None
-        return lines[max(0, bisect_left(lines, use_line) - 1)]
+        lines = self.constant_lines[name]
+        return lines[_encoding.AssignmentIndex(bisect_left(lines, use_line))]
 
     def _ordered_constants(self, definitions: dict[int, AssemblyItem]) -> list[AssemblyItem]:
         order = TopologicalSorter[int]()
         for line, item in definitions.items():
-            dependencies = [
+            dependencies = (
                 self._constant_line(name, line)
                 for kind, name in _tokenize(item.args[0], self, line)
-                if kind == "name"
-            ]
-            order.add(line, *(dependency for dependency in dependencies if dependency is not None))
+                if kind == "name" and name in self.constant_lines
+            )
+            order.add(line, *dependencies)
         try:
             return [definitions[line] for line in order.static_order()]
         except CycleError as error:
@@ -405,27 +403,26 @@ class Assembler:
         out = section.data
         offset = item.address - section.addr
         if item.kind == "align":
-            if item.section != ".text" or not item.size:
-                return
-            if item.address % _WORD.size or item.size % _WORD.size:
+            words = _encoding.PaddingWords(section.executable, item.address, item.size) - 1
+            if words < 0:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
+            if not words:
+                return
             word = self._encode_word(item, "addi", [0, 0, 0], item.address)
             if sites is not None:
                 for address in range(item.address, item.address + item.size, _WORD.size):
                     self._record(sites, item, address, "addi", word)
-            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (
-                item.size // _WORD.size
-            )
+            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * words
             return
         if item.kind == "data":
             if item.payload is not None:
                 out[offset : offset + item.size] = item.payload
                 return
             width = item.size // len(item.args)
-            mask = (1 << (8 * width)) - 1
             for i, arg in enumerate(item.args):
                 value = self._eval(arg, item, item.address + i * width)
-                out[offset : offset + width] = (value & mask).to_bytes(width, "little")
+                bits = _encoding.DataBits(width, value < 0, abs(value))
+                out[offset : offset + width] = bits.to_bytes(width, "little")
                 offset += width
             return
         pc = item.address
@@ -519,16 +516,22 @@ class Assembler:
         return _expression(text, self, item, here)
 
     def value_of(self, name: str, item: AssemblyItem, here: int) -> int:
-        if name == ".":
+        source = _encoding.SymbolSource(
+            name == ".",
+            name in self.symbols,
+            name in self.externals,
+            name in self.constant_lines,
+            self.strict,
+        )
+        if source == 1:
             return here
-        if name in self.symbols:
+        if source == 2:
             return self.symbols[name]
-        if name in self.externals:
+        if source == 3:
             return self.externals[name]
-        definition = self._constant_line(name, item.line)
-        if definition is not None:
-            return self.constant_values[definition]
-        if self.strict:
+        if source == 4:
+            return self.constant_values[self._constant_line(name, item.line)]
+        if source == 5:
             raise self._error(item.line, f"no symbol {name}")
         return 0
 
@@ -787,27 +790,28 @@ type PseudoInstructionExpander = Callable[[Assembler, AssemblyItem, int], list[I
 
 
 # Decode the fixed-size instruction records from the HoldFast planner.
-_FORMS: Final = ("", "lui", "addiw", "addiw", "slli", "addi", "auipcc", "cincoffsetimm")
+_FORMS: Final = frozendict((code, name) for name, code in _encoding.FORMS.items())
+_IMMEDIATE_FORMS: Final = tuple(divmod(_encoding.ImmediateForm(tag), 4) for tag in range(8))
 
 
 def _instructions(rd: int, plan: int) -> Iterator[Instr]:
     if not 0 < plan < 1 << (8 * 23):
         raise ValueError("invalid HoldFast instruction plan")
+    registers = ((rd,), (rd, 0), (rd, rd))
     while plan:
         plan, record = divmod(plan, 1 << 23)
         biased, tag = divmod(record, 8)
         immediate = biased - (1 << 19)
         if not tag:
             raise ValueError("invalid HoldFast instruction tag")
-        if tag in (1, 6):
-            yield _FORMS[tag], [rd, immediate]
-        else:
-            yield _FORMS[tag], [rd, 0 if tag == 2 else rd, immediate]
+        opcode, mode = _IMMEDIATE_FORMS[tag]
+        yield _FORMS[opcode], [*registers[mode], immediate]
 
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
-    out.extend(_instructions(rd, dialect._load_plan(value & MASK64)))
+    bits = _encoding.DataBits(8, value < 0, abs(value))
+    out.extend(_instructions(rd, dialect._load_plan(bits)))
 
 
 def _load_operands(asm: Assembler, item: AssemblyItem, pc: int, error: str) -> tuple[int, int]:
@@ -818,60 +822,36 @@ def _load_operands(asm: Assembler, item: AssemblyItem, pc: int, error: str) -> t
 
 def _expand_li(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     rd, value = _load_operands(asm, item, pc, "li takes a register and a value")
-    return list(_instructions(rd, asm.isa._load_plan(value & MASK64)))
+    bits = _encoding.DataBits(8, value < 0, abs(value))
+    return list(_instructions(rd, asm.isa._load_plan(bits)))
 
 
 def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     """Expand `la cd, symbol` into PC-relative `auipcc` + `cincoffsetimm`."""
     cd, target = _load_operands(asm, item, pc, "la takes a register and a symbol")
     delta = dialect._displacement(target, pc)
-    plan = asm.isa._address_plan(delta)
+    plan = asm.isa._address_plan(delta, asm.strict)
     if not plan:
-        if asm.strict:
-            raise asm._error(item.line, "la target outside PC-relative range")
-        # A forward target can still be zero. Only the size matters during layout.
-        plan = asm.isa._address_plan(0)
+        raise asm._error(item.line, "la target outside PC-relative range")
     return list(_instructions(cd, plan))
 
 
 # Decode fixed HoldFast templates once, independent of the selected table.
-_OPCODES: Final = (
-    "",
-    "addi",
-    "xori",
-    "sub",
-    "sltiu",
-    "sltu",
-    "csrrs",
-    "csrrw",
-    "cjal",
-    "cjalr",
-    "beq",
-    "bne",
-    "bge",
-    "blt",
-    "bltu",
-    "bgeu",
-)
+_OPCODES: Final = frozendict((code, name) for name, code in _encoding.OPCODES.items())
 _LITERALS: Final = (0, 1, -1)
 _INPUT_KINDS: Final = ("reg", "csr", "sym")
 
 
 def _fixed(plan: int) -> PseudoInstructionExpander:
+    count = _encoding.TemplateArity(plan)
+    if count > 3:
+        raise ValueError("invalid HoldFast pseudoinstruction")
     opcode, fields = divmod(plan, 4096)
+    name = _OPCODES[opcode]
     first, rest = divmod(fields, 256)
     second, third = divmod(rest, 16)
     selectors = (first, second, third) if third else (first, second)
-    if not 0 < opcode < len(_OPCODES) or not all(selectors):
-        raise ValueError("invalid HoldFast pseudoinstruction")
-    name = _OPCODES[opcode]
     sources = tuple(divmod(value, 4) for value in selectors)
-    inputs = sorted(index for index, _ in sources if index)
-    count = len(inputs)
-    if inputs != list(range(1, count + 1)) or any(
-        pos and kind >= len(_INPUT_KINDS) for pos, kind in sources
-    ):
-        raise ValueError("invalid HoldFast operand selector")
 
     # No operand parsing is needed for nop and ret. The caller owns the list.
     literals = tuple(_LITERALS[kind - 1] for _, kind in sources) if not count else ()
@@ -893,12 +873,12 @@ def _fixed(plan: int) -> PseudoInstructionExpander:
 
 
 def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
-    ordering = text.strip().lower()
-    if all(c in "iorw" for c in ordering):
-        return _encoding.Ordering(
-            "i" in ordering, "o" in ordering, "r" in ordering, "w" in ordering
-        )
-    return asm._eval(text, item, item.address)
+    mask = 0
+    for char in text.strip().lower():
+        mask = _encoding.FenceStep(mask, ord(char))
+        if mask == 16:
+            return asm._eval(text, item, item.address)
+    return _encoding.FenceDefault(mask)
 
 
 def _expand_fence(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
@@ -907,38 +887,11 @@ def _expand_fence(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
     return [("fence", [_fence_set(asm, item, text) for text in item.args or ("", "")])]
 
 
-_TEMPLATES: Final = frozendict[str, int | PseudoInstructionExpander](
-    {
-        "nop": _encoding.ExpandNop(),
-        "mv": _encoding.ExpandMv(),
-        "not": _encoding.ExpandNot(),
-        "neg": _encoding.ExpandNeg(),
-        "seqz": _encoding.ExpandSeqz(),
-        "snez": _encoding.ExpandSnez(),
-        "li": _expand_li,
-        "la": _expand_la,
-        "fence": _expand_fence,
-        "csrr": _encoding.ExpandCsrr(),
-        "csrw": _encoding.ExpandCsrw(),
-        "j": _encoding.ExpandJ(),
-        "call": _encoding.ExpandCall(),
-        "ret": _encoding.ExpandRet(),
-        "cjr": _encoding.ExpandCjr(),
-        "beqz": _encoding.ExpandBeqz(),
-        "bnez": _encoding.ExpandBnez(),
-        "blez": _encoding.ExpandBlez(),
-        "bgez": _encoding.ExpandBgez(),
-        "bltz": _encoding.ExpandBltz(),
-        "bgtz": _encoding.ExpandBgtz(),
-        "bgt": _encoding.ExpandBgt(),
-        "ble": _encoding.ExpandBle(),
-        "bgtu": _encoding.ExpandBgtu(),
-        "bleu": _encoding.ExpandBleu(),
-    }
-)
-
 PSEUDO_INSTRUCTIONS: Final[dict[str, PseudoInstructionExpander]] = {
-    name: _fixed(plan) if isinstance(plan, int) else plan for name, plan in _TEMPLATES.items()
+    **{name: _fixed(plan) for name, plan in _encoding.TEMPLATES.items()},
+    "li": _expand_li,
+    "la": _expand_la,
+    "fence": _expand_fence,
 }
 
 

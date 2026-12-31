@@ -1,6 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 module Immediate;
 
+// The two addiw forms share an opcode. Only the initial one reads x0.
+public Nat FormLui() => 1;
+public Nat InitialAddiw() => 2;
+public Nat FormAddiw() => 3;
+public Nat FormSlli() => 4;
+public Nat FormAddi() => 5;
+public Nat FormAuipcc() => 6;
+public Nat FormCincoffsetimm() => 7;
+
+// Each record writes rd. The final operand is its immediate. The low
+// digit selects no source register, x0, or rd between those operands.
+public Nat ImmediateForm(Nat tag)
+{
+    if (tag == InitialAddiw()) { return FormAddiw() * 4 + 1; }
+    else
+    {
+        if (tag == FormLui() || tag == FormAuipcc()) { return tag * 4; }
+        else { return tag * 4 + 2; }
+    }
+}
+
 // The lowest 23 bits describe the next instruction. A three-bit opcode
 // selects its form. The remaining 20 bits carry the immediate biased by
 // 2^19. Append in reverse execution order so the host can pop from the low end.
@@ -11,9 +32,10 @@ public Nat Low(Nat rounded) => rounded % 4_096 + 522_240;
 
 // la always emits auipcc then cincoffsetimm. Shift the signed window by
 // 2^31 + 2^11, including the carry from rounding the high part.
-public Nat Pair(Nat adjusted) => Push(Push(0, 7, Low(adjusted)), 6, adjusted / 4_096);
+public Nat Pair(Nat adjusted) =>
+    Push(Push(0, FormCincoffsetimm(), Low(adjusted)), FormAuipcc(), adjusted / 4_096);
 
-public Nat Address(bool negative, Nat magnitude)
+public Nat TryAddress(bool negative, Nat magnitude)
 {
     if (negative)
     {
@@ -37,6 +59,15 @@ public Nat Address(bool negative, Nat magnitude)
             return 0;
         }
     }
+}
+
+// An unresolved forward reference may lie outside the window. Only
+// the width matters until strict layout, so use the zero displacement.
+public Nat Address(bool negative, Nat magnitude, bool strict)
+{
+    let plan = TryAddress(negative, magnitude);
+    if (!strict && plan == 0) { return Pair(2_147_485_696); }
+    else { return plan; }
 }
 
 // The low six bits track the total shift including the low 12 bits.
@@ -102,7 +133,7 @@ public Nat PushAddend(Nat tail, Nat opcode, Nat rounded)
 }
 
 public Nat Shift(Nat tail, Nat rounded, Nat count) =>
-    Push(PushAddend(tail, 5, rounded), 4, count + 524_288);
+    Push(PushAddend(tail, FormAddi(), rounded), FormSlli(), count + 524_288);
 
 // Keep the suffix above the remaining 64-bit constant. Once the constant
 // fits signed 32 bits, further steps leave the entire plan unchanged.
@@ -135,10 +166,10 @@ public Nat Load(Nat bits)
     let biased = (high + 524_288) % 1_048_576;
     if (high == 0)
     {
-        return Push(tail, 2, Low(rounded));
+        return Push(tail, InitialAddiw(), Low(rounded));
     }
     else
     {
-        return Push(PushAddend(tail, 3, rounded), 1, biased);
+        return Push(PushAddend(tail, FormAddiw(), rounded), FormLui(), biased);
     }
 }

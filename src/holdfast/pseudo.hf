@@ -13,55 +13,128 @@ public Nat Target(Nat index) => index * 4 + 2;
 public Nat Template(Nat opcode, Nat first, Nat second, Nat third) =>
     opcode * 4_096 + first * 256 + second * 16 + third;
 
-// Opcode indices follow the host's spelling table. Resolve selectors in
-// output order, including the source reversal in bgt, ble, bgtu and bleu.
-public Nat ExpandNop() => Template(1, Zero(), Zero(), Zero());
-public Nat ExpandMv() => Template(1, Reg(1), Reg(2), Zero());
-public Nat ExpandNot() => Template(2, Reg(1), Reg(2), MinusOne());
-public Nat ExpandNeg() => Template(3, Reg(1), Zero(), Reg(2));
-public Nat ExpandSeqz() => Template(4, Reg(1), Reg(2), One());
-public Nat ExpandSnez() => Template(5, Reg(1), Zero(), Reg(2));
-public Nat ExpandCsrr() => Template(6, Reg(1), Csr(2), Zero());
-public Nat ExpandCsrw() => Template(7, Zero(), Csr(1), Reg(2));
-public Nat ExpandJ() => Template(8, Zero(), Target(1), 0);
-public Nat ExpandCall() => Template(8, One(), Target(1), 0);
+// The binding generator indexes Opcode and Expand declarations by spelling.
+public Nat OpcodeAddi() => 1;
+public Nat OpcodeXori() => 2;
+public Nat OpcodeSub() => 3;
+public Nat OpcodeSltiu() => 4;
+public Nat OpcodeSltu() => 5;
+public Nat OpcodeCsrrs() => 6;
+public Nat OpcodeCsrrw() => 7;
+public Nat OpcodeCjal() => 8;
+public Nat OpcodeCjalr() => 9;
+public Nat OpcodeBeq() => 10;
+public Nat OpcodeBne() => 11;
+public Nat OpcodeBge() => 12;
+public Nat OpcodeBlt() => 13;
+public Nat OpcodeBltu() => 14;
+public Nat OpcodeBgeu() => 15;
+
+// Resolve selectors in output order, including the reversed branches.
+public Nat ExpandNop() => Template(OpcodeAddi(), Zero(), Zero(), Zero());
+public Nat ExpandMv() => Template(OpcodeAddi(), Reg(1), Reg(2), Zero());
+public Nat ExpandNot() => Template(OpcodeXori(), Reg(1), Reg(2), MinusOne());
+public Nat ExpandNeg() => Template(OpcodeSub(), Reg(1), Zero(), Reg(2));
+public Nat ExpandSeqz() => Template(OpcodeSltiu(), Reg(1), Reg(2), One());
+public Nat ExpandSnez() => Template(OpcodeSltu(), Reg(1), Zero(), Reg(2));
+public Nat ExpandCsrr() => Template(OpcodeCsrrs(), Reg(1), Csr(2), Zero());
+public Nat ExpandCsrw() => Template(OpcodeCsrrw(), Zero(), Csr(1), Reg(2));
+public Nat ExpandJ() => Template(OpcodeCjal(), Zero(), Target(1), 0);
+public Nat ExpandCall() => Template(OpcodeCjal(), One(), Target(1), 0);
 
 // Return via the backward-edge sentry with no link register write.
-public Nat ExpandRet() => Template(9, Zero(), One(), Zero());
-public Nat ExpandCjr() => Template(9, Zero(), Reg(1), Zero());
-public Nat ExpandBeqz() => Template(10, Reg(1), Zero(), Target(2));
-public Nat ExpandBnez() => Template(11, Reg(1), Zero(), Target(2));
-public Nat ExpandBlez() => Template(12, Zero(), Reg(1), Target(2));
-public Nat ExpandBgez() => Template(12, Reg(1), Zero(), Target(2));
-public Nat ExpandBltz() => Template(13, Reg(1), Zero(), Target(2));
-public Nat ExpandBgtz() => Template(13, Zero(), Reg(1), Target(2));
-public Nat ExpandBgt() => Template(13, Reg(2), Reg(1), Target(3));
-public Nat ExpandBle() => Template(12, Reg(2), Reg(1), Target(3));
-public Nat ExpandBgtu() => Template(14, Reg(2), Reg(1), Target(3));
-public Nat ExpandBleu() => Template(15, Reg(2), Reg(1), Target(3));
+public Nat ExpandRet() => Template(OpcodeCjalr(), Zero(), One(), Zero());
+public Nat ExpandCjr() => Template(OpcodeCjalr(), Zero(), Reg(1), Zero());
+public Nat ExpandBeqz() => Template(OpcodeBeq(), Reg(1), Zero(), Target(2));
+public Nat ExpandBnez() => Template(OpcodeBne(), Reg(1), Zero(), Target(2));
+public Nat ExpandBlez() => Template(OpcodeBge(), Zero(), Reg(1), Target(2));
+public Nat ExpandBgez() => Template(OpcodeBge(), Reg(1), Zero(), Target(2));
+public Nat ExpandBltz() => Template(OpcodeBlt(), Reg(1), Zero(), Target(2));
+public Nat ExpandBgtz() => Template(OpcodeBlt(), Zero(), Reg(1), Target(2));
+public Nat ExpandBgt() => Template(OpcodeBlt(), Reg(2), Reg(1), Target(3));
+public Nat ExpandBle() => Template(OpcodeBge(), Reg(2), Reg(1), Target(3));
+public Nat ExpandBgtu() => Template(OpcodeBltu(), Reg(2), Reg(1), Target(3));
+public Nat ExpandBleu() => Template(OpcodeBgeu(), Reg(2), Reg(1), Target(3));
 
-// Repeated letters denote the same ordering bit. A bare fence orders all.
-public Nat Included(bool present, Nat value)
+// Count uses of inputs 1, 2 and 3 in separate base-four digits. Even
+// three copies of one selector cannot carry into the next count.
+// Literals consume no input. Invalid selectors set a fourth digit.
+public Nat SelectorCount(Nat field)
 {
-    if (present)
-    {
-        return value;
-    }
+    if (field <= 3) { return 0; }
     else
     {
-        return 0;
+        if (field % 4 == 3) { return 64; }
+        else
+        {
+            if (field < 8) { return 1; }
+            else
+            {
+                if (field < 12) { return 4; }
+                else { return 16; }
+            }
+        }
     }
 }
 
-public Nat Ordering(bool inputs, bool outputs, bool reads, bool writes)
+// Require each input through the arity exactly once. Four signals
+// an invalid plan. Only the last selector may be absent.
+public Nat TemplateArity(Nat plan)
 {
-    let bits = Included(inputs, 8) + Included(outputs, 4) + Included(reads, 2) + Included(writes, 1);
-    if (bits == 0)
-    {
-        return 15;
-    }
+    let a = plan / 256 % 16;
+    let b = plan / 16 % 16;
+    let c = plan % 16;
+    if (plan < 4_096 || plan >= 65_536 || a == 0 || b == 0) { return 4; }
     else
     {
-        return bits;
+        let counts = SelectorCount(a) + SelectorCount(b) + SelectorCount(c);
+        if (counts <= 1) { return counts; }
+        else
+        {
+            if (counts == 1 + 4) { return 2; }
+            else
+            {
+                if (counts == 1 + 4 + 16) { return 3; }
+                else { return 4; }
+            }
+        }
     }
+}
+
+// Accumulate ordering letters without counting any bit twice. The
+// sentinel 16 switches the entire operand to expression evaluation.
+public Nat FenceBit(Nat code)
+{
+    if (code == 105) { return 8; } // i
+    else
+    {
+        if (code == 111) { return 4; } // o
+        else
+        {
+            if (code == 114) { return 2; } // r
+            else
+            {
+                if (code == 119) { return 1; } // w
+                else { return 0; }
+            }
+        }
+    }
+}
+
+public Nat FenceStep(Nat mask, Nat code)
+{
+    let bit = FenceBit(code);
+    if (mask >= 16 || bit == 0) { return 16; }
+    else
+    {
+        if (mask / bit % 2 == 0) { return mask + bit; }
+        else { return mask; }
+    }
+}
+
+// A bare fence orders all reads, writes, inputs and outputs.
+public Nat FenceDefault(Nat mask)
+{
+    if (mask == 0) { return 15; }
+    else { return mask; }
 }

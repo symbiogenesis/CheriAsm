@@ -94,12 +94,23 @@ class QualificationTests(ExampleDialectTestCase):
             with self.assertRaisesRegex(ValueError, "invalid HoldFast slot kind"):
                 dialect._slot_kinds(invalid)
 
+    def test_symbol_binding_and_data_emission(self) -> None:
+        self.assert_both_outcomes(qualification._check_assembly())
+        for function, value in (("DataBits", 0), ("AssignmentIndex", 0), ("PaddingWords", 1)):
+            with self.subTest(function=function):
+                self.assert_change_detected(
+                    qualification._check_assembly, function, value, "assembly result changed"
+                )
+
     def test_layout_limits_and_scanner_diagnostics(self) -> None:
         for run, names in (
-            (qualification._check_layout, {"Place", "PlaceAligned", "Directive"}),
+            (
+                qualification._check_layout,
+                {"Place", "PlaceAligned", "Directive", "NameCount", "ExprStep", "ExprUnary"},
+            ),
             (
                 qualification._check_directives,
-                {"Directive", "ScanStep", "ScanEnd", "LiteralBounds"},
+                {"Directive", "NameCount", "ScanStep", "ScanEnd", "LiteralBounds"},
             ),
             (qualification._check_scanner, {"ScanStep", "ScanEnd"}),
         ):
@@ -230,7 +241,7 @@ class QualificationTests(ExampleDialectTestCase):
         program = "li x7, 0x74268ffdefff\nla c8, . + 2048"
         planner = Mock(
             side_effect=lambda name, *_: (
-                _encoding.Load(0) if name == "Load" else _encoding.Address(False, 0)
+                _encoding.Load(0) if name == "Load" else _encoding.Address(False, 0, True)
             )
         )
         packer = Mock(side_effect=lambda name, *args: getattr(_encoding, name)(*args))

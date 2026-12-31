@@ -1,26 +1,52 @@
 // SPDX-License-Identifier: Apache-2.0
 module Directives;
 
-// Input tags in spelling order
-//  1..3  .text .data .section
-//  4..7  .globl .global .type .size
-//  8..9  .equ .set
-// 10..13 .byte .half .word .dword
-// 14..16 .ascii .asciz .string
-// 17..18 .space .zero
-// 19..21 .align .p2align .balign
-//
+// Dot declarations supply both the spelling and its planner tag.
+public Nat DotText() => 1;
+public Nat DotData() => 2;
+public Nat DotSection() => 3;
+public Nat DotGlobl() => 4;
+public Nat DotGlobal() => 5;
+public Nat DotType() => 6;
+public Nat DotSize() => 7;
+public Nat DotEqu() => 8;
+public Nat DotSet() => 9;
+public Nat DotByte() => 10;
+public Nat DotHalf() => 11;
+public Nat DotWord() => 12;
+public Nat DotDword() => 13;
+public Nat DotAscii() => 14;
+public Nat DotAsciz() => 15;
+public Nat DotString() => 16;
+public Nat DotSpace() => 17;
+public Nat DotZero() => 18;
+public Nat DotAlign() => 19;
+public Nat DotP2align() => 20;
+public Nat DotBalign() => 21;
+
+// Global declarations check every name. Assignments check only
+// their destination. Other operands need no name validation here.
+public Nat NameCount(Nat tag, Nat count)
+{
+    if (tag == DotGlobl() || tag == DotGlobal()) { return count; }
+    else
+    {
+        if ((tag == DotEqu() || tag == DotSet()) && count != 0) { return 1; }
+        else { return 0; }
+    }
+}
+
 // Results 0..10 select the first diagnostic. Each success identifies
 // the operation to perform. Data uses 20 plus the width in bytes.
 public Nat DataWidth(Nat tag)
 {
-    if (tag == 10) { return 1; }
+    if (tag == DotByte()) { return 1; }
     else
     {
-        if (tag == 11) { return 2; }
+        if (tag == DotHalf()) { return 2; }
         else
         {
-            if (tag == 12) { return 4; }
+            if (tag == DotWord()) { return 4; }
             else { return 8; }
         }
     }
@@ -28,25 +54,25 @@ public Nat DataWidth(Nat tag)
 
 public Nat Payload(Nat tag, Nat count)
 {
-    if (tag <= 13)
+    if (tag <= DotDword())
     {
         if (count == 0) { return 6; }
         else { return 20 + DataWidth(tag); }
     }
     else
     {
-        if (tag <= 16)
+        if (tag <= DotString())
         {
             if (count == 0) { return 7; }
             else
             {
-                if (tag == 14) { return 16; }
+                if (tag == DotAscii()) { return 16; }
                 else { return 17; }
             }
         }
         else
         {
-            if (tag <= 18)
+            if (tag <= DotZero())
             {
                 if (count == 1) { return 18; }
                 else { return 8; }
@@ -66,17 +92,17 @@ public Nat Payload(Nat tag, Nat count)
 
 public Nat Directive(Nat tag, Nat count, bool knownSection, bool validNames)
 {
-    if (tag == 0 || tag > 21) { return 0; }
+    if (tag == 0 || tag > DotBalign()) { return 0; }
     else
     {
-        if (tag <= 2)
+        if (tag <= DotData())
         {
             if (count == 0) { return 11; }
             else { return 1; }
         }
         else
         {
-            if (tag == 3)
+            if (tag == DotSection())
             {
                 if (count == 0) { return 2; }
                 else
@@ -87,17 +113,17 @@ public Nat Directive(Nat tag, Nat count, bool knownSection, bool validNames)
             }
             else
             {
-                if (tag <= 5)
+                if (tag <= DotGlobal())
                 {
                     if (count > 0 && validNames) { return 13; }
                     else { return 4; }
                 }
                 else
                 {
-                    if (tag <= 7) { return 14; }
+                    if (tag <= DotSize()) { return 14; }
                     else
                     {
-                        if (tag <= 9)
+                        if (tag <= DotSet())
                         {
                             if (count == 2 && validNames) { return 15; }
                             else { return 5; }

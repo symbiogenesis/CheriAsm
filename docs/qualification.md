@@ -25,7 +25,7 @@ staged, modified or untracked files under `tools/`. Ignored build
 caches are allowed. The report records the commit and pin digest.
 
 Capture standard output and require exit status zero. A successful run
-writes a `cheriasm-packing/10` JSON report with digests of the inputs,
+writes a `cheriasm-packing/11` JSON report with digests of the inputs,
 translation, generated proofs, native artifact, and ELF files. It also
 records proof names, coverage, and control results.
 
@@ -88,8 +88,9 @@ with [the previous encoder](https://github.com/symbiogenesis/CheriAsm/tree/a7f56
 These fixed comparisons detect shared changes in instruction choice,
 layout or output bytes. Review intended changes before refreshing them.
 
-The template checks compare each generated plan with its direct
-evaluation. They check instruction operands and first diagnostics
+The checks compare each immediate form, provisional and strict address
+plan, fixed template and template arity with direct evaluation.
+They check instruction operands and first diagnostics
 against results from [the previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/35fc5ab5a83227835b190a42025d93deef872ec7)
 and exercise every named fence mask.
 
@@ -102,6 +103,16 @@ It compares distinct actions with direct evaluation. The
 [directive properties](../tests/proofs/directives.hf) check recognized
 tags, data widths, string termination actions, accepted operand counts
 and name checks over arbitrary input counts.
+
+The assembly comparison covers 816 programs with forward references,
+reassignments, duplicate names, imports, data truncation and padding.
+It compares symbols, bytes and first diagnostics with the
+[previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/e10e166596b6064c31cc49506ac0f98e81c33f81).
+The [assembly proofs](../tests/proofs/assembly.hf) check conflicts between
+definitions, assignment indices, the transition between layout passes
+and the number of whole instructions needed for padding. They assume
+that the host reports the preceding definitions and address changes
+correctly.
 
 The layout and scanner comparisons use [the previous
 assembler](https://github.com/symbiogenesis/CheriAsm/tree/53686483c3a77c04cb54fd34e4c65c72003443d1)
@@ -117,7 +128,8 @@ The string checks replay both implementations against the [previous
 decoder](https://github.com/symbiogenesis/CheriAsm/tree/0737610bd6263d295eadbb7c746c013e5c64ef2e).
 They exercise every escaped ASCII character, UTF-8, malformed quotes,
 embedded NUL, long backslash runs and surrogate diagnostics. The
-generated escape mapping is also checked by direct evaluation.
+generated scanner alphabet, string boundaries and escape decisions are
+also checked by direct evaluation.
 
 ### Fields, expressions, and guards
 
@@ -126,7 +138,8 @@ loader](https://github.com/symbiogenesis/CheriAsm/tree/0f7d61b92bc315ad27abfb22e
 to freeze acceptance and first diagnostics. They cover every width and
 permitted alignment, overlapping source or destination fields, gaps and
 invalid indices. Each distinct call is checked against the evaluator.
-The layout arithmetic proofs above cover only section placement.
+Two further [layout proofs](../tests/proofs/layout.hf) check header
+diagnostic precedence and initialization of the operand bit map.
 
 The lexer checks compare every transition and acceptance tag with the
 direct evaluator. They compare the complete token streams and invalid
@@ -167,13 +180,15 @@ The ELF reader checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
 and check the accepted results and first diagnostics against the previous
-readers. [Five ELF proofs](../tests/proofs/elf.hf) replay on the freshly
+readers. [Six ELF proofs](../tests/proofs/elf.hf) replay on the freshly
 translated ELF module. `load_extent` characterizes file and address
 bounds. `carrier_spec` characterizes a complete, unique read-only
 mapping given the prior-load flag. `carrier_bounds` puts the resulting
 slice inside the stored bytes of the segment. `word_fields` recovers a
 prepended word and its full suffix. `program_fields` recovers all seven
 program-header words, including both address and length copies.
+`instruction_end` checks alignment and four-byte lookup bounds within
+the selected region.
 These theorems cover the pure decisions and arithmetic. The byte parser,
 iteration, and external inputs remain outside the proofs.
 

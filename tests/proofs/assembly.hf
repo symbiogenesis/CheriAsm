@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: Apache-2.0
+module Assembly;
+
+public bool definition_spec(bool imported, bool label, bool defined, bool previousLabel)
+{
+    let action = Definition(imported, label, defined, previousLabel);
+    return ((action == 0) == imported) &&
+           ((action == 1) == (!imported && defined && (label || previousLabel))) &&
+           ((action == 2) == (!imported && label && !defined)) &&
+           ((action == 3) == (!imported && !label && (!defined || !previousLabel)));
+}
+
+// A nonempty list of definitions always supplies an in-bounds binding.
+public bool assignment_spec(Nat earlier, Nat count)
+{
+    let index = AssignmentIndex(earlier);
+    return count == 0 || earlier > count ||
+           (index < count && ((earlier == 0 && index == 0) || index + 1 == earlier));
+}
+
+public bool round_spec(Nat iteration, bool labels, bool assignments)
+{
+    let next = NextPass(iteration, labels, assignments);
+    return ((next == 0) == (labels && assignments)) &&
+           ((next == 9) == (iteration >= 8 && (!labels || !assignments))) &&
+           (next == 0 || next == 9 || (next == iteration + 1 && next <= 8));
+}
+
+public bool fill_spec(bool executable, Nat here, Nat size)
+{
+    let result = PaddingWords(executable, here, size);
+    if (executable && size != 0)
+    {
+        return ((result == 0) == (here % 4 != 0 || size % 4 != 0)) &&
+               (result == 0 || result * 4 == size + 4);
+    }
+    else { return result == 1; }
+}

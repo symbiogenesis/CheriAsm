@@ -11,6 +11,19 @@ from tests.test_support import ExampleDialectTestCase
 
 
 class AssemblyTests(ExampleDialectTestCase):
+    def test_fence_letters_and_expression_fallback(self) -> None:
+        for text, operands in (
+            ("fence", [15, 15]),
+            ("fence iiirw, WoOo", [11, 5]),
+            ("fence IOFlag, w + 1", [6, 9]),
+        ):
+            with self.subTest(text=text):
+                unit = asm.Assembler(text, isa=self.isa, externals={"IOFlag": 6, "w": 8})
+                word = self.isa.encode("fence", operands, asm.TEXT_BASE)
+                self.assertEqual(unit.assemble()[0][0].data, struct.pack("<I", word))
+        with self.assertRaisesRegex(dialect.AsmError, "two ordering sets"):
+            asm.Assembler("fence iorw", isa=self.isa).assemble()
+
     def test_instruction_words(self) -> None:
         for source, word in (
             ("addi\tt0, t1, -1", 0xFFF30293),
