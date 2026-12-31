@@ -147,8 +147,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/3725a0f9d89cb47565adf6a8ee0dd14e4cbc0131)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/3725a0f9d89cb47565adf6a8ee0dd14e4cbc0131/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/4d509bb3060308fb479d4e116a33bc119401b431)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/4d509bb3060308fb479d4e116a33bc119401b431/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
