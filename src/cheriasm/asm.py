@@ -32,9 +32,9 @@ type Token = tuple[str, str]
 TEXT_BASE = 0x8000_0000
 DATA_BASE = 0x8000_8000
 
-CANONICAL_BITS: Final = 32
-MASK64 = (1 << 64) - 1
 _WORD = struct.Struct("<I")
+CANONICAL_BITS: Final = 8 * _WORD.size
+MASK64 = (1 << 64) - 1
 _PLACEMENT_ERRORS: Final = (
     "alignment exponent exceeds the bounded section size",
     "invalid alignment exponent",
@@ -357,7 +357,7 @@ class Assembler:
             elif item.kind == "insn" and (first or item.text in PSEUDO_INSTRUCTIONS):
                 # Check operand syntax on the first pass. Only pseudo-instructions
                 # can change width as labels move. Encoding resolves all operands again.
-                item.size = 4 * len(self._expand(item, here))
+                item.size = _WORD.size * len(self._expand(item, here))
             elif item.kind == "space":
                 item.size = self._eval(item.args[0], item, here)
             if item.kind == "align":
@@ -411,13 +411,15 @@ class Assembler:
         if item.kind == "align":
             if item.section != ".text" or not item.size:
                 return
-            if item.address % 4 or item.size % 4:
+            if item.address % _WORD.size or item.size % _WORD.size:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
             word = self._encode_word(item, "addi", [0, 0, 0], item.address)
             if sites is not None:
-                for address in range(item.address, item.address + item.size, 4):
+                for address in range(item.address, item.address + item.size, _WORD.size):
                     self._record(sites, item, address, "addi", word)
-            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (item.size // 4)
+            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (
+                item.size // _WORD.size
+            )
             return
         if item.kind == "data":
             if item.payload is not None:
@@ -432,14 +434,14 @@ class Assembler:
             return
         pc = item.address
         instructions = self._expand(item, pc)
-        if 4 * len(instructions) != item.size:
+        if _WORD.size * len(instructions) != item.size:
             raise self._error(item.line, f"{item.text} changed size after layout")
         for mnemonic, operands in instructions:
             word = self._encode_word(item, mnemonic, operands, pc)
             _WORD.pack_into(out, pc - section.addr, word)
             if sites is not None:
                 self._record(sites, item, pc, mnemonic, word)
-            pc += 4
+            pc += _WORD.size
 
     # -- instructions -------------------------------------------------------
 
