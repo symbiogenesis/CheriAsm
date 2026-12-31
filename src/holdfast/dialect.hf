@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: Apache-2.0
+module Dialect;
+import Host;
+
+// Declaration order supplies the one-based tags consumed by SlotKinds.
+// Empty labels use the operand's table name in diagnostics.
+public Map<Text, Text> Kinds()
+{
+    return dict(reg: "register", vreg: "vector register", vm: "vector mask",
+                csr: "CSR address", scr: "special capability register",
+                imm: "", sym: "displacement", mem: "", mem0: "", index: "", v0: "");
+}
+
+// A zero entry terminates a bank. Preserve declaration order for ABI names.
+public Map<Text, Int> Bank(Host._Entry entry)
+{
+    var Map<Text, Int> table = dict();
+    while (true)
+    {
+        let packed = entry(len(table));
+        if (packed == 0) { return table; }
+        let (spelling, number) = divmod(packed, 4096);
+        let name = spelling.to_bytes((spelling.bit_length() + 7) / 8, "big").decode("ascii");
+        if (name == "" || Host._contains(table, name))
+        {
+            Host._invalid("invalid register entry {!r}".format(name));
+        }
+        table[name] = number;
+    }
+}
+
+// The authored fence fills operand slots absent from the model's assembly clause.
+private Host.Slot FenceSlot(Text name, bool predecessor)
+{
+    let low = Host._encoding.FenceLow(predecessor);
+    let width = Host._encoding.FenceWidth();
+    var List<Host._Piece> pieces = list();
+    pieces.append((low + width - 1, low, width - 1, 0));
+    return Host.Slot("imm", name, width, false, 1, tuple(pieces));
+}
+
+public Host.Row Fence()
+{
+    let (mask, word) = divmod(Host._encoding.FenceFixed(), 4_294_967_296);
+    return Host.Row("FENCE", "model/model/extensions/I/base_insts.sail", word, mask, "",
+                    ("imm", "imm"), (FenceSlot("pred", true), FenceSlot("succ", false)), tuple());
+}
+
+public Host._Items<Text> SlotKinds(Int tag)
+{
+    let names = tuple(Host.KINDS);
+    var plan = Host._encoding.SlotKinds(tag);
+    var List<Text> kinds = list();
+    while (plan != 0)
+    {
+        let field = plan % 16;
+        if (field == 0 || field > len(names)) { Host._invalid("invalid HoldFast slot kind"); }
+        kinds.append(names[field - 1]);
+        plan = plan / 16;
+    }
+    return tuple(kinds);
+}
+
+// Check arity and spelling before considering widths or slices. A source
+// operand may contribute multiple fields, or none for the fixed v0 mask.
+private bool Signature(Host.Row row)
+{
+    var index = 0;
+    foreach (let spec in row.signature)
+    {
+        let shape = Host._SHAPES.get(spec);
+        if (shape == None) { return false; }
+        foreach (let kind in shape)
+        {
+            if (index >= len(row.slots) || row.slots[index].kind != kind) { return false; }
+            index = index + 1;
+        }
+    }
+    return index == len(row.slots);
+}
+
+public (Int, Int) SlotStart(Int width, Int align, bool named, bool duplicate)
+{
+    let alignment = max(align, 0);
+    let span = Host._encoding.FieldSpan(max(width, 0), alignment);
+    let start = Host._encoding.StartSlot(named, duplicate, span, alignment);
+    if (start == 0) { Host._invalid("ambiguous operand name"); }
+    if (start == 1) { Host._invalid("invalid operand width or alignment"); }
+    return (span, start - 2);
+}
+
+public (Int, Int) Reserve(Int used, Int source, Int width, Host._Piece piece)
+{
+    if (min(piece) < 0) { Host._invalid("invalid bit slice"); }
+    let (hi, lo, top, bottom) = piece;
+    let state = Host._encoding.ReserveSlice(used, source, width, hi, lo, top, bottom);
+    if (state == 0) { Host._invalid("invalid bit slice"); }
+    if (state == 1) { Host._invalid("overlapping bit slices"); }
+    return divmod(state - 2, 4_294_967_296);
+}
+
+private bool Fixed(Host.Row row, Int word)
+{
+    if (word < 0 || row.mask < 0 || row.word < 0) { return false; }
+    return Host._encoding.MatchFixed(word, row.mask, word & row.mask, row.word);
+}
+
+// Start with the instruction's fixed bits occupied. Each operand also
+// starts with its implicit alignment bits occupied. Both maps must fill.
+public Unit Validate(Host.Row row)
+{
+    if (!Fixed(row, row.word)) { Host._invalid("invalid fixed bits"); }
+    if (!Signature(row)) { Host._invalid("operand signature disagrees with encoding slots"); }
+    var used = row.mask;
+    var Set<Text> names = set();
+    foreach (let slot in row.slots)
+    {
+        let start = Host._slot_start(slot.width, slot.align, slot.name != "",
+                                     Host._contains(names, slot.name));
+        names.add(slot.name);
+        var source = start[1];
+        foreach (let piece in slot.pieces)
+        {
+            let maps = Host._reserve(used, source, slot.width, piece);
+            used = maps[0];
+            source = maps[1];
+        }
+        if (source != start[0] - 1) { Host._invalid("incomplete operand"); }
+    }
+    if (used != 4_294_967_295) { Host._invalid("incomplete instruction"); }
+    foreach (let constraint in row._guards)
+    {
+        if (!Host._encoding.ValidGuard(constraint.kind == "in", constraint.kind == "ne",
+                                       Host._contains(names, constraint.operand),
+                                       len(constraint.values)))
+        {
+            Host._invalid("invalid operand constraint");
+        }
+    }
+}
+
+// Decode each row only through the host's strict JSON shape and scalar checks.
+private Host.Slot DecodeSlot(Host.Value value)
+{
+    let item = Host._object(value);
+    let kind = Host._scalar(item["kind"], str);
+    let name = Host._scalar(item["name"], str);
+    let width = Host._scalar(item["width"], int);
+    let signed = Host._scalar(item["signed"], bool);
+    let align = Host._scalar(item["align"], int);
+    var List<Host._Piece> pieces = list();
+    foreach (let part in Host._array(item["pieces"]))
+    {
+        let (hi, lo, top, bottom) = Host._array(part);
+        pieces.append((Host._scalar(hi, int), Host._scalar(lo, int),
+                       Host._scalar(top, int), Host._scalar(bottom, int)));
+    }
+    return Host.Slot(kind, name, width, signed, align, tuple(pieces));
+}
+
+private Host.Require DecodeGuard(Host.Value value, Text guard)
+{
+    let (kind, operand, values) = Host._array(value);
+    let mode = Host._scalar(kind, str);
+    let name = Host._scalar(operand, str);
+    var List<Int> choices = list();
+    foreach (let choice in Host._array(values)) { choices.append(Host._scalar(choice, int)); }
+    return Host.Require(mode, name, tuple(choices), guard);
+}
+
+public Host.Row DecodeRow(Host.Value value)
+{
+    let item = Host._object(value);
+    let guard = Host._scalar(item["guard"], str);
+    let ctor = Host._scalar(item["ctor"], str);
+    let site = Host._scalar(item["site"], str);
+    let word = Host._scalar(item["word"], int);
+    let mask = Host._scalar(item["mask"], int);
+    var List<Text> signature = list();
+    foreach (let kind in Host._array(item["signature"]))
+    {
+        signature.append(Host._scalar(kind, str));
+    }
+    var List<Host.Slot> slots = list();
+    foreach (let field in Host._array(item["slots"])) { slots.append(DecodeSlot(field)); }
+    var List<Host.Require> guards = list();
+    foreach (let condition in Host._array(item["requires"]))
+    {
+        guards.append(DecodeGuard(condition, guard));
+    }
+    let row = Host.Row(ctor, site, word, mask, guard, tuple(signature), tuple(slots), tuple(guards));
+    Validate(row);
+    return row;
+}
+
+public (Int, Int, Map<Text, Host.Value>) Header(Host.Value decoded)
+{
+    let raw = Host._object(decoded);
+    let header = Host._object(raw["header"]);
+    let rows = Host._object(raw["rows"]);
+    return (Host._scalar(header["version"], int), Host._scalar(header["admitted"], int), rows);
+}
+
+public Host.Dialect DecodeTable(Host.Path path, Int version, Int admitted,
+                                Map<Text, Host.Value> rows)
+{
+    let error = Host._encoding.TableHeader(max(version, 0), max(admitted, 0), len(rows),
+                                           Host._contains(rows, "fence"));
+    if (error == 1)
+    {
+        Host._invalid("{} requires dialect table version {}".format(path, Host.VERSION));
+    }
+    if (error == 2) { Host._invalid("{} has an inconsistent instruction count".format(path)); }
+    if (error == 3) { Host._invalid("generated fence duplicates the authored encoding"); }
+    var Map<Text, Host.Row> table = dict();
+    foreach (let name in rows) { table[name] = Host._row(path, name, rows[name]); }
+    table["fence"] = Fence();
+    return Host.Dialect(table);
+}
+
+// Compute the source unit, radix and destination unit once per used slot.
+public Host._Items<Host._Field> Fields(Host.Slot slot)
+{
+    var List<Host._Field> fields = list();
+    foreach (let piece in slot.pieces)
+    {
+        let (_, low, top, bottom) = piece;
+        fields.append((Host._encoding.PowerOfTwo(bottom), Host._encoding.SliceRadix(top, bottom),
+                       Host._encoding.PowerOfTwo(low)));
+    }
+    return tuple(fields);
+}
+
+public Host._Items<Int> Codes(Host.Require condition)
+{
+    var List<Int> codes = list();
+    foreach (let value in condition.values)
+    {
+        codes.append(Host._encoding.SignedValue(value < 0, abs(value)));
+    }
+    codes.sort();
+    return tuple(codes);
+}
+
+// In the common case there are only one or two alternatives. For longer
+// guards, probe the sorted codes and compare the candidate in the pure rule.
+private bool Permits(Host.Require condition, Int code)
+{
+    let choices = condition._codes;
+    let inclusion = condition.kind == "in";
+    if (len(choices) <= 2)
+    {
+        return bool(Host._encoding.Permit(inclusion, code, choices[0], choices[-1]));
+    }
+    var low = 0;
+    var high = len(choices);
+    while (low < high)
+    {
+        let middle = (low + high) / 2;
+        if (choices[middle] < code) { low = middle + 1; }
+        else { high = middle; }
+    }
+    let candidate = if (low < len(choices)) choices[low] else 0;
+    return bool(Host._encoding.Permit(inclusion, code, candidate, candidate));
+}
+
+private bool MatchesGuard(Host.Row row, Host.Require condition, Int word)
+{
+    foreach (let slot in row.slots)
+    {
+        if (slot.name != condition.operand) { continue; }
+        var value = 0;
+        // Reverse the units to unpack disjoint fields with the same operation.
+        foreach (let field in slot._fields)
+        {
+            let (source, radix, destination) = field;
+            value = Host._encoding.Insert(value, word, destination, radix, source);
+        }
+        return Permits(condition, Host._encoding.ReadOperand(slot._span, slot.signed, value));
+    }
+    return false;
+}
+
+public bool Matches(Host.Row row, Int word)
+{
+    if (!Host._integer(word) || !Fixed(row, word)) { return false; }
+    foreach (let condition in row._guards)
+    {
+        if (!MatchesGuard(row, condition, word)) { return false; }
+    }
+    return true;
+}
+
+public Text OperandCount(Text name, Int wanted, Int given)
+{
+    return "{} takes {} operands, given {}".format(name, wanted, given);
+}
+
+// Never convert unbounded integers to decimal to report a diagnostic.
+public Host.AsmError Refusal(Host.Slot slot, Int value)
+{
+    let limits = Host._encoding.OperandLimits(slot._span, slot.align, slot.signed, abs(value));
+    let bits = value.bit_length();
+    let text = if (bits <= 128) str(value) else "({} bits)".format(bits);
+    let label = Host.KINDS.get(slot.kind, "");
+    let operand = (if (label == "") slot.name else label) + " " + text;
+    if (limits == 0)
+    {
+        return Host.AsmError("{} is not a multiple of {}".format(operand, slot.align));
+    }
+    let (magnitude, high) = divmod(limits - 1, 4_294_967_296);
+    return Host.AsmError("{} is outside [{}, {}]".format(operand, -magnitude, high));
+}
+
+private Unit CheckGuards(Host.Row row, Text mnemonic, Host.Slot slot, Int value)
+{
+    foreach (let condition in row._guards)
+    {
+        if (slot.name != condition.operand) { continue; }
+        if (!Permits(condition, Host._encoding.SignedValue(value < 0, abs(value))))
+        {
+            var List<Text> choices = list();
+            foreach (let choice in condition.values) { choices.append(str(choice)); }
+            let limit = if (condition.kind == "ne") "no" else "only";
+            let detail = "{} takes {} {} of {}: the model decodes it only `when {}`";
+            Host._fail(Host.AsmError(detail.format(mnemonic, limit, slot.name,
+                                                   ", ".join(choices), condition.guard)));
+        }
+    }
+}
+
+public Int Signed(Int plan)
+{
+    let magnitude = (plan - 16) / 2;
+    return if (plan % 2 == 1) -magnitude else magnitude;
+}
+
+public Int Displacement(Int target, Int pc)
+{
+    return Signed(Host._encoding.Displacement(target < 0, abs(target), pc < 0, abs(pc)));
+}
+
+public Int InsertOperand(Int word, Host.Slot slot, Int operand)
+{
+    let span = slot._span;
+    let value = Host._encoding.Fit(span, slot.align, slot.signed, operand < 0, abs(operand));
+    if (value == span) { Host._fail(Refusal(slot, operand)); }
+    var encoded = word;
+    foreach (let field in slot._fields)
+    {
+        let (source, radix, destination) = field;
+        encoded = Host._encoding.Insert(encoded, value, source, radix, destination);
+    }
+    return encoded;
+}
+
+// A guard on a target applies to its displacement, before masking.
+// Keep the insertion dispatch on the supplied dialect so evaluator and
+// native implementations exercise the same validation and guard order.
+public Int Encode(Host.Dialect isa, Text mnemonic, Host._Operands operands, Int pc)
+{
+    let row = isa.table.get(mnemonic);
+    if (row == None) { Host._fail(Host.AsmError("no instruction " + mnemonic)); }
+    if (len(operands) != len(row.slots))
+    {
+        Host._fail(Host.AsmError(OperandCount(mnemonic, len(row.slots), len(operands))));
+    }
+    if (!Host._integer(pc)) { Host._fail(Host.AsmError("instruction address must be an integer")); }
+    var word = row.word;
+    foreach (let pair in zip(row.slots, operands, strict: true))
+    {
+        let (slot, given) = pair;
+        if (!Host._integer(given))
+        {
+            let detail = "{} operand {} must be an integer".format(mnemonic, slot.name);
+            Host._fail(Host.AsmError(detail));
+        }
+        let operand = if (slot.kind == "sym") Displacement(given, pc) else given;
+        if (len(row._guards) != 0) { CheckGuards(row, mnemonic, slot, operand); }
+        word = isa._insert_operand(word, slot, operand);
+    }
+    if (word < 0 || word >= 4_294_967_296) { Host._overflow(mnemonic, word); }
+    return word;
+}

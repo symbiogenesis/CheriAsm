@@ -1,36 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted for CheriAsm from HoldFast and FreeHold.
-"""Load an explicit generated table and supply the authored fence instruction."""
+"""Python records, host services and cached bindings for the HoldFast dialect."""
 
-from bisect import bisect_left
+import operator
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Final
+from typing import Final, Never
 
-from . import _encoding, _json
+from . import _dialect, _encoding, _json
+from ._json import Value
 
-VERSION: Final = _encoding.TableVersion()
+type _Entry = Callable[[int], int]
+type _Piece = tuple[int, int, int, int]
+type _Field = tuple[int, int, int]
+type _Items[T] = tuple[T, ...]
+type _Operands = Sequence[int]
 
-
-def _bank(entry: Callable[[int], int]) -> dict[str, int]:
-    """Index the HoldFast register records once, preserving alias order."""
-    table: dict[str, int] = {}
-    while record := entry(len(table)):
-        spelling, number = divmod(record, 4096)
-        name = spelling.to_bytes((spelling.bit_length() + 7) // 8, "big").decode("ascii")
-        if not name or name in table:
-            raise ValueError(f"invalid register entry {name!r}")
-        table[name] = number
-    return table
-
-
-REGISTERS: Final = _bank(_encoding.IntegerRegister)
-VREGISTERS: Final = _bank(_encoding.VectorRegister)
-CSRS: Final = _bank(_encoding.ControlRegister)
-SCRS: Final = _bank(_encoding.SpecialRegister)
-ABI_NAMES: Final = tuple(_bank(_encoding.AbiRegister))
+_contains = operator.contains
 
 
 class AsmError(Exception):
@@ -46,14 +34,20 @@ class AsmError(Exception):
         super().__init__(f"{location}: {detail}" if location is not None else detail)
 
 
-def _operand_count(name: str, wanted: int, given: int) -> str:
-    return f"{name} takes {wanted} operands, given {given}"
+def _invalid(detail: str) -> Never:
+    raise ValueError(detail)
 
 
-# ---------------------------------------------------------------------------
-# Encoding table structures
+def _fail(error: AsmError) -> Never:
+    raise error
 
-type _Piece = tuple[int, int, int, int]
+
+def _overflow(mnemonic: str, word: int) -> Never:
+    raise AssertionError(f"{mnemonic} encoded outside 32 bits: {word:#x}")
+
+
+def _integer(value: object) -> bool:
+    return type(value) is int
 
 
 @dataclass(frozen=True)
@@ -74,13 +68,8 @@ class Slot:
         return _slot_start(self.width, self.align, True, False)[0]
 
     @cached_property
-    def _fields(self) -> tuple[tuple[int, int, int], ...]:
-        """Compute the source unit, radix and destination unit once per used slot."""
-        unit = _encoding.PowerOfTwo
-        return tuple(
-            (unit(bottom), _encoding.SliceRadix(top, bottom), unit(low))
-            for _, low, top, bottom in self.pieces
-        )
+    def _fields(self) -> tuple[_Field, ...]:
+        return _dialect.Fields(self)
 
 
 @dataclass(frozen=True)
@@ -94,17 +83,7 @@ class Require:
 
     @cached_property
     def _codes(self) -> tuple[int, ...]:
-        """Keep both common guard alternatives in one call, index larger sets once."""
-        return tuple(sorted(_encoding.SignedValue(v < 0, abs(v)) for v in self.values))
-
-    def _permits(self, code: int) -> bool:
-        choices = self._codes
-        if len(choices) <= 2:
-            first, second = choices[0], choices[-1]
-        else:
-            index = bisect_left(choices, code)
-            first = second = choices[index] if index < len(choices) else 0
-        return bool(_encoding.Permit(self.kind == "in", code, first, second))
+        return _dialect.Codes(self)
 
 
 @dataclass(frozen=True)
@@ -120,237 +99,40 @@ class Row:
     slots: tuple[Slot, ...]
     requires: tuple[Require, ...]
 
-
-# Human-readable labels for operand kinds in diagnostic messages.
-KINDS: Final[dict[str, str]] = {
-    "reg": "register",
-    "vreg": "vector register",
-    "vm": "vector mask",
-    "csr": "CSR address",
-    "scr": "special capability register",
-    "imm": "",
-    "sym": "displacement",
-    "mem": "",
-    "mem0": "",
-    "index": "",
-    "v0": "",
-}
+    @property
+    def _guards(self) -> tuple[Require, ...]:
+        # HoldFast reserves `requires` for preconditions.
+        return self.requires
 
 
-def _fence() -> Row:
-    """Authored fence row fills operand slots absent from the model's assembly clause."""
-    mask, word = divmod(_encoding.FenceFixed(), 1 << 32)
-    width = _encoding.FenceWidth()
+_bank = _dialect.Bank
+_slot_kinds = _dialect.SlotKinds
+_fence = _dialect.Fence
+_validate = _dialect.Validate
+_operand_count = _dialect.OperandCount
+_refusal = _dialect.Refusal
+_signed = _dialect.Signed
+_displacement = _dialect.Displacement
 
-    def field_slot(name: str, predecessor: bool) -> Slot:
-        low = _encoding.FenceLow(predecessor)
-        return Slot("imm", name, width, False, 1, ((low + width - 1, low, width - 1, 0),))
-
-    return Row(
-        ctor="FENCE",
-        site="model/model/extensions/I/base_insts.sail",
-        word=word,
-        mask=mask,
-        guard="",
-        signature=("imm", "imm"),
-        slots=(field_slot("pred", True), field_slot("succ", False)),
-        requires=(),
-    )
-
-
-# The HoldFast signature planner consumes one-based kind numbers.
+VERSION: Final = _encoding.TableVersion()
+REGISTERS: Final = _bank(_encoding.IntegerRegister)
+VREGISTERS: Final = _bank(_encoding.VectorRegister)
+CSRS: Final = _bank(_encoding.ControlRegister)
+SCRS: Final = _bank(_encoding.SpecialRegister)
+ABI_NAMES: Final = tuple(_bank(_encoding.AbiRegister))
+KINDS: Final = _dialect.Kinds()
 _TAGS: Final = frozendict((kind, index) for index, kind in enumerate(KINDS, start=1))
-
-
-def _slot_kinds(tag: int) -> tuple[str, ...]:
-    names = tuple(KINDS)
-    plan = _encoding.SlotKinds(tag)
-    kinds = []
-    while plan:
-        plan, field = divmod(plan, 16)
-        if not 1 <= field <= len(names):
-            raise ValueError("invalid HoldFast slot kind")
-        kinds.append(names[field - 1])
-    return tuple(kinds)
-
-
 _SHAPES: Final = frozendict((spec, _slot_kinds(tag)) for spec, tag in _TAGS.items())
 
-
-# Reuse common shapes across rows. Failed checks raise before either
-# cache can retain malformed field coordinates.
-@lru_cache(maxsize=512)
-def _slot_start(width: int, align: int, named: bool, duplicate: bool) -> tuple[int, int]:
-    alignment = max(align, 0)
-    span = _encoding.FieldSpan(max(width, 0), alignment)
-    start = _encoding.StartSlot(named, duplicate, span, alignment)
-    if start < 2:
-        reason = "invalid operand width or alignment" if start else "ambiguous operand name"
-        raise ValueError(reason)
-    return span, start - 2
-
-
-@lru_cache(maxsize=2048)
-def _reserve(used: int, source: int, width: int, piece: _Piece) -> tuple[int, int]:
-    state = _encoding.ReserveSlice(used, source, width, *piece) if min(piece) >= 0 else 0
-    if state < 2:
-        raise ValueError("overlapping bit slices" if state else "invalid bit slice")
-    return divmod(state - 2, 1 << 32)
-
-
-def _fixed(row: Row, word: int) -> bool:
-    """Supply the host bitwise primitive for row validation and reverse matching."""
-    if word < 0 or row.mask < 0 or row.word < 0:
-        return False
-    return _encoding.MatchFixed(word, row.mask, word & row.mask, row.word)
-
-
-def _validate(row: Row) -> None:
-    """Reject gaps, overlapping fields and constraints the encoder cannot enforce."""
-    if not _fixed(row, row.word):
-        raise ValueError("invalid fixed bits")
-    # Unknown source kinds can never match a slot, even in a slotless row.
-    expected = [*_SHAPES.get(spec, (None,)) for spec in row.signature]
-    if expected != [s.kind for s in row.slots]:
-        raise ValueError("operand signature disagrees with encoding slots")
-    used = row.mask
-    names: set[str] = set()
-    for slot in row.slots:
-        span, source = _slot_start(slot.width, slot.align, bool(slot.name), slot.name in names)
-        names.add(slot.name)
-        for piece in slot.pieces:
-            used, source = _reserve(used, source, slot.width, piece)
-        if source != span - 1:
-            raise ValueError("incomplete operand")
-    if used != 0xFFFF_FFFF:
-        raise ValueError("incomplete instruction")
-    for guard in row.requires:
-        if not _encoding.ValidGuard(
-            guard.kind == "in", guard.kind == "ne", guard.operand in names, len(guard.values)
-        ):
-            raise ValueError("invalid operand constraint")
-
-
-def _object(value: _json.Value) -> dict[str, _json.Value]:
-    if not isinstance(value, dict):
-        raise ValueError("expected a JSON object")
-    return value
-
-
-def _array(value: _json.Value) -> list[_json.Value]:
-    if not isinstance(value, list):
-        raise ValueError("expected a JSON array")
-    return value
-
-
-def _scalar[T](value: object, expected: type[T]) -> T:
-    # JSON true and false must never stand in for integers.
-    if not isinstance(value, expected) or (expected is int and isinstance(value, bool)):
-        raise ValueError(f"expected {expected.__name__}, got {type(value).__name__}")
-    return value
-
-
-def _piece(value: _json.Value) -> _Piece:
-    hi, lo, top, bottom = (_scalar(index, int) for index in _array(value))
-    return hi, lo, top, bottom
-
-
-def _slot(value: _json.Value) -> Slot:
-    item = _object(value)
-    return Slot(
-        kind=_scalar(item["kind"], str),
-        name=_scalar(item["name"], str),
-        width=_scalar(item["width"], int),
-        signed=_scalar(item["signed"], bool),
-        align=_scalar(item["align"], int),
-        pieces=tuple(_piece(piece) for piece in _array(item["pieces"])),
-    )
-
-
-def _require(value: _json.Value, guard: str) -> Require:
-    kind, operand, values = _array(value)
-    return Require(
-        _scalar(kind, str),
-        _scalar(operand, str),
-        tuple(_scalar(v, int) for v in _array(values)),
-        guard,
-    )
-
-
-def _row(value: _json.Value) -> Row:
-    record = _object(value)
-    guard = _scalar(record["guard"], str)
-    row = Row(
-        ctor=_scalar(record["ctor"], str),
-        site=_scalar(record["site"], str),
-        word=_scalar(record["word"], int),
-        mask=_scalar(record["mask"], int),
-        guard=guard,
-        signature=tuple(_scalar(kind, str) for kind in _array(record["signature"])),
-        slots=tuple(_slot(slot) for slot in _array(record["slots"])),
-        requires=tuple(_require(req, guard) for req in _array(record["requires"])),
-    )
-    _validate(row)
-    return row
+# Only immutable results are cached. Failed field checks leave no entry.
+_slot_start = lru_cache(maxsize=512)(_dialect.SlotStart)
+_reserve = lru_cache(maxsize=2048)(_dialect.Reserve)
+_load_plan = lru_cache(maxsize=512)(_encoding.Load)
 
 
 def matches_encoding(row: Row, word: int) -> bool:
     """Match fixed bits and the table's encoded operand restrictions for a 32-bit word."""
-    if type(word) is not int or not _fixed(row, word):
-        return False
-    for requirement in row.requires:
-        slot = next(slot for slot in row.slots if slot.name == requirement.operand)
-        value = 0
-        # Reverse the units to unpack disjoint source fields with the same operation.
-        for source, radix, destination in slot._fields:
-            value = _encoding.Insert(value, word, destination, radix, source)
-        code = _encoding.ReadOperand(slot._span, slot.signed, value)
-        if not requirement._permits(code):
-            return False
-    return True
-
-
-def _operand_text(slot: Slot, value: int) -> str:
-    """Keep diagnostics below Python's integer-to-decimal conversion limit."""
-    bits = value.bit_length()
-    text = str(value) if bits <= 128 else f"({bits} bits)"
-    return f"{KINDS.get(slot.kind) or slot.name} {text}"
-
-
-def _refusal(slot: Slot, value: int) -> AsmError:
-    """Explain a rejected operand without converting unbounded integers to decimal."""
-    limits = _encoding.OperandLimits(slot._span, slot.align, slot.signed, abs(value))
-    if not limits:
-        return AsmError(f"{_operand_text(slot, value)} is not a multiple of {slot.align}")
-    magnitude, high = divmod(limits - 1, 1 << 32)
-    low = -magnitude
-    return AsmError(f"{_operand_text(slot, value)} is outside [{low}, {high}]")
-
-
-def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
-    """Check constraints on the signed or unsigned operand before masking."""
-    for want in row.requires:
-        if slot.name != want.operand or want._permits(_encoding.SignedValue(value < 0, abs(value))):
-            continue
-        spelled = ", ".join(str(v) for v in want.values)
-        limit = "no" if want.kind == "ne" else "only"
-        raise AsmError(
-            f"{mnemonic} takes {limit} {slot.name} of {spelled}: the "
-            f"model decodes it only `when {want.guard}`"
-        )
-
-
-def _signed(plan: int) -> int:
-    magnitude = (plan - 16) >> 1
-    return -magnitude if plan & 1 else magnitude
-
-
-def _displacement(target: int, pc: int) -> int:
-    return _signed(_encoding.Displacement(target < 0, abs(target), pc < 0, abs(pc)))
-
-
-# Layout can revisit the same immediate many times. Cache only immutable plans.
-_load_plan = lru_cache(maxsize=512)(_encoding.Load)
+    return _dialect.Matches(row, word)
 
 
 type Scanner = Callable[[str, bool], Iterator[str]]
@@ -377,62 +159,44 @@ class Dialect:
         return _encoding.Address(delta < 0, abs(delta), strict)
 
     def _insert_operand(self, word: int, slot: Slot, operand: int) -> int:
-        """Place a resolved operand into the disjoint slices of a validated row."""
-        span = slot._span
-        value = _encoding.Fit(span, slot.align, slot.signed, operand < 0, abs(operand))
-        if value == span:
-            raise _refusal(slot, operand)
-        for source, radix, destination in slot._fields:
-            word = _encoding.Insert(word, value, source, radix, destination)
-        return word
+        return _dialect.InsertOperand(word, slot, operand)
 
     def encode(self, mnemonic: str, operands: Sequence[int], pc: int) -> int:
         """Encode `mnemonic` with resolved `operands` at `pc` into a 32-bit instruction word."""
-        if mnemonic not in self.table:
-            raise AsmError(f"no instruction {mnemonic}")
-        row = self.table[mnemonic]
-        if len(operands) != len(row.slots):
-            raise AsmError(_operand_count(mnemonic, len(row.slots), len(operands)))
-        if type(pc) is not int:
-            raise AsmError("instruction address must be an integer")
-        word = row.word
-        for slot, given in zip(row.slots, operands, strict=True):
-            if type(given) is not int:
-                raise AsmError(f"{mnemonic} operand {slot.name} must be an integer")
-            # A guard on a target applies to the encoded displacement.
-            operand = _displacement(given, pc) if slot.kind == "sym" else given
-            if row.requires:
-                _required(row, mnemonic, slot, operand)
-            word = self._insert_operand(word, slot, operand)
-        if not 0 <= word < (1 << 32):
-            raise AssertionError(f"{mnemonic} encoded outside 32 bits: {word:#x}")
-        return word
+        return _dialect.Encode(self, mnemonic, operands, pc)
+
+
+def _object(value: Value) -> dict[str, Value]:
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def _array(value: Value) -> list[Value]:
+    if not isinstance(value, list):
+        raise ValueError("expected a JSON array")
+    return value
+
+
+def _scalar[T](value: object, expected: type[T]) -> T:
+    # JSON true and false must never stand in for integers.
+    if not isinstance(value, expected) or (expected is int and isinstance(value, bool)):
+        raise ValueError(f"expected {expected.__name__}, got {type(value).__name__}")
+    return value
+
+
+def _row(path: Path, name: str, value: Value) -> Row:
+    try:
+        return _dialect.DecodeRow(value)
+    except (KeyError, ValueError) as error:
+        raise ValueError(f"{path}: invalid instruction {name}: {error}") from error
 
 
 def load(path: Path) -> Dialect:
     """Load one versioned instruction set independently of other assemblers."""
     decoded = _json.load(path)
     try:
-        raw = _object(decoded)
-        header, rows = _object(raw["header"]), _object(raw["rows"])
-        version = _scalar(header["version"], int)
-        admitted = _scalar(header["admitted"], int)
+        version, admitted, rows = _dialect.Header(decoded)
     except (ValueError, KeyError) as error:
         raise ValueError(f"{path} has an invalid dialect header") from error
-    error = _encoding.TableHeader(max(version, 0), max(admitted, 0), len(rows), "fence" in rows)
-    if error:
-        reasons = (
-            f"{path} requires dialect table version {VERSION}",
-            f"{path} has an inconsistent instruction count",
-            "generated fence duplicates the authored encoding",
-        )
-        raise ValueError(reasons[error - 1])
-
-    table: dict[str, Row] = {}
-    for name, record in rows.items():
-        try:
-            table[name] = _row(record)
-        except (KeyError, ValueError) as error:
-            raise ValueError(f"{path}: invalid instruction {name}: {error}") from error
-    table["fence"] = _fence()
-    return Dialect(table)
+    return _dialect.DecodeTable(path, version, admitted, rows)
