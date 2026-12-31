@@ -87,18 +87,22 @@ public Nat Extend(Nat high, Nat unit)
     }
 }
 
-public Nat Shift(Nat tail, Nat rounded, Nat count)
+// Both a shift and a lui may be followed by an add of the signed
+// low field. A zero addend needs no instruction.
+public Nat PushAddend(Nat tail, Nat opcode, Nat rounded)
 {
     if (rounded % 4_096 == 2_048)
     {
-        return Push(tail, 4, count + 524_288);
+        return tail;
     }
     else
     {
-        let add = Push(tail, 5, Low(rounded));
-        return Push(add, 4, count + 524_288);
+        return Push(tail, opcode, Low(rounded));
     }
 }
+
+public Nat Shift(Nat tail, Nat rounded, Nat count) =>
+    Push(PushAddend(tail, 5, rounded), 4, count + 524_288);
 
 // Keep the suffix above the remaining 64-bit constant. Once the constant
 // fits signed 32 bits, further steps leave the entire plan unchanged.
@@ -135,13 +139,6 @@ public Nat Load(Nat bits)
     }
     else
     {
-        if (rounded % 4_096 == 2_048)
-        {
-            return Push(tail, 1, biased);
-        }
-        else
-        {
-            return Push(Push(tail, 3, Low(rounded)), 1, biased);
-        }
+        return Push(PushAddend(tail, 3, rounded), 1, biased);
     }
 }
