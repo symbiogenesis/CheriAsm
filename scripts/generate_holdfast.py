@@ -88,6 +88,8 @@ def render(root: Path, data: dict[str, bytes]) -> bytes:
             if not declaration.parameters and declaration.result == "Nat":
                 nullary.append(function)
         modules.append(host.emit(checked))
+        if name == "immediate.hf":
+            modules.append(_spellings(nullary, "Form", "FORMS"))
         if name == "pseudo.hf":
             modules.append(_spellings(nullary, "Expand", "TEMPLATES"))
             modules.append(_spellings(nullary, "Opcode", "OPCODES"))

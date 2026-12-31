@@ -806,13 +806,22 @@ def _check_immediates(call: Callable[..., int] | None = None) -> dict[str, int |
     if digest != PLAN_DIGEST:
         raise ValueError("li instruction sequences changed")
 
+    if call is not None:
+        for tag in range(1, 8):
+            if call("ImmediateForm", tag) != _encoding.ImmediateForm(tag):
+                raise ValueError(f"immediate form evaluator mismatch for {tag}")
     lower, stop = -(1 << 31) - 2048, (1 << 31) - 2048
     deltas = (lower - 1, lower, -2049, -2048, -1, 0, 2047, 2048, stop - 1, stop)
     for delta in deltas:
         args = delta < 0, abs(delta)
-        plan = _encoding.Address(*args)
-        if call is not None and plan != call("Address", *args):
+        plan = _encoding.Address(*args, True)
+        provisional = _encoding.Address(*args, False)
+        if call is not None and (
+            plan != call("Address", *args, True) or provisional != call("Address", *args, False)
+        ):
             raise ValueError(f"la evaluator mismatch for {delta}")
+        if provisional != (plan or _encoding.Address(False, 0, True)):
+            raise ValueError(f"unexpected provisional la plan for {delta}")
         if bool(plan) != (lower <= delta < stop):
             raise ValueError(f"unexpected la decision for {delta}")
         if plan:

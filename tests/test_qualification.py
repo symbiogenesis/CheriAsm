@@ -235,7 +235,7 @@ class QualificationTests(ExampleDialectTestCase):
         program = "li x7, 0x74268ffdefff\nla c8, . + 2048"
         planner = Mock(
             side_effect=lambda name, *_: (
-                _encoding.Load(0) if name == "Load" else _encoding.Address(False, 0)
+                _encoding.Load(0) if name == "Load" else _encoding.Address(False, 0, True)
             )
         )
         packer = Mock(side_effect=lambda name, *args: getattr(_encoding, name)(*args))

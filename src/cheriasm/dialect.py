@@ -356,8 +356,8 @@ class Dialect:
     def _load_plan(self, bits: int) -> int:
         return _load_plan(bits)
 
-    def _address_plan(self, delta: int) -> int:
-        return _encoding.Address(delta < 0, abs(delta))
+    def _address_plan(self, delta: int, strict: bool) -> int:
+        return _encoding.Address(delta < 0, abs(delta), strict)
 
     def _insert_operand(self, word: int, slot: Slot, operand: int) -> int:
         """Place a resolved operand into the disjoint slices of a validated row."""

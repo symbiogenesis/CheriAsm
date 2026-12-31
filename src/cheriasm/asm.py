@@ -792,27 +792,28 @@ type PseudoInstructionExpander = Callable[[Assembler, AssemblyItem, int], list[I
 
 
 # Decode the fixed-size instruction records from the HoldFast planner.
-_FORMS: Final = ("", "lui", "addiw", "addiw", "slli", "addi", "auipcc", "cincoffsetimm")
+_FORMS: Final = frozendict((code, name) for name, code in _encoding.FORMS.items())
+_IMMEDIATE_FORMS: Final = tuple(divmod(_encoding.ImmediateForm(tag), 4) for tag in range(8))
 
 
 def _instructions(rd: int, plan: int) -> Iterator[Instr]:
     if not 0 < plan < 1 << (8 * 23):
         raise ValueError("invalid HoldFast instruction plan")
+    registers = ((rd,), (rd, 0), (rd, rd))
     while plan:
         plan, record = divmod(plan, 1 << 23)
         biased, tag = divmod(record, 8)
         immediate = biased - (1 << 19)
         if not tag:
             raise ValueError("invalid HoldFast instruction tag")
-        if tag in (1, 6):
-            yield _FORMS[tag], [rd, immediate]
-        else:
-            yield _FORMS[tag], [rd, 0 if tag == 2 else rd, immediate]
+        opcode, mode = _IMMEDIATE_FORMS[tag]
+        yield _FORMS[opcode], [*registers[mode], immediate]
 
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
-    out.extend(_instructions(rd, dialect._load_plan(value & MASK64)))
+    bits = _encoding.DataBits(8, value < 0, abs(value))
+    out.extend(_instructions(rd, dialect._load_plan(bits)))
 
 
 def _load_operands(asm: Assembler, item: AssemblyItem, pc: int, error: str) -> tuple[int, int]:
@@ -823,19 +824,17 @@ def _load_operands(asm: Assembler, item: AssemblyItem, pc: int, error: str) -> t
 
 def _expand_li(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     rd, value = _load_operands(asm, item, pc, "li takes a register and a value")
-    return list(_instructions(rd, asm.isa._load_plan(value & MASK64)))
+    bits = _encoding.DataBits(8, value < 0, abs(value))
+    return list(_instructions(rd, asm.isa._load_plan(bits)))
 
 
 def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     """Expand `la cd, symbol` into PC-relative `auipcc` + `cincoffsetimm`."""
     cd, target = _load_operands(asm, item, pc, "la takes a register and a symbol")
     delta = dialect._displacement(target, pc)
-    plan = asm.isa._address_plan(delta)
+    plan = asm.isa._address_plan(delta, asm.strict)
     if not plan:
-        if asm.strict:
-            raise asm._error(item.line, "la target outside PC-relative range")
-        # A forward target can still be zero. Only the size matters during layout.
-        plan = asm.isa._address_plan(0)
+        raise asm._error(item.line, "la target outside PC-relative range")
     return list(_instructions(cd, plan))
 
 
