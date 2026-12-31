@@ -18,13 +18,13 @@ from unittest.mock import patch
 from cheriasm import _encoding, asm, dialect, image
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
+from scripts.check_holdfast import PC
 
 # Updating a table requires reviewing its changed rows and guard conventions.
 TABLES = {
     "FreeHold": "1ee4e6d6bd072110987cfb65ad5f39b5a619a1f0c7866cf2aa84f54375387c04",
     "HoldFast": "21f4193822901bfa90a6e95e0946e7326ca107ed910dbdf2a811b77ed3824570",
 }
-PC = 0x8000_18E0
 
 # Frozen before migration with CheriAsm a7f56bf21582e847b714aa0778b107a7f7bd40a9.
 PLAN_DIGEST = "a359b551b00987bb8a6fde12ab302995e909710fc8a27997ad2e8eadbe316c8e"
@@ -817,15 +817,9 @@ def _sweep(
     reference: dialect.Dialect, pure: dialect.Dialect, native: dialect.Dialect
 ) -> dict[str, int]:
     accepted = refused = 0
+    encoders = (reference, pure, native)
     for name, row in reference.table.items():
-        # The reviewed guards permit 1 except for the enumerated round count.
-        baseline = []
-        for slot in row.slots:
-            value = slot.align
-            for rule in row.requires:
-                if rule.operand == slot.name and rule.kind == "in":
-                    value = rule.values[0]
-            baseline.append(value + PC if slot.kind == "sym" else value)
+        baseline = hf._sample_operands(row, upper=False)
         for index, slot in enumerate(row.slots):
             cases = _boundaries(slot)
             for rule in row.requires:
@@ -839,12 +833,7 @@ def _sweep(
                 )
                 operands = baseline.copy()
                 operands[index] = value + PC if slot.kind == "sym" else value
-                words: list[int | str] = []
-                for isa in (reference, pure, native):
-                    try:
-                        words.append(isa.encode(name, operands, PC))
-                    except dialect.AsmError as error:
-                        words.append(error.detail)
+                words = hf._encode_cases(encoders, name, operands)
                 word = words[0]
                 if len(set(words)) != 1 or isinstance(word, int) != permitted:
                     raise ValueError(f"{name} {operands}: permitted={permitted}, got {words}")
@@ -865,10 +854,9 @@ class ELFMismatch(ValueError):
 def _check_elf(
     reference: dialect.Dialect, pure: dialect.Dialect, native: dialect.Dialect, text: str
 ) -> str:
-    elf = hf.assemble(reference, text)
-    for other in (pure, native):
-        if hf.assemble(other, text) != elf:
-            raise ELFMismatch("encoder produced a different ELF")
+    elf = hf._matching_elf((reference, pure, native), text)
+    if elf is None:
+        raise ELFMismatch("encoder produced a different ELF")
     loads = image.read_fixed_loads(elf)
     if loads.executable_image().word(loads.entry) is None:
         raise ValueError("expected an executable entry")
