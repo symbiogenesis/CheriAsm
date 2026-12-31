@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+module Encoding;
+
+// An accepted bit pattern is strictly below the refusal sentinel.
+// Zero has only the nonnegative spelling, even for a signed field.
+public bool fit_spec(Nat span, Nat alignment, bool isSigned, bool negative, Nat magnitude)
+{
+    let bits = Fit(span, alignment, isSigned, negative, magnitude);
+    if (alignment == 0 || magnitude % alignment != 0)
+    {
+        return bits == span;
+    }
+    else
+    {
+        if (negative)
+        {
+            if (isSigned && magnitude > 0 && magnitude <= span / 2)
+            {
+                return bits < span && bits + magnitude == span;
+            }
+            else { return bits == span; }
+        }
+        else
+        {
+            if ((isSigned && magnitude < span / 2) || (!isSigned && magnitude < span))
+            {
+                return bits < span && bits == magnitude;
+            }
+            else { return bits == span; }
+        }
+    }
+}
+
+public bool insert_spec(Nat word, Nat value, Nat src, Nat radix, Nat dst)
+{
+    let result = Insert(word, value, src, radix, dst);
+    if (src != 0 && radix != 0 && dst != 0 && (word / dst) % radix == 0)
+    {
+        return result == word + ((value / src) % radix) * dst;
+    }
+    else { return result == 4_294_967_296; }
+}
+
+// A vacant field takes the selected digits. All other digits survive.
+public bool insert_fields(Nat word, Nat value, Nat src, Nat radix, Nat dst)
+{
+    if (src != 0 && radix != 0 && dst != 0 && (word / dst) % radix == 0)
+    {
+        let result = Insert(word, value, src, radix, dst);
+        return result % dst == word % dst &&
+               (result / dst) % radix == (value / src) % radix &&
+               (result / dst) / radix == (word / dst) / radix;
+    }
+    else { return true; }
+}
+
+public bool insert_bound(Nat word, Nat value, Nat src, Nat radix, Nat dst, Nat blocks)
+{
+    let capacity = dst * radix * blocks;
+    if (src != 0 && radix != 0 && dst != 0 && (word / dst) % radix == 0 && word < capacity)
+    {
+        return Insert(word, value, src, radix, dst) < capacity;
+    }
+    else { return true; }
+}

@@ -376,6 +376,7 @@ def _check_guards() -> dict[str, int | str]:
 
 EXPRESSION_THEOREMS = (
     "precedence_spec",
+    "decode_spec",
     "signed_spec",
     "sum_spec",
     "prefix_spec",
@@ -832,12 +833,12 @@ def _controls(
     if candidate.call("Fit", 4096, 1, True, True, 2048) != 4096:
         raise ValueError("changed signed bound was not exercised")
     try:
-        hf._prove(gallina, inputs["EncodingProofs.v"])
+        hf._prove(gallina, changed, inputs["proofs/encoding.hf"], theorems=("fit_spec",))
     except RuntimeError as error:
         message = str(error)
         if (
             "compilation of EncodingProofs.v failed" not in message
-            or "Tactic failure" not in message
+            or "No applicable tactic" not in message
         ):
             raise
     else:
@@ -883,13 +884,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         },
         **{name: hf.HOLDFAST / name for name in (*generate.SOURCES, "bounded.hf")},
         **{
-            name: hf.PROOFS / name
-            for name in (
-                "EncodingProofs.v",
-                "ElfProofs.v",
-                "LayoutProofs.v",
-                "ExpressionProofs.v",
-            )
+            f"proofs/{name}": hf.PROOFS / name
+            for name in ("encoding.hf", "elf.hf", "layout.hf", "expression.hf")
         },
         **{
             name: hf.SCRIPTS / name
@@ -915,8 +911,18 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     policy, elf_translation = hf._evaluator(root, data["elf.hf"])
     writers = _compare_elf(policy, writer=True)
     readers = _compare_elf(policy, writer=False)
-    hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
-    hf._prove(gallina, data["EncodingProofs.v"])
+
+    def replay(module: str, translation: str, theorems: tuple[str, ...]) -> None:
+        name = f"{module.lower()}.hf"
+        proof_digests.update(
+            hf._prove(
+                translation, data[name], data[f"proofs/{name}"], module=module, theorems=theorems
+            )
+        )
+
+    proof_digests: dict[str, str] = {}
+    replay("Elf", elf_translation, ELF_THEOREMS)
+    replay("Encoding", gallina, hf.THEOREMS)
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
@@ -958,12 +964,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     expressions = _compare_assembly(
         operations, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary", "Unescape"}
     )
-    hf._prove(
-        expr_translation,
-        data["ExpressionProofs.v"],
-        module="Expression",
-        theorems=EXPRESSION_THEOREMS,
-    )
+    replay("Expression", expr_translation, EXPRESSION_THEOREMS)
 
     def placement(name: str, *args: int) -> int:
         return (expression if name in {"ExprStep", "ExprUnary"} else layout)(name, *args)
@@ -971,9 +972,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     positions = _compare_assembly(
         placement, _check_layout, {"Place", "PlaceAligned", "ExprStep", "ExprUnary"}
     )
-    hf._prove(
-        placement_translation, data["LayoutProofs.v"], module="Layout", theorems=LAYOUT_THEOREMS
-    )
+    replay("Layout", placement_translation, LAYOUT_THEOREMS)
     scanning = _compare_assembly(scanner, _check_scanner, {"ScanStep", "ScanEnd"})
     literals = _compare_assembly(scanner, _check_literals, {"Unescape"})
     if native._scanner is None or native._literal is None:
@@ -1014,7 +1013,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/8",
+        "schema": "cheriasm-packing/9",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
@@ -1045,6 +1044,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "expression_gallina": _digest(expr_translation.encode()),
             "scanner_gallina": _digest(scan_translation.encode()),
             "lexer_gallina": _digest(lexer_translation.encode()),
+            **proof_digests,
             **artifacts,
         },
         "pure_theorems": hf.THEOREMS,

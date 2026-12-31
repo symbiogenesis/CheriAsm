@@ -242,10 +242,15 @@ class QualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty"):
             qualification._sweep(dialect.Dialect({}), reference, changed)
 
+    def test_proofs_require_one_matching_module(self) -> None:
+        for text in (b"", b"module Elf;", b"module Encoding;\nmodule Encoding;"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "proof module"):
+                hf._prove("", b"", text)
+
     def test_negative_control_rejects_an_unrelated_failure_or_survival(self) -> None:
         inputs = {
             "encoding.hf": (hf.HOLDFAST / "encoding.hf").read_bytes(),
-            "EncodingProofs.v": (hf.PROOFS / "EncodingProofs.v").read_bytes(),
+            "proofs/encoding.hf": (hf.PROOFS / "encoding.hf").read_bytes(),
         }
         isa = dialect.Dialect({})
         mutated = Mock()

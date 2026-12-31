@@ -91,20 +91,41 @@ def _checked_revision(root: Path, pin: bytes) -> str:
 
 def _prove(
     gallina: str,
-    proofs: bytes,
+    source: bytes,
+    properties: bytes,
     *,
     module: str = "Encoding",
     theorems: tuple[str, ...] = THEOREMS,
-) -> None:
-    """Check the actual translation with fresh compilation and a closed assumption audit."""
+) -> dict[str, str]:
+    """Recheck the evaluator's definitions before replaying the universal properties."""
+    header = f"module {module};".encode()
+    if properties.count(header) != 1:
+        raise ValueError(f"missing or duplicate {module} proof module")
+    compiler = import_module("toolchain")
+    hosted = import_module("toolchain.hosted")
     ledger = import_module("toolchain.solver_ledger")
     rocq = import_module("toolchain.rocq_cache")
-    for text in (gallina, proofs.decode("utf-8")):
+    production = compiler.check_source(source)
+    checked = compiler.check_source(source + b"\n" + properties.replace(header, b""))
+    size = len(production.module.declarations)
+    if (
+        production.translation.gallina != gallina
+        or checked.module.declarations[:size] != production.module.declarations
+    ):
+        raise ValueError(f"{module} proof inputs disagree with the evaluator")
+    names = {item.name.text for item in checked.module.declarations[size:]}
+    if not names.issuperset(theorems):
+        raise ValueError(f"missing {module} proof predicate")
+    proofs = hosted.predicate_proofs(
+        checked, theorems, source_unit=f"{module}Source", proof_module=f"{module}Proof"
+    )
+    units = [(f"{module}Source.v", checked.translation.gallina), (f"{module}Proofs.v", proofs)]
+    for _, text in units:
         if ledger.ledger(text):
             raise ValueError("unexpected trusted obligations in encoder proofs")
     try:
         axioms, _, _ = rocq.verify_gallina_units(
-            [(f"{module}Source.v", gallina.encode("utf-8")), (f"{module}Proofs.v", proofs)],
+            [(name, text.encode()) for name, text in units],
             audit_imports=(f"{module}Proofs",),
             theorem_refs=[f"{module}Proof.{name}" for name in theorems],
             module_name=f"{module}Proof",
@@ -114,6 +135,7 @@ def _prove(
         raise ValueError(f"Rocq replay failed: {error.stderr or error.stdout or error}") from error
     if axioms:
         raise ValueError(f"unexpected encoder assumptions: {axioms}")
+    return {name: hashlib.sha256(text.encode()).hexdigest() for name, text in units}
 
 
 def _check_abi(values: tuple[int | bool, ...]) -> None:
@@ -328,9 +350,10 @@ def _compile_native(
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:
     """Use a trusted HoldFast checkout. Parse and elaborate once per encoder."""
-    candidate, gallina = _prepare_pure(isa, root, (HOLDFAST / "encoding.hf").read_bytes())
+    source = (HOLDFAST / "encoding.hf").read_bytes()
+    candidate, gallina = _prepare_pure(isa, root, source)
     if prove:
-        _prove(gallina, (PROOFS / "EncodingProofs.v").read_bytes())
+        _prove(gallina, source, (PROOFS / "encoding.hf").read_bytes())
     return candidate
 
 

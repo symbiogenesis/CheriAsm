@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+module Elf;
+
+public const Nat Unit64 = 18_446_744_073_709_551_616;
+
+public bool load_extent(Nat file, Nat physical, Nat stored, Nat memory, Nat length) =>
+    LoadExtent(file, physical, stored, memory, length) ==
+        (stored <= memory && file + stored <= length && physical + memory <= Unit64);
+
+// Any overlap must be unique, complete, file-backed and read-only.
+public bool carrier_spec(Nat address, Nat size, Nat physical, Nat memory,
+                         Nat stored, Nat flags, Nat file, bool loaded) =>
+    (Carrier(address, size, physical, memory, stored, flags, file, loaded) >= 3) ==
+        (memory > 0 && physical < address + size && address < physical + memory &&
+         !loaded && physical <= address && address + size <= physical + stored &&
+         flags % 8 == 4);
+
+public bool carrier_bounds(Nat address, Nat size, Nat physical, Nat memory,
+                           Nat stored, Nat flags, Nat file, bool loaded)
+{
+    let result = Carrier(address, size, physical, memory, stored, flags, file, loaded);
+    if (result >= 3)
+    {
+        let start = result - 3;
+        return start == file + Nat.SaturatingSub(address, physical) &&
+               file <= start && start + size <= file + stored;
+    }
+    else { return true; }
+}
+
+public bool word_fields(Nat low, Nat tail) =>
+    low >= Unit64 || (Word(low, tail) % Unit64 == low && Word(low, tail) / Unit64 == tail);
+
+// Check every word, including address and size copies, and the empty tail.
+public bool program_fields(Nat flags, Nat offset, Nat address, Nat size, Nat alignment)
+{
+    let first = 1 + 4_294_967_296 * flags;
+    if (first < Unit64 && offset < Unit64 && address < Unit64 && size < Unit64 && alignment < Unit64)
+    {
+        let header = ProgramRecord(flags, offset, address, size, alignment);
+        let second = header / Unit64;
+        let third = second / Unit64;
+        let fourth = third / Unit64;
+        let fifth = fourth / Unit64;
+        let sixth = fifth / Unit64;
+        let seventh = sixth / Unit64;
+        return header % Unit64 == first && second % Unit64 == offset &&
+               third % Unit64 == address && fourth % Unit64 == address &&
+               fifth % Unit64 == size && sixth % Unit64 == size &&
+               seventh % Unit64 == alignment && seventh / Unit64 == 0;
+    }
+    else { return true; }
+}

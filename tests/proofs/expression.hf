@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+module Expression;
+
+// A tighter incoming operator pushes. An equal precedence reduces.
+public bool precedence_spec(Nat top, Nat token)
+{
+    if (top >= 5 && top <= 14 && token >= 5 && token <= 14)
+    {
+        if (Priority(token) <= Priority(top)) { return Infix(top, token) == 4; }
+        else { return Infix(top, token) == token + 16; }
+    }
+    else { return true; }
+}
+
+// Exact signed arithmetic with natural numbers. A pair (positive, negative)
+// denotes their integer difference. Each code uses the canonical zero.
+public bool Encodes(Nat code, Nat positive, Nat negative)
+{
+    if (positive >= negative) { return code + 2 * negative == 16 + 2 * positive; }
+    else { return code + 2 * positive == 17 + 2 * negative; }
+}
+
+public Nat Part(bool select, Nat magnitude)
+{
+    if (select) { return magnitude; }
+    else { return 0; }
+}
+
+// The pair equation implies exact decoding, including canonical zero.
+public bool decode_spec(Nat code, Nat positive, Nat negative)
+{
+    if (Encodes(code, positive, negative))
+    {
+        let magnitude = Nat.SaturatingSub(code, 16) / 2;
+        let minus = code % 2 == 1;
+        return code >= 16 && (minus == (positive < negative)) &&
+               positive + Part(minus, magnitude) == negative + Part(!minus, magnitude);
+    }
+    else { return true; }
+}
+
+public bool signed_spec(bool negative, Nat magnitude)
+{
+    let code = SignedValue(negative, magnitude);
+    return code >= 16 &&
+           Nat.SaturatingSub(code, 16) / 2 == magnitude &&
+           ((code % 2 == 1) == (negative && magnitude != 0)) &&
+           Encodes(code, Part(!negative, magnitude), Part(negative, magnitude));
+}
+
+public bool sum_spec(bool a, Nat x, bool b, Nat y) =>
+    Encodes(Sum(a, x, b, y), Part(!a, x) + Part(!b, y), Part(a, x) + Part(b, y));
+
+public bool prefix_spec(bool negative, Nat magnitude)
+{
+    let p = Part(!negative, magnitude);
+    let n = Part(negative, magnitude);
+    return Encodes(ExprUnary(2, negative, magnitude), p, n) &&
+           Encodes(ExprUnary(3, negative, magnitude), n, p) &&
+           Encodes(ExprUnary(4, negative, magnitude), n, p + 1);
+}
+
+// The nonzero remainder has the divisor's sign. With opposite signs,
+// x + r = y * q for magnitudes. With like signs, x = y * q + r.
+// Strict bounds on r make each quotient and remainder unique.
+public bool division_spec(bool a, Nat x, bool b, Nat y, bool strict)
+{
+    if (y == 0) { return true; }
+    else
+    {
+        let quotient = Divide(true, a != b, x, b, y, strict);
+        let remainder = Divide(false, a != b, x, b, y, strict);
+        if (a != b)
+        {
+            if (x % y != 0)
+            {
+                let q = x / y + 1;
+                let r = Nat.SaturatingSub(y, x % y);
+                return Encodes(quotient, 0, q) && Encodes(remainder, Part(!b, r), Part(b, r)) &&
+                       x + r == y * q && r < y;
+            }
+            else
+            {
+                return Encodes(quotient, 0, x / y) && Encodes(remainder, 0, 0) &&
+                       x == y * (x / y);
+            }
+        }
+        else
+        {
+            let q = x / y;
+            let r = x % y;
+            return Encodes(quotient, q, 0) && Encodes(remainder, Part(!b, r), Part(b, r)) &&
+                   x == y * q + r && r < y;
+        }
+    }
+}
+
+public bool displacement_spec(bool a, Nat x, bool b, Nat y) =>
+    Encodes(Displacement(a, x, b, y), Part(!a, x) + Part(b, y), Part(a, x) + Part(!b, y));
+
+public bool read_spec(Nat span, bool isSigned, Nat pattern)
+{
+    let code = ReadOperand(span, isSigned, pattern);
+    if (pattern >= span) { return code == 0; }
+    else
+    {
+        if (isSigned && pattern >= span / 2) { return Encodes(code, pattern, span); }
+        else { return Encodes(code, pattern, 0); }
+    }
+}
+
+public bool permit_spec(bool inclusion, Nat code, Nat first, Nat second) =>
+    (Permit(inclusion, code, first, second) == 1) ==
+        (16 <= code && (inclusion == (code == first || code == second)));
