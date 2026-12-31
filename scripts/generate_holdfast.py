@@ -18,6 +18,7 @@ SOURCES = (
     "pseudo.hf",
     "layout.hf",
     "scanner.hf",
+    "lexer.hf",
     "expression.hf",
 )
 

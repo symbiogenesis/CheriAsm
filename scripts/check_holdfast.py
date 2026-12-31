@@ -186,6 +186,7 @@ def _compile_native(
             hosted.span_export("Pack", ("u64", "u64", "u64", "bool", "bool", "u64"), result="u64")
             + hosted.span_export("Scan", ("usize", "bool"))
             + hosted.span_export("DecodeLiteral", writable=True)
+            + hosted.span_export("Tokenize", writable=True, spans=2)
         ).encode()
         source.write_bytes(lowered + exports)
         command = [
@@ -222,6 +223,8 @@ def _compile_native(
     loaded.hf_Scan.restype = word
     loaded.hf_DecodeLiteral.argtypes = [ctypes.POINTER(ctypes.c_char), word]
     loaded.hf_DecodeLiteral.restype = word
+    loaded.hf_Tokenize.argtypes = [ctypes.POINTER(ctypes.c_char), word, word]
+    loaded.hf_Tokenize.restype = word
 
     refused = (1 << 64) - 1
     if (
@@ -275,7 +278,52 @@ def _compile_native(
         result = ctypes.string_at(scratch, count)
         return result if strict else result.decode("utf-8", "surrogatepass").encode()
 
-    return _NativeDialect(isa.table, pack, _scanner=scan, _literal=literal), artifacts
+    table = b"".join(asm._LEX_ROWS)
+    prefix = len(table)
+    if (
+        loaded.hf_Tokenize(None, 0, 0) != refused
+        or loaded.hf_Tokenize(ctypes.create_string_buffer(1), 0, 1) != refused
+    ):
+        raise ValueError("invalid HoldFast token table boundary")
+
+    # A bad character class, state or acceptance tag must never index
+    # outside the transition table or the host's token-name sequence.
+    for offset, value in ((prefix, 131), (ord("A") + 1, 17), (5 * 132, 8)):
+        probe = ctypes.create_string_buffer(table + b"A")
+        probe[offset] = value
+        if loaded.hf_Tokenize(probe, prefix, 1) != refused:
+            raise ValueError("invalid HoldFast token table entry was accepted")
+
+    marks = re.compile(rb"[\x01-\x07]\x00*+")
+
+    def lex(text: str) -> tuple[asm.Token, ...]:
+        length = len(text)
+        source = table + asm._lex_codes(text)
+        scratch = ctypes.create_string_buffer(source, len(source))
+        stop = loaded.hf_Tokenize(scratch, prefix, length)
+        if stop < length:
+            raise ValueError(f"cannot read {text[stop:]!r}")
+        if stop != length:
+            raise RuntimeError("invalid HoldFast lexing status")
+        tags = scratch.raw[prefix:]
+        tokens: list[asm.Token] = []
+        start = 0
+        while start < length:
+            if not (token := marks.prefixmatch(tags, start)):
+                raise RuntimeError("invalid HoldFast token kind")
+            if tags[start] != 7:
+                tokens.append((asm._TOKEN_NAMES[tags[start]], text[start : token.end()]))
+            start = token.end()
+        return tuple(tokens)
+
+    cached = lru_cache(maxsize=512)(lex)
+
+    def tokenize(text: str) -> tuple[asm.Token, ...]:
+        return cached(text) if len(text) <= 256 else lex(text)
+
+    return _NativeDialect(
+        isa.table, pack, _scanner=scan, _literal=literal, _lexer=tokenize
+    ), artifacts
 
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:

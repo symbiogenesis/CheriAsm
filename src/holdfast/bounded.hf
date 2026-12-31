@@ -237,3 +237,59 @@ public usize DecodeLiteral(ref Span<byte> data)
     }
     return data.Length;
 }
+
+// Each row holds the acceptance tag and 131 transitions. Mark the
+// longest accepted prefix at its first byte. A speculative read after
+// the last acceptance leaves the next token intact.
+private usize LexPrefix(in Span<byte> table, ref Span<byte> text, usize start)
+    ~> reads(table, text), writes(text)
+    requires table.CanRead && text.CanRead && text.CanWrite
+{
+    var usize state = 0usize;
+    var usize end = start;
+    foreach (let pos in start..text.Length)
+    {
+        if (!text.CanRead || pos >= text.Length) { return 0xFFFFFFFFFFFFFFFFusize; }
+        let code = text[pos];
+        if (code > 130u8) { return 0xFFFFFFFFFFFFFFFFusize; }
+        let at = state.SaturatingMul(132usize).SaturatingAdd(1usize).SaturatingAdd(usize.From(code));
+        if (at >= table.Length) { return 0xFFFFFFFFFFFFFFFFusize; }
+        state = usize.From(table[at]);
+        if (state == 0usize) { return end; }
+        let index = state.SaturatingMul(132usize);
+        if (index >= table.Length) { return 0xFFFFFFFFFFFFFFFFusize; }
+        let accepted = table[index];
+        if (accepted > 7u8) { return 0xFFFFFFFFFFFFFFFFusize; }
+        if (accepted != 0u8)
+        {
+            if (!text.CanWrite || start >= text.Length) { return 0xFFFFFFFFFFFFFFFFusize; }
+            text[start] = accepted;
+            end = pos.SaturatingAdd(1usize);
+        }
+    }
+    return end;
+}
+
+// Clear continuation bytes. On failure return the first position
+// without an accepted prefix. The caller discards all intermediate data.
+public usize Tokenize(in Span<byte> table, ref Span<byte> text)
+    ~> reads(table, text), writes(text), calls(LexPrefix)
+    requires table.CanRead && text.CanRead && text.CanWrite
+{
+    if (table.Length != 2244usize) { return 0xFFFFFFFFFFFFFFFFusize; }
+    var usize end = 0usize;
+    foreach (let at in 0usize..text.Length)
+    {
+        if (!text.CanRead || !text.CanWrite || at >= text.Length) { return 0xFFFFFFFFFFFFFFFFusize; }
+        if (at == end)
+        {
+            end = LexPrefix(in table, ref text, at);
+            if (end == at || end == 0xFFFFFFFFFFFFFFFFusize) { return end; }
+        }
+        else
+        {
+            text[at] = 0u8;
+        }
+    }
+    return text.Length;
+}

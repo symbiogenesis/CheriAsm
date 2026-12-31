@@ -85,6 +85,34 @@ class QualificationTests(unittest.TestCase):
         self.assertEqual(unit.items[0].payload, b"x,#\0y\0")
         self.assertEqual([args.args[1] for args in scan.call_args_list], [True, False])
 
+    def test_labels_and_operand_names_share_the_expression_alphabet(self) -> None:
+        for code in (*range(128), 0xA0, 0x3BB, 0x660, 0xD800):
+            c = chr(code)
+            starts = c.isascii() and (c.isalpha() or c in "_.$")
+            continues = starts or "0" <= c <= "9"
+            self.assertEqual(asm.LABEL_RE.fullmatch(c + ":") is not None, starts)
+            self.assertEqual(asm._MEMORY.fullmatch(f"({c})") is not None, continues)
+            self.assertEqual(asm._INDEX.fullmatch(f"x1[{c}]") is not None, continues)
+
+    def test_expression_lexer_preserves_spelling_and_diagnostics(self) -> None:
+        report = qualification._check_lexer()
+        self.assertGreater(int(report["accepted"]), 0)
+        self.assertGreater(int(report["refused"]), 0)
+        self.assertEqual(
+            asm._lex("0x+٠٢"), (("dec", "0"), ("name", "x"), ("op", "+"), ("dec", "٠٢"))
+        )
+        with self.assertRaisesRegex(ValueError, "lexer result changed"):
+            qualification._check_lexer(lambda _: ())
+
+    def test_selected_lexer_is_used_for_constant_dependencies_and_values(self) -> None:
+        lexer = Mock(side_effect=asm._lex)
+        unit = asm.Assembler(
+            ".equ x, y+1\n.equ y, 3\n.word x", isa=dialect.Dialect({}, _lexer=lexer)
+        )
+        self.assertEqual(unit.assemble()[0][0].data, b"\x04\0\0\0")
+        self.assertEqual([args.args[0] for args in lexer.call_args_list[:2]], ["y+1", "3"])
+        self.assertIn("x", [args.args[0] for args in lexer.call_args_list])
+
     def test_string_decoder_and_refusal(self) -> None:
         qualification._check_literals()
         with (

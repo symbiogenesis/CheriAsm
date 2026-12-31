@@ -100,6 +100,15 @@ including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
 preserve the diagnostic order for budgets, alignment and address limits.
 
+The [expression lexer](src/holdfast/lexer.hf) defines a transition table
+and accepting states for numbers, names, character literals, operators
+and whitespace. The host preserves each source character's position and
+classifies non-ASCII characters as decimal, whitespace or other.
+The bounded lexer marks the longest accepted prefix directly in a
+scratch buffer. Both paths preserve the original spelling and offending
+suffix. The generated binding skips long runs using self-loops from the
+same table. Labels and register operands use its ASCII name alphabet.
+
 The [expression machine](src/holdfast/expression.hf) chooses when to push
 or reduce an operator, close a group or report a syntax error. Prefix
 operators bind first. Binary operators of the same precedence associate
@@ -129,7 +138,7 @@ duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
 natural numbers, so the last byte of the 64-bit address space is usable.
 
-The host still parses tables and directives, lexes expressions, indexes
+The host still parses tables and directives, classifies Unicode, indexes
 guard alternatives, resolves symbols, iterates layout, sorts
 segments, compares the loaded bytes, decodes ELF fields and assembles
 the packed records and payloads into an image.
@@ -147,8 +156,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/4d509bb3060308fb479d4e116a33bc119401b431)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/4d509bb3060308fb479d4e116a33bc119401b431/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/a7cd49ece2734487e173a14385176514de86bf53)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/a7cd49ece2734487e173a14385176514de86bf53/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
@@ -257,8 +266,8 @@ range before conversion, so an oversized magnitude cannot wrap into a
 legal immediate. Each slot uses a cached vector of destination shifts,
 source shifts and widths. A single call fits the operand and inserts
 all of its slices, including scattered branch and jump fields. The
-scanner checks the start offset in a UTF-8 span and returns an absolute byte offset or a
-diagnostic for the current group. The string decoder compacts a
+scanner checks the start offset in a UTF-8 span and returns an absolute
+byte offset or a diagnostic for the current group. The string decoder compacts a
 writable span in place, returning its full input length on refusal.
 The adapter discards rejected scratch bytes. The comparison checks refusals, words
 and complete ELF bytes across all three paths.
@@ -347,6 +356,11 @@ permitted alignment, overlapping source or destination fields, gaps and
 invalid indices. Each distinct call is checked against the evaluator.
 The layout arithmetic proofs above cover only section placement.
 
+The lexer checks compare every transition and acceptance tag with the
+direct evaluator. They compare the complete token streams and invalid
+suffixes of both paths against the [previous lexer](https://github.com/symbiogenesis/CheriAsm/tree/2996a86ee3d07fa1f472005aa9a9b279db58392e).
+Both lexers feed the expression checks.
+
 The expression checks compare values and first errors with [the
 previous parser](https://github.com/symbiogenesis/CheriAsm/tree/8755a07a444cf47ff80516cb4fa3cf097083acf9).
 They exercise every binary pair, prefix chains, signed operands, malformed
@@ -392,7 +406,7 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/7` JSON with the input,
+A successful run writes `cheriasm-packing/8` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host

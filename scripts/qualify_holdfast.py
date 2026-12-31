@@ -218,13 +218,44 @@ def _expressions() -> Iterator[str]:
     )
 
 
-def _check_expressions() -> dict[str, int | str]:
+# Frozen before replacing the expression regex at 2996a86ee3d07fa1f472005aa9a9b279db58392e.
+LEXER_DIGEST = "24dd86ff25afb2f264f8ec1dd58aa63e51d0c3d20fbe3f31085d94fbd7e43cc4"
+
+
+def _lexer_inputs() -> Iterator[str]:
+    for length in range(4):
+        yield from map("".join, product("0x1bA_.$+'\\\n<>? \u0660\u3000", repeat=length))
+    for code in (*range(128), 0xA0, 0xB2, 0x3BB, 0x660, 0x2028, 0xD800, 0x1F331):
+        for pattern in ("{}", "0x{}", "0b{}", "A{}", "2{}", "'{}'", "'\\{}'"):
+            yield pattern.format(chr(code))
+    yield from _expressions()
+    yield from ("0x" + "F" * 16384, "X" * 4096 + " + 1", "1" * 256, "0xF" * 1024)
+
+
+def _check_lexer(lex: dialect.Lexer = asm._lex) -> dict[str, int | str]:
+    """Check token tags, exact spellings and the suffix named by every refusal."""
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    for text in _lexer_inputs():
+        try:
+            record = ("ok", lex(text))
+            accepted += 1
+        except ValueError as exc:
+            record = ("error", str(exc))
+            refused += 1
+        digest.update(json.dumps(record, separators=(",", ":")).encode() + b"\n")
+    if digest.hexdigest() != LEXER_DIGEST:
+        raise ValueError(f"lexer result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
+def _check_expressions(isa: dialect.Dialect | None = None) -> dict[str, int | str]:
     digest = hashlib.sha256()
     accepted = refused = 0
     item = asm.AssemblyItem("data", 7, ".data")
     for strict, limit in product((False, True), (None, 16)):
         unit = asm.Assembler(
-            "", isa=dialect.Dialect({}), externals={"known": -23}, section_limit=limit
+            "", isa=isa or dialect.Dialect({}), externals={"known": -23}, section_limit=limit
         )
         unit.strict = strict
         for text in _expressions():
@@ -949,6 +980,17 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         raise ValueError("native scanner or string decoder unavailable")
     native_literals = _check_literals(native)
     native_scanning = _check_scanner(native._scanner)
+    if native._lexer is None:
+        raise ValueError("native expression lexer unavailable")
+    lexer, lexer_translation = hf._evaluator(root, data["lexer.hf"])
+    for state, row in enumerate(asm._LEX_ROWS):
+        if lexer("LexAccept", state) != row[0] or any(
+            lexer("LexStep", state, c) != step for c, step in enumerate(row[1:])
+        ):
+            raise ValueError(f"lexer transition mismatch for state {state}")
+    lexing = _check_lexer()
+    native_lexing = _check_lexer(native._lexer)
+    native_expressions = _check_expressions(native)
     results = {}
     for name, table in tables.items():
         evaluated = replace(pure, table=table.table)
@@ -982,6 +1024,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "layout_theorems": LAYOUT_THEOREMS,
         "scanner": scanning,
         "native_scanner": native_scanning,
+        "lexer": lexing,
+        "native_lexer": native_lexing,
+        "native_expressions": native_expressions,
         "literals": literals,
         "native_literals": native_literals,
         "native_vectors": vectors,
@@ -999,6 +1044,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "layout_gallina": _digest(placement_translation.encode()),
             "expression_gallina": _digest(expr_translation.encode()),
             "scanner_gallina": _digest(scan_translation.encode()),
+            "lexer_gallina": _digest(lexer_translation.encode()),
             **artifacts,
         },
         "pure_theorems": hf.THEOREMS,

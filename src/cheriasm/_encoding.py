@@ -6,6 +6,7 @@
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
+# lexer.hf sha256 95850a949e6046932943c1eb005bd5b51eacfb0dd81491c26e8ea1efae22222e
 # expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
 # fmt: off
 
@@ -543,6 +544,132 @@ def Unescape(code: int) -> int:
                     return 0
                 else:
                     return code
+
+
+def Digit(code: int) -> bool:
+    return ((code >= 48) and (code <= 57))
+
+
+def NameHead(code: int) -> bool:
+    return ((((((code >= 65) and (code <= 90)) or ((code >= 97) and (code <= 122))) or (code == 95)) or (code == 46)) or (code == 36))
+
+
+def Whitespace(code: int) -> bool:
+    return ((((code >= 9) and (code <= 13)) or ((code >= 28) and (code <= 32))) or (code == 129))
+
+
+def Operator(code: int) -> bool:
+    return (((((((((((code == 45) or (code == 43)) or (code == 42)) or (code == 47)) or (code == 37)) or (code == 38)) or (code == 124)) or (code == 94)) or (code == 126)) or (code == 40)) or (code == 41))
+
+
+def LexStart(code: int) -> int:
+    if (code == 48):
+        return 8
+    else:
+        if (Digit(code) or (code == 128)):
+            return 3
+        else:
+            if NameHead(code):
+                return 5
+            else:
+                if Operator(code):
+                    return 6
+                else:
+                    if Whitespace(code):
+                        return 7
+                    else:
+                        if (code == 60):
+                            return 11
+                        else:
+                            if (code == 62):
+                                return 12
+                            else:
+                                if (code == 39):
+                                    return 13
+                                else:
+                                    return 0
+
+
+def LexNumber(state: int, code: int) -> int:
+    if ((state == 1) or (state == 9)):
+        if (((Digit(code) or (code == 95)) or ((code >= 65) and (code <= 70))) or ((code >= 97) and (code <= 102))):
+            return 1
+        else:
+            return 0
+    else:
+        if ((state == 2) or (state == 10)):
+            if (((code == 48) or (code == 49)) or (code == 95)):
+                return 2
+            else:
+                return 0
+        else:
+            if ((state == 8) and ((code == 120) or (code == 88))):
+                return 9
+            else:
+                if ((state == 8) and ((code == 98) or (code == 66))):
+                    return 10
+                else:
+                    if ((Digit(code) or (code == 128)) or (code == 95)):
+                        return 3
+                    else:
+                        return 0
+
+
+def LexQuote(state: int, code: int) -> int:
+    if (state == 13):
+        if (code == 39):
+            return 0
+        else:
+            if (code == 92):
+                return 14
+            else:
+                return 15
+    else:
+        if (state == 14):
+            if (code == 10):
+                return 0
+            else:
+                if (code == 39):
+                    return 16
+                else:
+                    return 15
+        else:
+            if (((state == 15) or (state == 16)) and (code == 39)):
+                return 4
+            else:
+                return 0
+
+
+def LexStep(state: int, code: int) -> int:
+    if (state == 0):
+        return LexStart(code)
+    else:
+        if ((state <= 3) or ((state >= 8) and (state <= 10))):
+            return LexNumber(state, code)
+        else:
+            if ((state == 5) and (NameHead(code) or Digit(code))):
+                return 5
+            else:
+                if ((state == 7) and Whitespace(code)):
+                    return 7
+                else:
+                    if (((state == 11) and (code == 60)) or ((state == 12) and (code == 62))):
+                        return 6
+                    else:
+                        return LexQuote(state, code)
+
+
+def LexAccept(state: int) -> int:
+    if (state <= 7):
+        return state
+    else:
+        if (state == 8):
+            return 3
+        else:
+            if (state == 16):
+                return 4
+            else:
+                return 0
 
 
 def Priority(token: int) -> int:
