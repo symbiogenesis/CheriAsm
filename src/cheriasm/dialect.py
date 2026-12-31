@@ -11,7 +11,7 @@ from typing import Final
 
 from . import _encoding, _json
 
-VERSION: Final = 1
+VERSION: Final = _encoding.TableVersion()
 
 
 def _bank(entry: Callable[[int], int]) -> dict[str, int]:
@@ -30,8 +30,7 @@ REGISTERS: Final = _bank(_encoding.IntegerRegister)
 VREGISTERS: Final = _bank(_encoding.VectorRegister)
 CSRS: Final = _bank(_encoding.ControlRegister)
 SCRS: Final = _bank(_encoding.SpecialRegister)
-# The fourth spelling in each five-entry block is the canonical ABI name.
-ABI_NAMES: Final = tuple(REGISTERS)[3:160:5]
+ABI_NAMES: Final = tuple(_bank(_encoding.AbiRegister))
 
 
 class AsmError(Exception):
@@ -71,10 +70,16 @@ class Slot:
     pieces: tuple[_Piece, ...]
 
     @cached_property
+    def _span(self) -> int:
+        return _encoding.FieldSpan(max(self.width, 0), max(self.align, 0))
+
+    @cached_property
     def _fields(self) -> tuple[tuple[int, int, int], ...]:
         """Compute the source unit, radix and destination unit once per used slot."""
+        unit = _encoding.PowerOfTwo
         return tuple(
-            (1 << bottom, 1 << (top - bottom + 1), 1 << low) for _, low, top, bottom in self.pieces
+            (unit(bottom), _encoding.SliceRadix(top, bottom), unit(low))
+            for _, low, top, bottom in self.pieces
         )
 
 
@@ -134,17 +139,21 @@ KINDS: Final[dict[str, str]] = {
 
 def _fence() -> Row:
     """Authored fence row fills operand slots absent from the model's assembly clause."""
+    mask, word = divmod(_encoding.FenceFixed(), 1 << 32)
+    width = _encoding.FenceWidth()
+
+    def field_slot(name: str, predecessor: bool) -> Slot:
+        low = _encoding.FenceLow(predecessor)
+        return Slot("imm", name, width, False, 1, ((low + width - 1, low, width - 1, 0),))
+
     return Row(
         ctor="FENCE",
         site="model/model/extensions/I/base_insts.sail",
-        word=0b0001111,
-        mask=0xF00FFFFF,
+        word=word,
+        mask=mask,
         guard="",
         signature=("imm", "imm"),
-        slots=(
-            Slot(kind="imm", name="pred", width=4, signed=False, align=1, pieces=((27, 24, 3, 0),)),
-            Slot(kind="imm", name="succ", width=4, signed=False, align=1, pieces=((23, 20, 3, 0),)),
-        ),
+        slots=(field_slot("pred", True), field_slot("succ", False)),
         requires=(),
     )
 
@@ -169,15 +178,7 @@ _SHAPES: Final = frozendict((spec, _slot_kinds(tag)) for spec, tag in _TAGS.item
 
 
 # The same field shapes recur across instruction rows. A failed
-# validation raises before the cache can retain malformed coordinates.
-@lru_cache(maxsize=512)
-def _field_span(width: int, alignment: int) -> int:
-    span = _encoding.FieldSpan(max(width, 0), max(alignment, 0))
-    if not span:
-        raise ValueError("invalid operand width or alignment")
-    return span
-
-
+# reservation raises before the cache can retain malformed coordinates.
 @lru_cache(maxsize=2048)
 def _reserve(used: int, source: int, width: int, piece: _Piece) -> tuple[int, int]:
     state = _encoding.ReserveSlice(used, source, width, *piece) if min(piece) >= 0 else 0
@@ -186,31 +187,43 @@ def _reserve(used: int, source: int, width: int, piece: _Piece) -> tuple[int, in
     return divmod(state - 2, 1 << 32)
 
 
+def _fixed(row: Row, word: int) -> bool:
+    """Supply the host bitwise primitive for row validation and reverse matching."""
+    if word < 0 or row.mask < 0 or row.word < 0:
+        return False
+    return _encoding.MatchFixed(word, row.mask, word & row.mask, row.word)
+
+
 def _validate(row: Row) -> None:
     """Reject gaps, overlapping fields and constraints the encoder cannot enforce."""
-    if not 0 <= row.mask < 1 << 32 or row.word & ~row.mask:
+    if not _fixed(row, row.word):
         raise ValueError("invalid fixed bits")
-    expected = [*_SHAPES.get(spec, ()) for spec in row.signature]
-    if any(spec not in _SHAPES for spec in row.signature) or expected != [
-        s.kind for s in row.slots
-    ]:
+    # Unknown source kinds can never match a slot, even in a slotless row.
+    expected = [*_SHAPES.get(spec, (None,)) for spec in row.signature]
+    if expected != [s.kind for s in row.slots]:
         raise ValueError("operand signature disagrees with encoding slots")
     used = row.mask
     names: set[str] = set()
     for slot in row.slots:
-        if not slot.name or slot.name in names:
-            raise ValueError("ambiguous operand name")
+        start = _encoding.StartSlot(
+            bool(slot.name), slot.name in names, slot._span, max(slot.align, 0)
+        )
+        if start < 2:
+            raise ValueError(
+                "invalid operand width or alignment" if start else "ambiguous operand name"
+            )
         names.add(slot.name)
-        span = _field_span(slot.width, slot.align)
-        source = slot.align - 1
+        source = start - 2
         for piece in slot.pieces:
             used, source = _reserve(used, source, slot.width, piece)
-        if source != span - 1:
+        if source != slot._span - 1:
             raise ValueError("incomplete operand")
     if used != 0xFFFF_FFFF:
         raise ValueError("incomplete instruction")
     for guard in row.requires:
-        if guard.kind not in ("in", "ne") or guard.operand not in names or not guard.values:
+        if not _encoding.ValidGuard(
+            guard.kind == "in", guard.kind == "ne", guard.operand in names, len(guard.values)
+        ):
             raise ValueError("invalid operand constraint")
 
 
@@ -279,7 +292,7 @@ def _row(value: _json.Value) -> Row:
 
 def matches_encoding(row: Row, word: int) -> bool:
     """Match fixed bits and the table's encoded operand restrictions for a 32-bit word."""
-    if type(word) is not int or not 0 <= word < (1 << 32) or word & row.mask != row.word:
+    if type(word) is not int or not _fixed(row, word):
         return False
     for requirement in row.requires:
         slot = next(slot for slot in row.slots if slot.name == requirement.operand)
@@ -287,7 +300,7 @@ def matches_encoding(row: Row, word: int) -> bool:
         # Reverse the units to unpack disjoint source fields with the same operation.
         for source, radix, destination in slot._fields:
             value = _encoding.Insert(value, word, destination, radix, source)
-        code = _encoding.ReadOperand(1 << slot.width, slot.signed, value)
+        code = _encoding.ReadOperand(slot._span, slot.signed, value)
         if not requirement._permits(code):
             return False
     return True
@@ -302,7 +315,7 @@ def _operand_text(slot: Slot, value: int) -> str:
 
 def _refusal(slot: Slot, value: int) -> AsmError:
     """Explain a rejected operand without converting unbounded integers to decimal."""
-    limits = _encoding.OperandLimits(1 << slot.width, slot.align, slot.signed, abs(value))
+    limits = _encoding.OperandLimits(slot._span, slot.align, slot.signed, abs(value))
     if not limits:
         return AsmError(f"{_operand_text(slot, value)} is not a multiple of {slot.align}")
     magnitude, high = divmod(limits - 1, 1 << 32)
@@ -361,7 +374,7 @@ class Dialect:
 
     def _insert_operand(self, word: int, slot: Slot, operand: int) -> int:
         """Place a resolved operand into the disjoint slices of a validated row."""
-        span = 1 << slot.width
+        span = slot._span
         value = _encoding.Fit(span, slot.align, slot.signed, operand < 0, abs(operand))
         if value == span:
             raise _refusal(slot, operand)
@@ -402,12 +415,14 @@ def load(path: Path) -> Dialect:
         admitted = _scalar(header["admitted"], int)
     except (ValueError, KeyError) as error:
         raise ValueError(f"{path} has an invalid dialect header") from error
-    if version != VERSION:
-        raise ValueError(f"{path} requires dialect table version {VERSION}")
-    if not rows or admitted != len(rows):
-        raise ValueError(f"{path} has an inconsistent instruction count")
-    if "fence" in rows:
-        raise ValueError("generated fence duplicates the authored encoding")
+    error = _encoding.TableHeader(max(version, 0), max(admitted, 0), len(rows), "fence" in rows)
+    if error:
+        reasons = (
+            f"{path} requires dialect table version {VERSION}",
+            f"{path} has an inconsistent instruction count",
+            "generated fence duplicates the authored encoding",
+        )
+        raise ValueError(reasons[error - 1])
 
     table: dict[str, Row] = {}
     for name, record in rows.items():

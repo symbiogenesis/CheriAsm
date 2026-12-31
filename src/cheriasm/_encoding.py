@@ -4,9 +4,9 @@
 # immediate.hf sha256 8297769f2f5f4d4961f091568096663b3eb4d15429787f4d3caea954e3af8e8f
 # elf.hf sha256 32c462306dd1b1921acb045bcab3f98000d44542e53fec41f6eade48d688af0c
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
-# registers.hf sha256 e1952cf6a82fd4aa1aadacd7e15ecbd5cfb57091d464b4cd6f89d4005cd4346e
+# registers.hf sha256 33415080620dac471240fdc16f2c7d08476568c2b2b8cc80c0b5a60f8aff44a9
 # operands.hf sha256 1fea4667971b5746b9a7e18f6cc3be1322e8fc65d14b46213503785bde4ebfd9
-# layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
+# layout.hf sha256 6ea910b3833305a4c8c07a0ea328bff336337696b59a85af4ed9f737917afe69
 # directives.hf sha256 facf3c9bf07b261c528ddee918846be579d35c808691c90491ded794be20e50c
 # scanner.hf sha256 f5e947a14a6ee519842b1c39328566f8505066ce9d8b45b8266451fa93b4c64e
 # lexer.hf sha256 9e0e3fbb3d1b933596b495ab9a19237bfc2268f7370795b7679b630c0afd5ecb
@@ -514,6 +514,13 @@ def AbiSpelling(number: int) -> int:
                         return Numbered(116, max(0, number - 25))
 
 
+def AbiRegister(index: int) -> int:
+    if (index < 32):
+        return RegisterEntry(AbiSpelling(index), index)
+    else:
+        return 0
+
+
 def IntegerRegister(index: int) -> int:
     if (index < 160):
         number = (index // 5)
@@ -521,10 +528,10 @@ def IntegerRegister(index: int) -> int:
         if (variant < 3):
             return RegisterEntry(Numbered(PickFour(variant, 120, 99, 99120, 0), number), number)
         else:
-            abi = AbiSpelling(number)
             if (variant == 3):
-                return RegisterEntry(abi, number)
+                return AbiRegister(number)
             else:
+                abi = AbiSpelling(number)
                 if (abi < 1000000):
                     return RegisterEntry((99000000 + abi), number)
                 else:
@@ -711,6 +718,48 @@ def Place(baseAddress: int, here: int, negative: bool, size: int, budget: int, h
         return Advance(baseAddress, here, size, budget, hostLimit)
 
 
+def TableVersion() -> int:
+    return 1
+
+
+def TableHeader(version: int, admitted: int, rows: int, hasFence: bool) -> int:
+    if (version != TableVersion()):
+        return 1
+    else:
+        if ((rows == 0) or (admitted != rows)):
+            return 2
+        else:
+            if hasFence:
+                return 3
+            else:
+                return 0
+
+
+def MatchFixed(candidate: int, mask: int, masked: int, fixed: int) -> bool:
+    return (((candidate < 4294967296) and (mask < 4294967296)) and (masked == fixed))
+
+
+def ValidGuard(inclusion: bool, exclusion: bool, bound: bool, alternatives: int) -> bool:
+    return (((inclusion or exclusion) and bound) and (alternatives > 0))
+
+
+def FenceWidth() -> int:
+    return 4
+
+
+def FenceLow(predecessor: bool) -> int:
+    if predecessor:
+        return (20 + FenceWidth())
+    else:
+        return 20
+
+
+def FenceFixed() -> int:
+    units = (PowerOfTwo(FenceLow(True)) + PowerOfTwo(FenceLow(False)))
+    fields = (units * max(0, PowerOfTwo(FenceWidth()) - 1))
+    return ((max(0, 4294967295 - fields) * 4294967296) + 15)
+
+
 def FieldSpan(width: int, alignment: int) -> int:
     if (((width == 0) or (width > 32)) or (alignment == 0)):
         return 0
@@ -722,9 +771,23 @@ def FieldSpan(width: int, alignment: int) -> int:
             return 0
 
 
+def StartSlot(named: bool, duplicate: bool, span: int, alignment: int) -> int:
+    if ((not named) or duplicate):
+        return 0
+    else:
+        if ((span == 0) or (alignment == 0)):
+            return 1
+        else:
+            return (alignment + 1)
+
+
+def SliceRadix(top: int, bottom: int) -> int:
+    return PowerOfTwo(max(0, (top + 1) - bottom))
+
+
 def ReserveSlice(used: int, source: int, width: int, hi: int, lo: int, top: int, bottom: int) -> int:
     if ((((((width <= 32) and (lo <= hi)) and (hi < 32)) and (bottom <= top)) and (top < width)) and ((hi + bottom) == (top + lo))):
-        radix = PowerOfTwo(max(0, (hi + 1) - lo))
+        radix = SliceRadix(top, bottom)
         destination = PowerOfTwo(lo)
         origin = PowerOfTwo(bottom)
         if (((((destination != 0) and (origin != 0)) and (radix != 0)) and (((used // destination) % radix) == 0)) and (((source // origin) % radix) == 0)):

@@ -103,7 +103,8 @@ def _check_registers(call: Callable[..., int] | None = None) -> dict[str, int | 
     if _digest(json.dumps(names).encode()) != REGISTER_DIGEST:
         raise ValueError("register tables changed")
     if call is not None:
-        for symbol, bank in banks.items():
+        abi = {name: index for index, name in enumerate(dialect.ABI_NAMES)}
+        for symbol, bank in {**banks, "AbiRegister": abi}.items():
             for index, (key, value) in enumerate(bank.items()):
                 spelling, number = divmod(call(symbol, index), 4096)
                 if spelling != int.from_bytes(key.encode("ascii"), "big") or number != value:
@@ -398,6 +399,8 @@ def _fields() -> Iterator[tuple[int, int, int, tuple[dialect._Piece, ...]]]:
 
 
 def _check_fields() -> dict[str, int | str]:
+    # The authored row must pass the same field checks as the generated rows.
+    dialect._validate(dialect._fence())
     cases = _Cases()
     for width, align, mask, pieces in _fields():
         slot = dialect.Slot("imm", "x", width, False, align, pieces)
@@ -474,7 +477,13 @@ OPERAND_THEOREMS = (
     "address_spec",
 )
 DIRECTIVE_THEOREMS = ("section_spec", "symbol_spec", "data_spec", "placement_spec", "spelling_spec")
-LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
+LAYOUT_THEOREMS = (
+    "advance_spec",
+    "padding_spec",
+    "padding_minimal",
+    "header_spec",
+    "slot_start_spec",
+)
 
 
 def _compare_assembly(
@@ -491,8 +500,8 @@ def _compare_assembly(
     def check(name: str, *args: int) -> int:
         generated = getattr(_encoding, name)(*args)
         evaluated = call(name, *args)
-        # ELF policy also returns Booleans. True and 1 must never compare as equivalent.
-        valid = isinstance(generated, int) if target is image else type(generated) is int
+        # ELF and table policy also return Booleans. True and 1 must never compare as equivalent.
+        valid = isinstance(generated, int) if target in (image, dialect) else type(generated) is int
         if not valid or type(generated) is not type(evaluated) or generated != evaluated:
             raise RuntimeError(f"{domain} evaluator mismatch for {name}{args}")
         seen.add(name)
@@ -504,7 +513,6 @@ def _compare_assembly(
 
     # Previous table checks must not hide field decisions from the observer.
     if target is dialect:
-        dialect._field_span.cache_clear()
         dialect._reserve.cache_clear()
     with patch.object(target, "_encoding", Compared()):
         results = run()
@@ -1006,13 +1014,16 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
-    slices = (layout, {"FieldSpan", "ReserveSlice"})
-    fields = _compare_modules(_check_fields, slices, target=dialect)
+    slices = (layout, {"FieldSpan", "StartSlot", "ReserveSlice", "MatchFixed"})
+    fields = _compare_modules(
+        _check_fields, slices, (layout, {"FenceFixed", "FenceWidth", "FenceLow"}), target=dialect
+    )
     expression, expr_translation = hf._evaluator(root, data["expression.hf"])
     guards = _compare_modules(
         _check_guards,
         (pure.call, {"Fit", "Insert"}),
         slices,
+        (layout, {"PowerOfTwo", "SliceRadix", "ValidGuard"}),
         (expression, {"ReadOperand", "SignedValue", "Permit", "OperandLimits", "Displacement"}),
         target=dialect,
     )

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the table schema and agreement between encoding and matching."""
 
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -37,6 +38,56 @@ class DialectTests(unittest.TestCase):
             **fields,
         }
         return load_single_row(self.path, "branch", row)
+
+    def test_header_error_priority(self) -> None:
+        for version, count, reason in (
+            (-1, 0, "requires dialect table version 1"),
+            (2, 1, "requires dialect table version 1"),
+            (1, -1, "inconsistent instruction count"),
+            (1, 2, "inconsistent instruction count"),
+            (1, 1, "generated fence duplicates"),
+        ):
+            with (
+                self.subTest(version=version, count=count),
+                self.assertRaisesRegex(ValueError, reason),
+            ):
+                header = {"version": version, "admitted": count}
+                self.path.write_text(json.dumps({"header": header, "rows": {"fence": {}}}))
+                dialect.load(self.path)
+
+    def test_fence_matches_only_the_authored_pattern(self) -> None:
+        isa = self.load_table()
+        row = isa.table["fence"]
+        for pred in range(16):
+            for succ in range(16):
+                expected = (pred << 24) | (succ << 20) | 15
+                self.assertEqual(isa.encode("fence", [pred, succ], 0), expected)
+                self.assertTrue(dialect.matches_encoding(row, expected))
+        for bit in (*range(20), *range(28, 33)):
+            self.assertFalse(dialect.matches_encoding(row, 15 ^ (1 << bit)))
+        self.assertFalse(dialect.matches_encoding(row, 15 - (1 << 32)))
+
+    def test_row_checks_precede_field_errors(self) -> None:
+        for fields, reason in (
+            ({"word": -1}, "invalid fixed bits"),
+            ({"word": 1}, "invalid fixed bits"),
+            ({"mask": -1}, "invalid fixed bits"),
+            ({"mask": 1 << 32}, "invalid fixed bits"),
+            ({"mask": 0xFFFF_FFFF, "signature": ["unknown"], "slots": []}, "operand signature"),
+            ({"slots": [{**self.slot, "name": "", "width": 0}]}, "ambiguous operand name"),
+            (
+                {"slots": [self.slot, {**self.slot, "align": -1}], "signature": ["sym", "sym"]},
+                "ambiguous operand name",
+            ),
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, reason):
+                self.load_table(**fields)
+        for guard in (["other", "target", [2]], ["in", "missing", [2]], ["ne", "target", []]):
+            with (
+                self.subTest(guard=guard),
+                self.assertRaisesRegex(ValueError, "invalid operand constraint"),
+            ):
+                self.load_table(requires=[guard])
 
     def test_malformed_fields_have_instruction_context(self) -> None:
         for fields in (
