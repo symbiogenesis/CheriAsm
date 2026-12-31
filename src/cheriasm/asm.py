@@ -6,13 +6,11 @@ import operator
 import re
 import struct
 import sys
-from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
-from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
-from typing import Final, Literal, Never, cast
+from typing import Final, Literal, Never
 
 from . import _asm, _encoding, dialect, image
 from .dialect import AsmError
@@ -58,15 +56,6 @@ _DATA_PACKERS: Final = frozendict(
 CANONICAL_BITS: Final = 8 * _WORD.size
 _U64: Final = _encoding.DataSpan(8)
 MASK64 = _U64 - 1
-_PLACEMENT_ERRORS: Final = (
-    "alignment exponent exceeds the bounded section size",
-    "invalid alignment exponent",
-    "alignment must be positive",
-    "assembly exceeds the bounded section size",
-    "negative item size",
-    "section exceeds the 64-bit address space",
-    "section exceeds the host buffer size limit",
-)
 
 
 _LEX_ROWS: Final = _asm.LexerTable()
@@ -86,23 +75,9 @@ _INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(
 _BANKS: Final = frozendict(
     reg=dialect.REGISTERS, vreg=dialect.VREGISTERS, csr=dialect.CSRS, scr=dialect.SCRS
 )
-_SPELLINGS: Final = frozendict({"": 0, "v0": 1, "v0.t": 2})
 _MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
 
 _DIRECTIVES: Final = _encoding.DIRECTIVES
-_DIRECTIVE_ERRORS: Final = (
-    "no directive {0}",
-    "{0} takes no operands",
-    ".section takes a section name",
-    "no section {1}: the image has .text and .data",
-    "{0} takes one or more symbol names",
-    "{0} takes a name and a value",
-    "{0} takes at least one value",
-    "{0} takes at least one string",
-    "{0} takes a size and no fill value",
-    "{0} takes a boundary",
-    "{0} takes only a boundary; explicit fill is unsupported",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,22 +166,6 @@ class Assembler:
         """Settle the layout and emit both sections, optionally recording each instruction."""
         return _asm.Assemble(self, record_sites)
 
-    def _constant_line(self, name: str, use_line: int) -> int:
-        """Bind a use to its preceding assignment, or the first forward definition."""
-        lines = self.constant_lines[name]
-        return lines[_encoding.AssignmentIndex(bisect_left(lines, use_line))]
-
-    def _ordered_constants(self, definitions: dict[int, AssemblyItem]) -> list[AssemblyItem]:
-        order = TopologicalSorter[int]()
-        for line, item in definitions.items():
-            order.add(line, *_asm.Dependencies(self, item))
-        try:
-            return [definitions[line] for line in order.static_order()]
-        except CycleError as error:
-            cycle = cast("list[int]", error.args[1])
-            names = " -> ".join(definitions[line].text for line in cycle)
-            raise self._error(cycle[0], f"cyclic constant definition: {names}") from None
-
     def _layout(self, *, first: bool = False) -> dict[str, int]:
         return _asm.Layout(self, first)
 
@@ -232,19 +191,6 @@ class Assembler:
 # The lexer has already checked the complete spelling of each operator.
 _EXPR_CODES: Final = bytes(_encoding.Operator(code) for code in range(128))
 _BIT_OPS: Final = (operator.or_, operator.xor, operator.and_, operator.lshift, operator.rshift)
-_ARITHMETIC_ERRORS: Final = (
-    "invalid constant expression: division by zero",
-    "invalid constant expression: negative shift count",
-    "left shift exceeds the bounded expression width",
-)
-_PARSE_ERRORS: Final = (
-    "expression ended early",
-    "cannot read {!r} here",
-    "unbalanced parenthesis",
-    "trailing input in {!r}",
-    "expression nested too deeply",
-    "constant exceeds the bounded expression width",
-)
 
 
 _TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
@@ -335,8 +281,7 @@ _instructions = _asm.Instructions
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
-    bits = _encoding.DataBits(_U64, value < 0, abs(value))
-    out.extend(_instructions(rd, dialect._load_plan(bits)))
+    out.extend(_asm.Materialize(rd, value))
 
 
 _OPCODES: Final = frozendict((code, name) for name, code in _encoding.OPCODES.items())
@@ -365,11 +310,4 @@ def assemble_file(
     """Write `elf`, append any requested sites and return the section byte count."""
     if elf.exists() and elf.samefile(source):
         raise ValueError("output must differ from the source")
-    asm = Assembler(
-        source.read_text(encoding="utf-8"), source.name, isa=isa, section_limit=section_limit
-    )
-    sections, symbols, entry = asm.assemble(record_sites=sites is not None)
-    image.write_elf(elf, sections, symbols, entry)
-    if sites is not None:
-        sites += asm.sites
-    return sum(len(s.data) for s in sections)
+    return _asm.WriteFile(source, elf, sites, isa, section_limit)
