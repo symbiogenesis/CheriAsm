@@ -3,7 +3,6 @@
 
 import argparse
 import ctypes
-import hashlib
 import json
 import re
 import subprocess
@@ -22,14 +21,15 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
-from scripts.generate_holdfast import HOLDFAST
+from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
 from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
 
-SCRIPTS = Path(__file__).resolve().parent
 PROOFS = SCRIPTS.parent / "tests/proofs"
 EXAMPLES = SCRIPTS.parent / "examples"
 THEOREMS = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
+PC = 0x8000_18E0
+COMMAND_ERRORS = (OSError, RuntimeError, ValueError, dialect.AsmError, subprocess.SubprocessError)
 
 
 @dataclass(frozen=True)
@@ -48,8 +48,8 @@ class _HoldFastDialect(dialect.Dialect):
             raise dialect._refusal(slot, operand)
         if not 0 <= value < span:
             raise ValueError("invalid HoldFast bit pattern")
-        for _, low, top, bottom in slot.pieces:
-            word = self.call("Insert", word, value, 1 << bottom, 1 << (top - bottom + 1), 1 << low)
+        for source, radix, destination in slot._fields:
+            word = self.call("Insert", word, value, source, radix, destination)
             if not 0 <= word < 1 << 32:
                 raise ValueError("HoldFast rejected a bit slice")
         return word
@@ -139,7 +139,7 @@ def _prove(
         raise ValueError(f"Rocq replay failed: {error.stderr or error.stdout or error}") from error
     if axioms:
         raise ValueError(f"unexpected encoder assumptions: {axioms}")
-    return {name: hashlib.sha256(text.encode()).hexdigest() for name, text in units}
+    return {name: digest(text.encode()) for name, text in units}
 
 
 def _check_abi(values: tuple[int | bool, ...]) -> None:
@@ -204,8 +204,10 @@ def _compile_native(
         module.write_bytes(bounded)
         receipt = lowering.lower_file(root.resolve(), module, output_c=source)
         lowered = source.read_bytes()
-        if receipt["source_sha256"] != hashlib.sha256(bounded).hexdigest() or (
-            receipt["lowered_c_sha256"] != hashlib.sha256(lowered).hexdigest()
+        lowered_digest = digest(lowered)
+        if (
+            receipt["source_sha256"] != digest(bounded)
+            or receipt["lowered_c_sha256"] != lowered_digest
         ):
             raise ValueError("HoldFast lowering differs from its receipt")
         exports = (
@@ -228,9 +230,9 @@ def _compile_native(
         subprocess.run(command, check=True, timeout=60)
         loaded = ctypes.CDLL(str(library))
         artifacts = {
-            "lowered_c": hashlib.sha256(lowered).hexdigest(),
-            "exports": hashlib.sha256(exports).hexdigest(),
-            "library": hashlib.sha256(library.read_bytes()).hexdigest(),
+            "lowered_c": lowered_digest,
+            "exports": digest(exports),
+            "library": digest(library.read_bytes()),
         }
 
     word = ctypes.c_ulong
@@ -405,6 +407,40 @@ def assemble(isa: dialect.Dialect, source: str) -> bytes:
     return image.elf_bytes(*unit.assemble(record_sites=False))
 
 
+def _matching_elf(encoders: tuple[dialect.Dialect, ...], source: str) -> bytes | None:
+    """Return the complete reference image only when all encoders agree."""
+    expected = assemble(encoders[0], source)
+    for encoder in encoders[1:]:
+        if assemble(encoder, source) != expected:
+            return None
+    return expected
+
+
+def _sample_operands(row: dialect.Row, *, upper: bool) -> list[int]:
+    """Use the high end for row checks and small nonzero values for slot sweeps."""
+    operands = []
+    for slot in row.slots:
+        value = (1 << (slot.width - int(slot.signed))) - slot.align if upper else slot.align
+        for guard in row.requires:
+            if guard.operand == slot.name and guard.kind == "in":
+                value = guard.values[-1] if upper else guard.values[0]
+        operands.append(value + PC if slot.kind == "sym" else value)
+    return operands
+
+
+def _encode_cases(
+    encoders: tuple[dialect.Dialect, ...], name: str, operands: list[int]
+) -> list[int | str]:
+    """Keep each encoded word or exact refusal for comparison."""
+    words: list[int | str] = []
+    for isa in encoders:
+        try:
+            words.append(isa.encode(name, operands, PC))
+        except dialect.AsmError as error:
+            words.append(error.detail)
+    return words
+
+
 def check(
     reference: dialect.Dialect,
     candidate: dialect.Dialect,
@@ -414,31 +450,17 @@ def check(
 ) -> int:
     """Compare each bundled row, refusal boundaries and a complete executable."""
     encoders = (reference, candidate) if native is None else (reference, candidate, native)
-    pc = 0x8000_18E0
     count = 0
 
     def compare(name: str, operands: list[int], *, refuse: bool = False) -> None:
         nonlocal count
-        words: list[int | str] = []
-        for isa in encoders:
-            try:
-                words.append(isa.encode(name, operands, pc))
-            except dialect.AsmError as error:
-                words.append(error.detail)
+        words = _encode_cases(encoders, name, operands)
         if len(set(words)) != 1 or isinstance(words[0], str) != refuse:
             raise ValueError(f"{name} {operands}: expected refusal={refuse}, got {words}")
         count += 1
 
     for name, row in reference.table.items():
-        # Exercise nonzero bits in each field, respecting the sample table's guards.
-        operands = []
-        for slot in row.slots:
-            value = (1 << (slot.width - int(slot.signed))) - slot.align
-            for guard in row.requires:
-                if guard.operand == slot.name and guard.kind == "in":
-                    value = guard.values[-1]
-            operands.append(value + pc if slot.kind == "sym" else value)
-        compare(name, operands)
+        compare(name, _sample_operands(row, upper=True))
 
     for immediate in (-2049, -2048, -1, 0, 8, 2047, 2048):
         compare("addi", [14, 0, immediate], refuse=not -2048 <= immediate <= 2047)
@@ -447,28 +469,29 @@ def check(
     for register in (-1, 0, 1, 31, 32):
         compare("cincoffset", [11, 11, register], refuse=not 0 <= register < 32)
     for delta in (-4098, -4096, -2048, -2, -1, 0, 2, 31, 32, 2048, 4094, 4096):
-        compare("beq", [5, 7, pc + delta], refuse=delta % 2 != 0 or not -4096 <= delta <= 4094)
+        compare("beq", [5, 7, PC + delta], refuse=delta % 2 != 0 or not -4096 <= delta <= 4094)
 
     # Set each encoded displacement bit in isolation, including the sign bit.
     for name, registers, sign_bit in (("beq", [5, 7], 12), ("cjal", [1], 20)):
         for bit in range(1, sign_bit + 1):
             delta = -(1 << bit) if bit == sign_bit else 1 << bit
-            compare(name, [*registers, pc + delta])
+            compare(name, [*registers, PC + delta])
     for delta in (-1_048_578, -1, 1_048_574, 1_048_576):
-        compare("cjal", [1, pc + delta], refuse=delta != 1_048_574)
+        compare("cjal", [1, PC + delta], refuse=delta != 1_048_574)
 
-    expected = assemble(reference, source)
-    for encoder in encoders[1:]:
-        if assemble(encoder, source) != expected:
-            raise ValueError("HoldFast ELF bytes differ from the generated bindings")
+    if _matching_elf(encoders, source) is None:
+        raise ValueError("HoldFast ELF bytes differ from the generated bindings")
     return count
+
+
+def check_proof_support(parser: argparse.ArgumentParser, *, prove: bool) -> None:
+    if prove and sys.platform == "win32":
+        parser.error("run --prove in WSL with HoldFast's Linux toolchain")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
-        "--holdfast-root", required=True, type=Path, help="trusted HoldFast checkout"
-    )
+    add_holdfast_root(parser)
     parser.add_argument("--source", type=Path, help="comparison assembly input (default copy.s)")
     parser.add_argument("--freehold-root", type=Path, help="FreeHold checkout for qualification")
     parser.add_argument(
@@ -492,8 +515,7 @@ def main() -> None:
             parser.error("run --qualify on Linux or in WSL")
     elif args.freehold_root is not None:
         parser.error("--freehold-root requires --qualify")
-    if args.prove and sys.platform == "win32":
-        parser.error("run --prove in WSL with HoldFast's Linux toolchain")
+    check_proof_support(parser, prove=args.prove)
     if args.native and sys.platform != "linux":
         parser.error("run --native on Linux or in WSL")
     try:
@@ -506,13 +528,7 @@ def main() -> None:
         candidate = with_holdfast(isa, args.holdfast_root, prove=args.prove)
         native = with_native(isa, args.holdfast_root) if args.native else None
         count = check(isa, candidate, source.read_text(encoding="utf-8"), native=native)
-    except (
-        OSError,
-        RuntimeError,
-        ValueError,
-        dialect.AsmError,
-        subprocess.SubprocessError,
-    ) as error:
+    except COMMAND_ERRORS as error:
         parser.error(str(error))
     if args.prove:
         sys.stdout.write("Rocq checked the pure HoldFast translation with no assumptions.\n")
