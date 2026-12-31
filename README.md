@@ -131,8 +131,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/2645cd3cb732c54ca25a63a013f1cd805fb4be3b)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/2645cd3cb732c54ca25a63a013f1cd805fb4be3b/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/a2e4324b80bf990756b680ef734391a944af3c00)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/a2e4324b80bf990756b680ef734391a944af3c00/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
@@ -258,6 +258,18 @@ and HoldFast checkouts with the Linux or WSL prerequisites above. From CheriAsm 
 python3 -B scripts/check_holdfast.py --qualify --holdfast-root ../HoldFast --freehold-root ../FreeHold
 ```
 
+Qualification requires Git and the checkout root at the exact
+[HoldFast revision](scripts/holdfast-revision). Before loading the
+compiler and again at completion, it checks the commit and rejects
+staged, modified or untracked files under `tools/`. Ignored build
+caches are allowed. The report records the commit and pin digest.
+
+To update HoldFast, review the compiler and tool changes, replace the
+pin with the full lowercase Git commit ID and one LF, and update both
+checkout links above. Regenerate the bindings and run the tests and
+`--qualify` using a clean checkout of that commit. Review any change
+to the consumer tables separately.
+
 [Qualification](scripts/qualify_holdfast.py) requires both consumers'
 `tools/generated/dialect-table.json` files. It checks the SHA-256 of each
 snapshot against its own reviewed digest. After a table changes, review
@@ -337,7 +349,7 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/5` JSON with the input,
+A successful run writes `cheriasm-packing/6` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host

@@ -709,6 +709,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             name: hf.SCRIPTS / name
             for name in (
                 *generate.SOURCES,
+                "holdfast-revision",
                 "generate_holdfast.py",
                 "EncodingProofs.v",
                 "ElfProofs.v",
@@ -722,6 +723,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         },
     }
     data = {name: path.read_bytes() for name, path in paths.items()}
+    revision = hf._checked_revision(root, data["holdfast-revision"])
     tables = {name: _load(name, data[name]) for name in ("FreeHold", "HoldFast")}
     generate.check(root, data, data["_encoding.py"])
     first = tables["FreeHold"]
@@ -784,11 +786,13 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "elf_sha256": images,
         }
     _controls(root, first, pure, data)
+    hf._checked_revision(root, data["holdfast-revision"])
     for name, path in paths.items():
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/5",
+        "schema": "cheriasm-packing/6",
+        "holdfast_revision": revision,
         "fields": fields,
         "expressions": expressions,
         "expression_theorems": EXPRESSION_THEOREMS,

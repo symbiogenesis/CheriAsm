@@ -13,6 +13,27 @@ from scripts import qualify_holdfast as qualification
 
 
 class QualificationTests(unittest.TestCase):
+    def test_qualification_requires_exact_holdfast_checkout(self) -> None:
+        pin = (hf.SCRIPTS / "holdfast-revision").read_bytes()
+        self.assertRegex(pin, rb"^[0-9a-f]{40}\n\Z")
+        for malformed in (b"G" + pin[1:], pin[:-1], pin + b"\n", pin[:20] + b"\n"):
+            with self.subTest(pin=malformed), self.assertRaisesRegex(ValueError, "revision pin"):
+                hf._checked_revision(Path.cwd(), malformed)
+        for head in (b"\n" + b"0" * 40 + b"\n", b"subdir/\n" + pin):
+            with (
+                patch.object(hf.subprocess, "check_output", return_value=head),
+                self.assertRaisesRegex(ValueError, "checkout root"),
+            ):
+                hf._checked_revision(Path.cwd(), pin)
+        for status in (b"M  tools/source.py\n", b"?? tools/new.py\n", b" M tools/source.py\n"):
+            with (
+                patch.object(hf.subprocess, "check_output", side_effect=[b"\n" + pin, status]),
+                self.assertRaisesRegex(ValueError, "uncommitted"),
+            ):
+                hf._checked_revision(Path.cwd(), pin)
+        with patch.object(hf.subprocess, "check_output", side_effect=[b"\n" + pin, b""]):
+            self.assertEqual(hf._checked_revision(Path.cwd(), pin), pin[:-1].decode())
+
     def test_checked_in_bindings_and_immediate_sequences(self) -> None:
         artifact = generate.TARGET.read_bytes()
         for name in generate.SOURCES:

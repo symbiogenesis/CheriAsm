@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -64,6 +65,26 @@ class _EvaluatedDialect(_HoldFastDialect):
     def _address_plan(self, delta: int) -> int:
         # Magnitudes at least 2^32 cannot fit either side of the signed window.
         return self.plan("Address", delta < 0, min(abs(delta), 1 << 32))
+
+
+def _checked_revision(root: Path, pin: bytes) -> str:
+    """Require a trusted checkout at the reviewed revision, before and after qualification."""
+    if not re.fullmatch(rb"[0-9a-f]{40}\n", pin):
+        raise ValueError("invalid HoldFast revision pin")
+    git = which("git")
+    if git is None:
+        raise FileNotFoundError("Git is required for HoldFast qualification")
+    command = [git, "--no-replace-objects", "--no-optional-locks"]
+    head = subprocess.check_output([*command, "rev-parse", "--show-prefix", "HEAD"], cwd=root)
+    revision = pin[:-1].decode("ascii")
+    if head != b"\n" + pin:
+        raise ValueError(f"expected a HoldFast checkout root at {revision}")
+    if subprocess.check_output(
+        [*command, "status", "--porcelain=v1", "--untracked-files=normal", "--", "tools"],
+        cwd=root,
+    ):
+        raise ValueError("HoldFast tools contain uncommitted changes")
+    return revision
 
 
 def _prove(
