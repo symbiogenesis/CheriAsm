@@ -86,4 +86,40 @@ Proof.
     first [apply Nat.eqb_eq in R | apply Nat.eqb_neq in R]; nia.
 Qed.
 
+Theorem displacement_spec : forall a x b y,
+  decode (f_Displacement a x b y) = (signed a x - signed b y)%Z.
+Proof.
+  intros a x b y. unfold f_Displacement. rewrite sum_spec.
+  destruct a, b; unfold signed; cbv iota; lia.
+Qed.
+
+Theorem read_spec : forall span isSigned pattern,
+  let code := f_ReadOperand span isSigned pattern in
+  (span <= pattern -> code = 0) /\
+  (pattern < span ->
+    16 <= code /\
+    decode code =
+    if isSigned && (span / 2 <=? pattern)
+    then (Z.of_nat pattern - Z.of_nat span)%Z else Z.of_nat pattern).
+Proof.
+  intros span isSigned pattern code. unfold code, f_ReadOperand. cbv zeta.
+  destruct (span <=? pattern) eqn:P; cbv iota.
+  - apply Nat.leb_le in P. intuition lia.
+  - apply Nat.leb_gt in P. split; [lia |]. intros H.
+    destruct isSigned, (span / 2 <=? pattern); cbv beta iota delta [andb];
+      split; first [apply (proj1 (signed_spec _ _)) | rewrite (proj2 (signed_spec _ _)); unfold signed; cbv iota; lia].
+Qed.
+
+Theorem permit_spec : forall include code first second,
+  f_Permit include code first second = 1 <->
+    16 <= code /\ (include = true <-> code = first \/ code = second).
+Proof.
+  intros include code first second. unfold f_Permit. cbv zeta.
+  destruct include, (16 <=? code) eqn:B, (code =? first) eqn:F, (code =? second) eqn:S;
+    cbv iota; first [apply Nat.leb_le in B | apply Nat.leb_gt in B];
+    first [apply Nat.eqb_eq in F | apply Nat.eqb_neq in F];
+    first [apply Nat.eqb_eq in S | apply Nat.eqb_neq in S];
+    intuition (try discriminate; lia).
+Qed.
+
 End ExpressionProof.

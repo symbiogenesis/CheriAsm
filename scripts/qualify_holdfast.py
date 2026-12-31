@@ -260,7 +260,68 @@ def _check_fields() -> dict[str, int | str]:
     return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
 
 
-EXPRESSION_THEOREMS = ("precedence_spec", "signed_spec", "sum_spec", "prefix_spec", "division_spec")
+# Frozen on 4e35d6a7654195c275b2127ba7c211089feb74e3 before moving
+# PC-relative operands and signed guard matching into HoldFast.
+GUARD_DIGEST = "e5de57ddafa3d209abb18ec621b1e49237e297bda1583ff957328c32795d0516"
+
+
+def _check_guards() -> dict[str, int | str]:
+    """Compare guard ordering, encoded values, and reverse matching at every 4-bit word."""
+    digest = hashlib.sha256()
+    accepted = refused = matched = 0
+    choices = (
+        (-2,),
+        (0,),
+        (12, 24),
+        (0, -2, 2),
+        (-8, 4, 2, -2, -8, 14),
+        (1 << 80, -1 << 80, 0),
+        (-16, 16, 32),
+    )
+    for signed, align, kind, values in product((False, True), (1, 2, 4), ("in", "ne"), choices):
+        bottom = align.bit_length() - 1
+        slot = dialect.Slot("sym", "target", 4, signed, align, ((3 - bottom, 0, 3, bottom),))
+        rule = dialect.Require(kind, "target", values, "test")
+        row = dialect.Row("B", "test", 0, (1 << 32) - (16 // align), "", ("sym",), (slot,), (rule,))
+        dialect._validate(row)
+        isa = dialect.Dialect({"b": row})
+        for word in range(16):
+            allowed = dialect.matches_encoding(row, word)
+            matched += allowed
+            digest.update(bytes([allowed]))
+        for pc, delta in product(
+            (-1 << 100, -5, 0, 3, 1 << 100), (*range(-17, 18), 1 << 80, -1 << 80)
+        ):
+            try:
+                word = isa.encode("b", [pc + delta], pc)
+                if not dialect.matches_encoding(row, word):
+                    raise ValueError("encoded word violates its guard")
+                result = str(word)
+                accepted += 1
+            except dialect.AsmError as exc:
+                result = exc.detail
+                refused += 1
+            digest.update(result.encode() + b"\n")
+    if digest.hexdigest() != GUARD_DIGEST:
+        raise ValueError(f"guard validation changed: {digest.hexdigest()}")
+    return {
+        "accepted": accepted,
+        "refused": refused,
+        "matched": matched,
+        "sha256": digest.hexdigest(),
+    }
+
+
+EXPRESSION_THEOREMS = (
+    "precedence_spec",
+    "signed_spec",
+    "sum_spec",
+    "prefix_spec",
+    "division_spec",
+    "displacement_spec",
+    "read_spec",
+    "permit_spec",
+)
 LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
 
 
@@ -744,6 +805,32 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     dialect._reserve.cache_clear()
     fields = _compare_assembly(layout, _check_fields, {"FieldSpan", "ReserveSlice"}, dialect)
     expression, expr_translation = hf._evaluator(root, data["expression.hf"])
+
+    def guarded(name: str, *args: int) -> int:
+        if name in {"Fit", "Insert"}:
+            return pure.call(name, *args)
+        if name in {"FieldSpan", "ReserveSlice"}:
+            return layout(name, *args)
+        return expression(name, *args)
+
+    dialect._field_span.cache_clear()
+    dialect._reserve.cache_clear()
+    guards = _compare_assembly(
+        guarded,
+        _check_guards,
+        {
+            "Fit",
+            "Insert",
+            "FieldSpan",
+            "ReserveSlice",
+            "ReadOperand",
+            "SignedValue",
+            "Permit",
+            "OperandLimits",
+            "Displacement",
+        },
+        dialect,
+    )
     expressions = _compare_assembly(
         expression, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary"}
     )
@@ -794,6 +881,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         "schema": "cheriasm-packing/6",
         "holdfast_revision": revision,
         "fields": fields,
+        "guards": guards,
         "expressions": expressions,
         "expression_theorems": EXPRESSION_THEOREMS,
         "layout": positions,

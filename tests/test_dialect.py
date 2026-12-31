@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import override
+from unittest.mock import patch
 
 from cheriasm import asm, dialect
 
@@ -89,6 +90,30 @@ class DialectTests(unittest.TestCase):
         self.assertFalse(dialect.matches_encoding(isa.table["branch"], 0b01))
         with self.assertRaisesRegex(dialect.AsmError, "when"):
             isa.encode("branch", (102,), 100)
+
+    def test_guards_compare_exact_signed_values_before_masking(self) -> None:
+        isa = self.load_table(
+            guard="selected displacement",
+            requires=[["in", "target", [-2, 2, -2, 8, 1 << 80]], ["ne", "target", [2]]],
+        )
+        row = isa.table["branch"]
+        for pc in (-1 << 180, 0, 1 << 180):
+            with self.subTest(pc=pc):
+                self.assertEqual(isa.encode("branch", [pc - 2], pc), 3)
+                for delta in (-4, 0, 1, 2, 6, 16, 1 << 81):
+                    with self.assertRaisesRegex(dialect.AsmError, "selected displacement"):
+                        isa.encode("branch", [pc + delta], pc)
+                for delta in (8, 1 << 80):
+                    with self.assertRaisesRegex(dialect.AsmError, "outside"):
+                        isa.encode("branch", [pc + delta], pc)
+        self.assertEqual([dialect.matches_encoding(row, n) for n in range(4)], [False] * 3 + [True])
+
+    def test_exclusion_cannot_accept_a_failed_field_read(self) -> None:
+        isa = self.load_table(guard="target != 0", requires=[["ne", "target", [0]]])
+        row = isa.table["branch"]
+        self.assertTrue(dialect.matches_encoding(row, 3))
+        with patch.object(dialect._encoding, "Insert", return_value=1 << 32):
+            self.assertFalse(dialect.matches_encoding(row, 3))
 
     def test_aligned_displacement_bounds(self) -> None:
         for signed, low, high in ((True, -4, 2), (False, 0, 6)):

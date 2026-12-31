@@ -6,7 +6,7 @@
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
 # scanner.hf sha256 7fba807e08516d913066b3c875472c863930be5dc35c429127a4f3826c691928
-# expression.hf sha256 e2b0a6e8411ae327eacb9a0b66c2ec466567029ea3eb7a9800db4e58b045592d
+# expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
 # fmt: off
 
 
@@ -607,3 +607,36 @@ def ExprBinary(token: int, firstNegative: bool, first: int, secondNegative: bool
                 return SignedValue(unlike, (first * second))
             else:
                 return Divide((token == 13), unlike, first, secondNegative, second, strict)
+
+
+def Displacement(targetNegative: bool, target: int, pcNegative: bool, pc: int) -> int:
+    return Sum(targetNegative, target, (not pcNegative), pc)
+
+
+def ReadOperand(span: int, isSigned: bool, pattern: int) -> int:
+    if (pattern >= span):
+        return 0
+    else:
+        if (isSigned and (pattern >= (span // 2))):
+            return SignedValue(True, max(0, span - pattern))
+        else:
+            return SignedValue(False, pattern)
+
+
+def Permit(inclusion: bool, code: int, first: int, second: int) -> int:
+    primary = (code == first)
+    if ((code >= 16) and (inclusion == (primary or (code == second)))):
+        return 1
+    else:
+        return 0
+
+
+def OperandLimits(span: int, alignment: int, isSigned: bool, magnitude: int) -> int:
+    if ((alignment == 0) or ((magnitude % alignment) != 0)):
+        return 0
+    else:
+        if isSigned:
+            half = (span // 2)
+            return ((1 + (half * 4294967296)) + max(0, half - alignment))
+        else:
+            return (1 + max(0, span - alignment))

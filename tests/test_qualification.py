@@ -46,6 +46,16 @@ class QualificationTests(unittest.TestCase):
             generate.check(Path.cwd(), {}, artifact + b"\n")
         qualification._check_immediates()
 
+    def test_signed_guard_oracle_rejects_changed_matching(self) -> None:
+        report = qualification._check_guards()
+        for key in ("accepted", "refused", "matched"):
+            self.assertGreater(int(report[key]), 0)
+        with (
+            patch.object(_encoding, "Permit", return_value=0),
+            self.assertRaisesRegex(ValueError, "guard validation changed"),
+        ):
+            qualification._check_guards()
+
     def test_layout_limits_and_scanner_diagnostics(self) -> None:
         for run, names in (
             (qualification._check_layout, {"Place", "PlaceAligned"}),
