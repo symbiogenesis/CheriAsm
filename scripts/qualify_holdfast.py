@@ -39,6 +39,47 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _compact_json(value: object) -> str:
+    return json.dumps(value, separators=(",", ":"))
+
+
+class _Cases:
+    """Count outcomes and check the original line format of each frozen corpus."""
+
+    def __init__(self) -> None:
+        self.digest = hashlib.sha256()
+        self.accepted = self.refused = 0
+
+    def add(self, line: str, *, refused: bool = False) -> None:
+        self.digest.update(line.encode() + b"\n")
+        if refused:
+            self.refused += 1
+        else:
+            self.accepted += 1
+
+    def tagged[**P](
+        self,
+        errors: type[Exception] | tuple[type[Exception], ...],
+        operation: Callable[P, object],
+        /,
+        *args: P.args,
+        **kwargs: P.kwargs,
+    ) -> None:
+        """Record a tagged JSON result, catching only the expected diagnostics."""
+        try:
+            value = operation(*args, **kwargs)
+        except errors as exc:
+            self.add(_compact_json(("error", str(exc))), refused=True)
+        else:
+            self.add(_compact_json(("ok", value)))
+
+    def check(self, label: str, expected: str, **counts: int) -> dict[str, int | str]:
+        digest = self.digest.hexdigest()
+        if digest != expected:
+            raise ValueError(f"{label} changed: {digest}")
+        return {"accepted": self.accepted, "refused": self.refused, **counts, "sha256": digest}
+
+
 # Frozen before the ELF migration with CheriAsm 35fc5ab5a83227835b190a42025d93deef872ec7.
 READER_DIGEST = "2e162cd51042051960540467990364474ea71f7dc182ac9b93deb54ec386243c"
 
@@ -101,8 +142,7 @@ def _operand_cases() -> Iterator[tuple[tuple[str, ...], list[str]]]:
 
 
 def _check_operands() -> dict[str, int | str]:
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     unit = asm.Assembler("", "operand.s", isa=dialect.Dialect({}))
     unit.strict = True
     for kinds, args in _operand_cases():
@@ -110,14 +150,11 @@ def _check_operands() -> dict[str, int | str]:
         item = asm.AssemblyItem("insn", 9, ".text", text="test", args=args)
         try:
             result = str(unit._operands("test", item, PC))
-            accepted += 1
         except dialect.AsmError as error:
-            result = str(error)
-            refused += 1
-        digest.update(json.dumps((kinds, args, result)).encode() + b"\n")
-    if digest.hexdigest() != OPERAND_DIGEST:
-        raise ValueError(f"operand result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+            cases.add(json.dumps((kinds, args, str(error))), refused=True)
+        else:
+            cases.add(json.dumps((kinds, args, result)))
+    return cases.check("operand result", OPERAND_DIGEST)
 
 
 # Frozen on CheriAsm f84660a1bfaff7b4c289959ff39c5eac8afe8159.
@@ -129,28 +166,23 @@ def _check_directives() -> dict[str, int | str]:
     names = (*asm._DIRECTIVES, ".other")
     fields = ("", ".data", ".text, flags", ".unknown", "x", "x, y", "x, 1", "x, .")
     fields += ("1", ".", "1, 2, 3", '"π"', '"x", "y"', '"x", 1', "x, y, z", "x, 1, z")
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     for name, args in product(names, fields):
         try:
             unit = asm.Assembler(f"{name} {args}", isa=dialect.Dialect({}))
             result = repr(
                 (unit.section, sorted(unit.global_symbols), unit.constant_lines, unit.items)
             )
-            accepted += 1
         except dialect.AsmError as exc:
-            result = str(exc)
-            refused += 1
-        digest.update(result.encode() + b"\n")
-    if digest.hexdigest() != DIRECTIVE_DIGEST:
-        raise ValueError(f"directive result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+            cases.add(str(exc), refused=True)
+        else:
+            cases.add(result)
+    return cases.check("directive result", DIRECTIVE_DIGEST)
 
 
 def _check_layout() -> dict[str, int | str]:
     """Compare complete placements and diagnostics without allocating any section bytes."""
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     isa = dialect.Dialect({})
     bound = 1 << 64
     values = [
@@ -188,14 +220,11 @@ def _check_layout() -> dict[str, int | str]:
         try:
             ends = unit._layout()
             result = (ends, unit.symbols, [(item.address, item.size) for item in unit.items])
-            accepted += 1
         except dialect.AsmError as exc:
-            result = str(exc)
-            refused += 1
-        digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
-    if digest.hexdigest() != LAYOUT_DIGEST:
-        raise ValueError(f"layout result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+            cases.add(_compact_json(str(exc)), refused=True)
+        else:
+            cases.add(_compact_json(result))
+    return cases.check("layout result", LAYOUT_DIGEST)
 
 
 def _scan_inputs() -> Iterator[str]:
@@ -228,38 +257,24 @@ def _literals() -> Iterator[str]:
 
 
 def _check_literals(isa: dialect.Dialect | None = None) -> dict[str, int | str]:
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     unit = asm.Assembler("", isa=isa or dialect.Dialect({}))
+
+    def decode(text: str) -> str:
+        return asm._string(text, 7, unit).hex()
+
     for text in _literals():
-        try:
-            result = ("ok", asm._string(text, 7, unit).hex())
-            accepted += 1
-        except (dialect.AsmError, UnicodeEncodeError) as error:
-            result = ("error", str(error))
-            refused += 1
-        digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
-    if digest.hexdigest() != LITERAL_DIGEST:
-        raise ValueError(f"quoted string result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+        cases.tagged((dialect.AsmError, UnicodeEncodeError), decode, text)
+    return cases.check("quoted string result", LITERAL_DIGEST)
 
 
 def _check_scanner(scan: dialect.Scanner | None = None) -> dict[str, int | str]:
     """Record split fields, comment-free prefixes and errors including diagnostic priority."""
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     for text in _scan_inputs():
         for parse in (asm.without_comment, asm.split_operands):
-            try:
-                record = ("ok", parse(text, scan=scan))
-                accepted += 1
-            except ValueError as exc:
-                record = ("error", str(exc))
-                refused += 1
-            digest.update(json.dumps(record, separators=(",", ":")).encode() + b"\n")
-    if digest.hexdigest() != SCANNER_DIGEST:
-        raise ValueError(f"scanner result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+            cases.tagged(ValueError, parse, text, scan=scan)
+    return cases.check("scanner result", SCANNER_DIGEST)
 
 
 # Frozen on CheriAsm 8755a07a444cf47ff80516cb4fa3cf097083acf9.
@@ -333,24 +348,14 @@ def _lexer_inputs() -> Iterator[str]:
 
 def _check_lexer(lex: dialect.Lexer = asm._lex) -> dict[str, int | str]:
     """Check token tags, exact spellings and the suffix named by every refusal."""
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     for text in _lexer_inputs():
-        try:
-            record = ("ok", lex(text))
-            accepted += 1
-        except ValueError as exc:
-            record = ("error", str(exc))
-            refused += 1
-        digest.update(json.dumps(record, separators=(",", ":")).encode() + b"\n")
-    if digest.hexdigest() != LEXER_DIGEST:
-        raise ValueError(f"lexer result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+        cases.tagged(ValueError, lex, text)
+    return cases.check("lexer result", LEXER_DIGEST)
 
 
 def _check_expressions(isa: dialect.Dialect | None = None) -> dict[str, int | str]:
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     item = asm.AssemblyItem("data", 7, ".data")
     for strict, limit in product((False, True), (None, 16)):
         unit = asm.Assembler(
@@ -358,16 +363,8 @@ def _check_expressions(isa: dialect.Dialect | None = None) -> dict[str, int | st
         )
         unit.strict = strict
         for text in _expressions():
-            try:
-                result = ("ok", unit._eval(text, item, 37))
-                accepted += 1
-            except dialect.AsmError as exc:
-                result = ("error", str(exc))
-                refused += 1
-            digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
-    if digest.hexdigest() != EXPRESSION_DIGEST:
-        raise ValueError(f"expression result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+            cases.tagged(dialect.AsmError, unit._eval, text, item, 37)
+    return cases.check("expression result", EXPRESSION_DIGEST)
 
 
 # Captured with the bit-mask validator in 0f7d61b92bc315ad27abfb22edad18fac5e30b38.
@@ -403,22 +400,17 @@ def _fields() -> Iterator[tuple[int, int, int, tuple[dialect._Piece, ...]]]:
 
 
 def _check_fields() -> dict[str, int | str]:
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     for width, align, mask, pieces in _fields():
         slot = dialect.Slot("imm", "x", width, False, align, pieces)
         row = dialect.Row("X", "test", 0, mask, "", ("imm",), (slot,), ())
         try:
             dialect._validate(row)
-            result = "accepted"
-            accepted += 1
         except ValueError as exc:
-            result = str(exc)
-            refused += 1
-        digest.update(result.encode() + b"\n")
-    if digest.hexdigest() != FIELD_DIGEST:
-        raise ValueError(f"field validation changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+            cases.add(str(exc), refused=True)
+        else:
+            cases.add("accepted")
+    return cases.check("field validation", FIELD_DIGEST)
 
 
 # Frozen on 4e35d6a7654195c275b2127ba7c211089feb74e3 before moving
@@ -428,8 +420,8 @@ GUARD_DIGEST = "e5de57ddafa3d209abb18ec621b1e49237e297bda1583ff957328c32795d0516
 
 def _check_guards() -> dict[str, int | str]:
     """Compare guard ordering, encoded values, and reverse matching at every 4-bit word."""
-    digest = hashlib.sha256()
-    accepted = refused = matched = 0
+    cases = _Cases()
+    matched = 0
     choices = (
         (-2,),
         (0,),
@@ -449,7 +441,7 @@ def _check_guards() -> dict[str, int | str]:
         for word in range(16):
             allowed = dialect.matches_encoding(row, word)
             matched += allowed
-            digest.update(bytes([allowed]))
+            cases.digest.update(bytes([allowed]))
         for pc, delta in product(
             (-1 << 100, -5, 0, 3, 1 << 100), (*range(-17, 18), 1 << 80, -1 << 80)
         ):
@@ -457,20 +449,11 @@ def _check_guards() -> dict[str, int | str]:
                 word = isa.encode("b", [pc + delta], pc)
                 if not dialect.matches_encoding(row, word):
                     raise ValueError("encoded word violates its guard")
-                result = str(word)
-                accepted += 1
             except dialect.AsmError as exc:
-                result = exc.detail
-                refused += 1
-            digest.update(result.encode() + b"\n")
-    if digest.hexdigest() != GUARD_DIGEST:
-        raise ValueError(f"guard validation changed: {digest.hexdigest()}")
-    return {
-        "accepted": accepted,
-        "refused": refused,
-        "matched": matched,
-        "sha256": digest.hexdigest(),
-    }
+                cases.add(exc.detail, refused=True)
+            else:
+                cases.add(str(word))
+    return cases.check("guard validation", GUARD_DIGEST, matched=matched)
 
 
 EXPRESSION_THEOREMS = (
@@ -595,8 +578,7 @@ def _reader_inputs() -> Iterator[bytes]:
 
 def _check_readers() -> dict[str, int | str]:
     """Compare complete read results and the first diagnostic from each reader."""
-    digest = hashlib.sha256()
-    accepted = refused = 0
+    cases = _Cases()
     for raw in _reader_inputs():
         for mode in range(3):
             try:
@@ -609,14 +591,11 @@ def _check_readers() -> dict[str, int | str]:
                         loads.entry,
                         [(seg.address, seg.flags, seg.data.hex()) for seg in loads.segments],
                     )
-                accepted += 1
             except ValueError as exc:
-                result = str(exc)
-                refused += 1
-            digest.update(json.dumps(result, separators=(",", ":")).encode() + b"\n")
-    if digest.hexdigest() != READER_DIGEST:
-        raise ValueError(f"ELF reader result changed: {digest.hexdigest()}")
-    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+                cases.add(_compact_json(str(exc)), refused=True)
+            else:
+                cases.add(_compact_json(result))
+    return cases.check("ELF reader result", READER_DIGEST)
 
 
 ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds", "word_fields", "program_fields")
@@ -711,7 +690,7 @@ def _check_pseudos(call: Callable[..., int] | None = None) -> dict[str, int | st
                 result = str(error)
                 refused += 1
             plans.append((name, args, result))
-    digest = _digest(json.dumps(plans, separators=(",", ":")).encode())
+    digest = _digest(_compact_json(plans).encode())
     if digest != PSEUDO_DIGEST:
         raise ValueError(f"pseudoinstruction expansion changed: {digest}")
     for mask in range(16):
@@ -773,7 +752,7 @@ def _check_immediates(call: Callable[..., int] | None = None) -> dict[str, int |
         if call is not None and steps != list(asm._instructions(7, call("Load", value % 2**64))):
             raise ValueError(f"li evaluator mismatch for {value}")
         plans.append(steps)
-    digest = _digest(json.dumps(plans, separators=(",", ":")).encode())
+    digest = _digest(_compact_json(plans).encode())
     if digest != PLAN_DIGEST:
         raise ValueError("li instruction sequences changed")
 
