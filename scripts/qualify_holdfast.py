@@ -48,6 +48,33 @@ LAYOUT_DIGEST = "d9fc82876fd4b4409b95c39956dc0f09301f08b94f1aad149cca3e7d9c59d47
 SCANNER_DIGEST = "9d87336a047981c9b2436dc338045e756d4e208edbe1e833de063010cd52f5da"
 
 
+# Frozen on CheriAsm f84660a1bfaff7b4c289959ff39c5eac8afe8159.
+DIRECTIVE_DIGEST = "9313d9b50581af606fc64a4a8078120e8e35798ee94ea1be391d26f1c3239c21"
+
+
+def _check_directives() -> dict[str, int | str]:
+    """Freeze section switches, symbol effects, item payloads and first diagnostics."""
+    names = (*asm._DIRECTIVES, ".other")
+    fields = ("", ".data", ".text, flags", ".unknown", "x", "x, y", "x, 1", "x, .")
+    fields += ("1", ".", "1, 2, 3", '"π"', '"x", "y"', '"x", 1', "x, y, z", "x, 1, z")
+    digest = hashlib.sha256()
+    accepted = refused = 0
+    for name, args in product(names, fields):
+        try:
+            unit = asm.Assembler(f"{name} {args}", isa=dialect.Dialect({}))
+            result = repr(
+                (unit.section, sorted(unit.global_symbols), unit.constant_lines, unit.items)
+            )
+            accepted += 1
+        except dialect.AsmError as exc:
+            result = str(exc)
+            refused += 1
+        digest.update(result.encode() + b"\n")
+    if digest.hexdigest() != DIRECTIVE_DIGEST:
+        raise ValueError(f"directive result changed: {digest.hexdigest()}")
+    return {"accepted": accepted, "refused": refused, "sha256": digest.hexdigest()}
+
+
 def _check_layout() -> dict[str, int | str]:
     """Compare complete placements and diagnostics without allocating any section bytes."""
     digest = hashlib.sha256()
@@ -376,6 +403,7 @@ def _check_guards() -> dict[str, int | str]:
 
 EXPRESSION_THEOREMS = (
     "precedence_spec",
+    "decode_spec",
     "signed_spec",
     "sum_spec",
     "prefix_spec",
@@ -384,6 +412,7 @@ EXPRESSION_THEOREMS = (
     "read_spec",
     "permit_spec",
 )
+DIRECTIVE_THEOREMS = ("section_spec", "symbol_spec", "data_spec", "placement_spec", "spelling_spec")
 LAYOUT_THEOREMS = ("advance_spec", "padding_spec", "padding_minimal")
 
 
@@ -832,12 +861,12 @@ def _controls(
     if candidate.call("Fit", 4096, 1, True, True, 2048) != 4096:
         raise ValueError("changed signed bound was not exercised")
     try:
-        hf._prove(gallina, inputs["EncodingProofs.v"])
+        hf._prove(gallina, changed, inputs["proofs/encoding.hf"], theorems=("fit_spec",))
     except RuntimeError as error:
         message = str(error)
         if (
             "compilation of EncodingProofs.v failed" not in message
-            or "Tactic failure" not in message
+            or "No applicable tactic" not in message
         ):
             raise
     else:
@@ -883,13 +912,8 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         },
         **{name: hf.HOLDFAST / name for name in (*generate.SOURCES, "bounded.hf")},
         **{
-            name: hf.PROOFS / name
-            for name in (
-                "EncodingProofs.v",
-                "ElfProofs.v",
-                "LayoutProofs.v",
-                "ExpressionProofs.v",
-            )
+            f"proofs/{name}": hf.PROOFS / name
+            for name in ("encoding.hf", "elf.hf", "layout.hf", "expression.hf", "directives.hf")
         },
         **{
             name: hf.SCRIPTS / name
@@ -915,8 +939,18 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     policy, elf_translation = hf._evaluator(root, data["elf.hf"])
     writers = _compare_elf(policy, writer=True)
     readers = _compare_elf(policy, writer=False)
-    hf._prove(elf_translation, data["ElfProofs.v"], module="Elf", theorems=ELF_THEOREMS)
-    hf._prove(gallina, data["EncodingProofs.v"])
+
+    def replay(module: str, translation: str, theorems: tuple[str, ...]) -> None:
+        name = f"{module.lower()}.hf"
+        proof_digests.update(
+            hf._prove(
+                translation, data[name], data[f"proofs/{name}"], module=module, theorems=theorems
+            )
+        )
+
+    proof_digests: dict[str, str] = {}
+    replay("Elf", elf_translation, ELF_THEOREMS)
+    replay("Encoding", gallina, hf.THEOREMS)
     native, artifacts = hf._compile_native(first, root, data["bounded.hf"])
     vectors = _check_native_vector(native)
     layout, placement_translation = hf._evaluator(root, data["layout.hf"])
@@ -958,22 +992,25 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     expressions = _compare_assembly(
         operations, _check_expressions, {"ExprStep", "ExprUnary", "ExprBinary", "Unescape"}
     )
-    hf._prove(
-        expr_translation,
-        data["ExpressionProofs.v"],
-        module="Expression",
-        theorems=EXPRESSION_THEOREMS,
-    )
+    replay("Expression", expr_translation, EXPRESSION_THEOREMS)
+
+    directive, directive_translation = hf._evaluator(root, data["directives.hf"])
 
     def placement(name: str, *args: int) -> int:
+        if name == "Directive":
+            return directive(name, *args)
+        if name in {"ScanStep", "ScanEnd"}:
+            return scanner(name, *args)
         return (expression if name in {"ExprStep", "ExprUnary"} else layout)(name, *args)
 
+    directives = _compare_assembly(
+        placement, _check_directives, {"Directive", "ScanStep", "ScanEnd"}
+    )
     positions = _compare_assembly(
-        placement, _check_layout, {"Place", "PlaceAligned", "ExprStep", "ExprUnary"}
+        placement, _check_layout, {"Place", "PlaceAligned", "ExprStep", "ExprUnary", "Directive"}
     )
-    hf._prove(
-        placement_translation, data["LayoutProofs.v"], module="Layout", theorems=LAYOUT_THEOREMS
-    )
+    replay("Layout", placement_translation, LAYOUT_THEOREMS)
+    replay("Directives", directive_translation, DIRECTIVE_THEOREMS)
     scanning = _compare_assembly(scanner, _check_scanner, {"ScanStep", "ScanEnd"})
     literals = _compare_assembly(scanner, _check_literals, {"Unescape"})
     if native._scanner is None or native._literal is None:
@@ -1014,13 +1051,15 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
         if path.read_bytes() != data[name]:
             raise ValueError(f"{name} changed during qualification")
     return {
-        "schema": "cheriasm-packing/8",
+        "schema": "cheriasm-packing/9",
         "holdfast_revision": revision,
         "fields": fields,
         "guards": guards,
         "expressions": expressions,
         "expression_theorems": EXPRESSION_THEOREMS,
         "layout": positions,
+        "directives": directives,
+        "directive_theorems": DIRECTIVE_THEOREMS,
         "layout_theorems": LAYOUT_THEOREMS,
         "scanner": scanning,
         "native_scanner": native_scanning,
@@ -1042,9 +1081,11 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
             "pure_gallina": _digest(gallina.encode()),
             "elf_gallina": _digest(elf_translation.encode()),
             "layout_gallina": _digest(placement_translation.encode()),
+            "directives_gallina": _digest(directive_translation.encode()),
             "expression_gallina": _digest(expr_translation.encode()),
             "scanner_gallina": _digest(scan_translation.encode()),
             "lexer_gallina": _digest(lexer_translation.encode()),
+            **proof_digests,
             **artifacts,
         },
         "pure_theorems": hf.THEOREMS,

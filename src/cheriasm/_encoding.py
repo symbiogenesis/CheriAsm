@@ -5,6 +5,7 @@
 # elf.hf sha256 f7743364d499d5039feaef15392ec45eed14a94993dd3d8963c983342a9228fd
 # pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
+# directives.hf sha256 facf3c9bf07b261c528ddee918846be579d35c808691c90491ded794be20e50c
 # scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
 # lexer.hf sha256 95850a949e6046932943c1eb005bd5b51eacfb0dd81491c26e8ea1efae22222e
 # expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
@@ -469,6 +470,87 @@ def ReserveSlice(used: int, source: int, width: int, hi: int, lo: int, top: int,
             return 1
     else:
         return 0
+
+
+def DataWidth(tag: int) -> int:
+    if (tag == 10):
+        return 1
+    else:
+        if (tag == 11):
+            return 2
+        else:
+            if (tag == 12):
+                return 4
+            else:
+                return 8
+
+
+def Payload(tag: int, count: int) -> int:
+    if (tag <= 13):
+        if (count == 0):
+            return 6
+        else:
+            return (20 + DataWidth(tag))
+    else:
+        if (tag <= 16):
+            if (count == 0):
+                return 7
+            else:
+                if (tag == 14):
+                    return 16
+                else:
+                    return 17
+        else:
+            if (tag <= 18):
+                if (count == 1):
+                    return 18
+                else:
+                    return 8
+            else:
+                if (count == 0):
+                    return 9
+                else:
+                    if (count == 1):
+                        return 19
+                    else:
+                        return 10
+
+
+def Directive(tag: int, count: int, knownSection: bool, validNames: bool) -> int:
+    if ((tag == 0) or (tag > 21)):
+        return 0
+    else:
+        if (tag <= 2):
+            if (count == 0):
+                return 11
+            else:
+                return 1
+        else:
+            if (tag == 3):
+                if (count == 0):
+                    return 2
+                else:
+                    if knownSection:
+                        return 12
+                    else:
+                        return 3
+            else:
+                if (tag <= 5):
+                    if ((count > 0) and validNames):
+                        return 13
+                    else:
+                        return 4
+                else:
+                    if (tag <= 7):
+                        return 14
+                    else:
+                        if (tag <= 9):
+                            if ((count == 2) and validNames):
+                                return 15
+                            else:
+                                return 5
+                        else:
+                            return Payload(tag, count)
 
 
 def Quoted(state: int, code: int) -> int:

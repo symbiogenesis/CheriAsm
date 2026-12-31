@@ -95,6 +95,12 @@ ordinary runs in one transition and uses built-in splits for simple lines.
 The string and character decoders share an escape mapping. An unknown
 escape drops the backslash and keeps the next character. String runs
 without backslashes bypass escape processing.
+
+The [directive planner](src/holdfast/directives.hf) checks operand counts,
+selects diagnostics and returns the section, symbol or payload action.
+The host recognizes spellings, checks names against the lexer alphabet
+and applies the action. Each data action carries its byte width.
+
 The [section planner](src/holdfast/layout.hf) advances each section cursor,
 including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
@@ -138,7 +144,7 @@ duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
 natural numbers, so the last byte of the 64-bit address space is usable.
 
-The host still parses tables and directives, classifies Unicode, indexes
+The host still parses tables, classifies Unicode, indexes
 guard alternatives, resolves symbols, iterates layout, sorts
 segments, compares the loaded bytes, decodes ELF fields and assembles
 the packed records and payloads into an image.
@@ -156,8 +162,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/a7cd49ece2734487e173a14385176514de86bf53)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/a7cd49ece2734487e173a14385176514de86bf53/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/fd4efccecb07db83b4e8f9e92944f13d99a52bdb)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/fd4efccecb07db83b4e8f9e92944f13d99a52bdb/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
@@ -223,11 +229,14 @@ same executable comparisons.
 python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --prove
 ```
 
-The runner gives Rocq the Gallina emitted while preparing the evaluator
-for [encoding.hf](src/holdfast/encoding.hf). It compiles that translation and
-[the proofs](tests/proofs/EncodingProofs.v) without the proof cache, checks
-`Print Assumptions` for every theorem and runs `rocqchk`. Any unexpected
-assumption fails the command.
+The [HoldFast properties](tests/proofs/encoding.hf) quantify over every
+natural number and Boolean input. The runner appends them to the exact
+[encoding source](src/holdfast/encoding.hf) and checks that the original
+declarations and evaluator translation are unchanged. HoldFast generates
+one theorem per property and a proof script for Rocq. Replay compiles
+both generated units without the proof cache, checks `Print Assumptions`
+for every theorem and runs `rocqchk`. Unproved properties and unexpected
+assumptions fail the command.
 
 * `fit_spec` characterizes acceptance and refusal for sign and magnitude.
   Accepted magnitudes obey alignment and signed or unsigned bounds.
@@ -333,12 +342,20 @@ evaluation. They check instruction operands and first diagnostics
 against results from [the previous assembler](https://github.com/symbiogenesis/CheriAsm/tree/35fc5ab5a83227835b190a42025d93deef872ec7)
 and exercise every named fence mask.
 
+The directive comparison freezes section changes, global and constant
+definitions, emitted item sizes and string payloads, and first errors from
+the [previous parser](https://github.com/symbiogenesis/CheriAsm/tree/f84660a1bfaff7b4c289959ff39c5eac8afe8159).
+It compares distinct actions with direct evaluation. The
+[directive properties](tests/proofs/directives.hf) check recognized
+tags, data widths, string termination actions, accepted operand counts
+and name checks over arbitrary input counts.
+
 The layout and scanner comparisons use [the previous
 assembler](https://github.com/symbiogenesis/CheriAsm/tree/53686483c3a77c04cb54fd34e4c65c72003443d1)
 as the source of frozen result digests. They compare distinct binding
 calls with pure evaluation and replay the scanner cases through the
 native adapter, including quoted Unicode, embedded NUL and long escapes.
-The [layout proofs](tests/proofs/LayoutProofs.v) characterize successful
+The [layout proofs](tests/proofs/layout.hf) characterize successful
 advances, prove that positive alignments reach a multiple and show that
 the chosen padding is minimal. They cover the translated arithmetic.
 The parser, layout iteration and native scanner remain outside the proofs.
@@ -366,9 +383,12 @@ previous parser](https://github.com/symbiogenesis/CheriAsm/tree/8755a07a444cf47f
 They exercise every binary pair, prefix chains, signed operands, malformed
 input, forward names and width boundaries in provisional and strict
 modes. They compare each distinct transition and arithmetic call with
-the direct evaluator. The [expression proofs](tests/proofs/ExpressionProofs.v)
+the direct evaluator. The [expression proofs](tests/proofs/expression.hf)
 cover binary reduction versus push at the declared precedences, signed
 encoding, addition, prefix operations and floor division with remainder.
+Signed equations use pairs of natural numbers whose difference denotes
+the value. `decode_spec` proves that the biased code recovers that
+difference with the correct sign, including a unique zero.
 The complete stack machine, lexer and host primitives remain outside
 these proofs.
 
@@ -390,7 +410,7 @@ The ELF reader checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
 and check the accepted results and first diagnostics against the previous
-readers. [Five ELF proofs](tests/proofs/ElfProofs.v) replay on the freshly
+readers. [Five ELF proofs](tests/proofs/elf.hf) replay on the freshly
 translated ELF module. `load_extent` characterizes file and address
 bounds. `carrier_spec` characterizes a complete, unique read-only
 mapping given the prior-load flag. `carrier_bounds` puts the resulting
@@ -406,8 +426,8 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/8` JSON with the input,
-translation, native artifact and ELF digests, proof names, coverage
+A successful run writes `cheriasm-packing/9` JSON with the input,
+translation, generated proof, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host
 tools. The field sweep samples combinations of operands. All three paths

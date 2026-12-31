@@ -17,6 +17,7 @@ SOURCES = (
     "elf.hf",
     "pseudo.hf",
     "layout.hf",
+    "directives.hf",
     "scanner.hf",
     "lexer.hf",
     "expression.hf",

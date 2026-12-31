@@ -69,8 +69,27 @@ LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
 _INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(.+?)\s*)?\]")
 _MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
 
-# Data directives and their byte widths.
-_DATA_WIDTHS: Final = frozendict({".byte": 1, ".half": 2, ".word": 4, ".dword": 8})
+# Match the input slots of the HoldFast directive planner.
+_DIRECTIVE_NAMES: Final = (
+    ".text .data .section .globl .global .type .size .equ .set .byte .half .word .dword "
+    ".ascii .asciz .string .space .zero .align .p2align .balign"
+)
+_DIRECTIVES: Final = frozendict[str, int](
+    (name, tag) for tag, name in enumerate(_DIRECTIVE_NAMES.split(), start=1)
+)
+_DIRECTIVE_ERRORS: Final = (
+    "no directive {0}",
+    "{0} takes no operands",
+    ".section takes a section name",
+    "no section {1}: the image has .text and .data",
+    "{0} takes one or more symbol names",
+    "{0} takes a name and a value",
+    "{0} takes at least one value",
+    "{0} takes at least one string",
+    "{0} takes a size and no fill value",
+    "{0} takes a boundary",
+    "{0} takes only a boundary; explicit fill is unsupported",
+)
 
 _ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
 
@@ -177,61 +196,48 @@ class Assembler:
             self.items.append(AssemblyItem("insn", lineno, self.section, text=head, args=args))
 
     def _directive(self, name: str, args: list[str], lineno: int) -> None:
-        if name in (".text", ".data"):
-            if args:
-                raise self._error(lineno, f"{name} takes no operands")
+        tag = _DIRECTIVES.get(name, 0)
+        first = args[0] if args else ""
+        valid = True
+        if tag in (4, 5, 8, 9):
+            names = args if tag <= 5 else args[:1]
+            valid = all(s != "." and re.fullmatch(_NAME, s) for s in names)
+        action = _encoding.Directive(tag, len(args), first in (".text", ".data"), valid)
+        if action < len(_DIRECTIVE_ERRORS):
+            raise self._error(lineno, _DIRECTIVE_ERRORS[action].format(name, first))
+        if action == 11:
             self.section = name
-        elif name == ".section":
-            if not args:
-                raise self._error(lineno, ".section takes a section name")
-            if args[0] not in (".text", ".data"):
-                raise self._error(lineno, f"no section {args[0]}: the image has .text and .data")
-            self.section = args[0]
-        elif name in (".globl", ".global"):
-            if not args or any(not re.fullmatch(_NAME, s) or s == "." for s in args):
-                raise self._error(lineno, f"{name} takes one or more symbol names")
+        elif action == 12:
+            self.section = first
+        elif action == 13:
             self.global_symbols.update(args)
-        elif name in (".type", ".size"):
-            pass
-        elif name in (".equ", ".set"):
-            if len(args) != 2 or not re.fullmatch(_NAME, args[0]) or args[0] == ".":
-                raise self._error(lineno, f"{name} takes a name and a value")
-            self.constant_lines.setdefault(args[0], []).append(lineno)
-            self.items.append(
-                AssemblyItem("equ", lineno, self.section, text=args[0], args=args[1:])
-            )
-        elif name in _DATA_WIDTHS:
-            if not args:
-                raise self._error(lineno, f"{name} takes at least one value")
-            width = _DATA_WIDTHS[name]
-            self.items.append(
-                AssemblyItem(
-                    "data", lineno, self.section, text=name, args=args, size=width * len(args)
-                )
-            )
-        elif name in (".ascii", ".asciz", ".string"):
-            if not args:
-                raise self._error(lineno, f"{name} takes at least one string")
-            # Terminate each argument separately. `.asciz "a", "b"` emits `a\0b\0`.
-            tail = b"" if name == ".ascii" else b"\0"
+        elif action == 14:
+            return
+        elif action == 15:
+            self.constant_lines.setdefault(first, []).append(lineno)
+            self.items.append(AssemblyItem("equ", lineno, self.section, text=first, args=args[1:]))
+        elif action in (16, 17):
+            # Terminate each argument separately, including empty strings.
+            tail = b"\0" if action == 17 else b""
             blob = b"".join(_string(a, lineno, self) + tail for a in args)
             self.items.append(
                 AssemblyItem("data", lineno, self.section, text=name, payload=blob, size=len(blob))
             )
-        elif name in (".space", ".zero"):
-            if len(args) != 1:
-                raise self._error(lineno, f"{name} takes a size and no fill value")
+        elif action == 18:
             self.items.append(AssemblyItem("space", lineno, self.section, args=args))
-        elif name in (".align", ".p2align", ".balign"):
-            if not args:
-                raise self._error(lineno, f"{name} takes a boundary")
-            if len(args) != 1:
-                raise self._error(
-                    lineno, f"{name} takes only a boundary; explicit fill is unsupported"
-                )
+        elif action == 19:
             self.items.append(AssemblyItem("align", lineno, self.section, text=name, args=args))
         else:
-            raise self._error(lineno, f"no directive {name}")
+            self.items.append(
+                AssemblyItem(
+                    "data",
+                    lineno,
+                    self.section,
+                    text=name,
+                    args=args,
+                    size=(action - 20) * len(args),
+                )
+            )
 
     def _error(self, lineno: int, message: str) -> AsmError:
         return AsmError(message, source=self.name, line=lineno)
@@ -413,7 +419,7 @@ class Assembler:
             if item.payload is not None:
                 out[offset : offset + item.size] = item.payload
                 return
-            width = _DATA_WIDTHS[item.text]
+            width = item.size // len(item.args)
             mask = (1 << (8 * width)) - 1
             for i, arg in enumerate(item.args):
                 value = self._eval(arg, item, item.address + i * width)

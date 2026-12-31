@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: Apache-2.0
+module Layout;
+
+public bool advance_spec(Nat baseAddress, Nat here, Nat size, Nat budget, Nat host)
+{
+    let result = Advance(baseAddress, here, size, budget, host);
+    let endAddress = here + size;
+    let space = 18_446_744_073_709_551_616;
+    if ((budget == 0 || endAddress <= baseAddress + budget) &&
+        here < space && endAddress <= space && endAddress <= baseAddress + host)
+    {
+        return result == endAddress + 7;
+    }
+    else { return result < 7; }
+}
+
+// An alignment need not be a power of two.
+public bool padding_spec(Nat here, Nat width)
+{
+    let pad = Padding(here, width);
+    return width == 0 || (pad < width && (here + pad) % width == 0);
+}
+
+public bool padding_minimal(Nat here, Nat width, Nat other) =>
+    width == 0 || (here + other) % width != 0 || Padding(here, width) <= other;

@@ -4,5 +4,5 @@ include scripts/qualify_holdfast.py scripts/generate_holdfast.py
 include scripts/sync.py scripts/check_holdfast.py scripts/assemble_holdfast.py
 include scripts/holdfast-revision
 include src/holdfast/*.hf
-include tests/proofs/*Proofs.v
+include tests/proofs/*.hf
 include uv.lock
