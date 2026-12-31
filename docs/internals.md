@@ -11,14 +11,15 @@ bindings. You only need a HoldFast checkout to
 The [source scanner](../src/holdfast/scanner.hf) handles quote escapes, nested
 parentheses, operand delimiters and both comment forms. The host skips
 ordinary runs in one transition and uses built-in splits for simple lines.
-The string and character decoders share an escape mapping. An unknown
-escape drops the backslash and keeps the next character. String runs
-without backslashes bypass escape processing.
+HoldFast classifies the punctuation for those operations, checks string
+boundaries and validates each escape. Strings and characters share an
+escape mapping. An unknown escape drops the backslash and keeps the next
+character.
 
 The [directive planner](../src/holdfast/directives.hf) checks operand counts,
 selects diagnostics and returns the section, symbol or payload action.
-The host recognizes spellings, checks names against the lexer alphabet
-and applies the action. Each data action carries its byte width.
+It supplies the spellings and the number of names to check against the
+lexer alphabet. Each numeric data action carries its byte width.
 
 ## Evaluate expressions
 
@@ -28,8 +29,9 @@ and whitespace. The host preserves each source character's position and
 classifies non-ASCII characters as decimal, whitespace or other.
 The bounded lexer marks the longest accepted prefix directly in a
 scratch buffer. Both paths preserve the original spelling and offending
-suffix. The generated binding skips long runs using self-loops from the
-same table. Labels and register operands use its ASCII name alphabet.
+suffix. Python compiles the transitions into a prefix pattern, repeating
+self-loops and trying longer continuations before accepting a token.
+Labels and register operands use the same ASCII name alphabet.
 
 The [expression machine](../src/holdfast/expression.hf) chooses when to push
 or reduce an operator, close a group or report a syntax error. Prefix
@@ -43,9 +45,10 @@ error.
 
 The host caches short token sequences without caching symbol values.
 Single leaves need no stacks. For other expressions the host supplies
-two stacks, bitwise operations and shifts. The explicit nesting budget
-uses the interpreter recursion limit. Each pending operator costs one
-level, each parenthesis pair costs two, and the outer level costs one.
+two stacks, bitwise operations and shifts. HoldFast tracks nesting cost
+in each operator frame against the interpreter recursion limit.
+Each pending operator costs one level, each parenthesis pair costs two,
+and the outer level costs one.
 The cutoff no longer depends on how many Python frames the caller used.
 
 ## Plan instructions and place sections
@@ -55,27 +58,44 @@ sequence. For `li` it rounds signed low fields, folds trailing zeroes
 into each shift, skips zero addends and stops at a signed 32-bit base.
 Three reductions suffice for any 64-bit value. For `la` it checks the
 signed high and low displacement window before emitting the two parts.
-The adapter unpacks each 23-bit record into an opcode and its operands.
-It caches immutable `li` plans and computes slot geometry on first use.
+During provisional layout, a target outside that window gets a zero
+displacement so the planner can reserve both instructions. The strict
+pass rejects any remaining overflow. The planner specifies the opcode
+and register inputs for each 23-bit record.
+Python caches immutable `li` plans and computes slot geometry on first use.
 
 The [fixed templates](../src/holdfast/pseudo.hf) select the opcode, operand
 order, literal arguments and register, CSR or expression inputs for
-each single-instruction alias. The host decodes each template once
+each single-instruction alias. HoldFast counts uses of each source
+operand and rejects gaps and duplicates. The host decodes each template once
 and resolves its arguments in output order. This preserves which
 operand a diagnostic names when both reversed branch sources are
-invalid. The ordering-set function handles repeated letters and the
-bare `fence` default.
+invalid. The ordering-set functions handle repeated letters, the bare
+`fence` default and the switch to expression evaluation.
+
+The [assembly rules](../src/holdfast/assembly.hf) protect imported names,
+reject duplicate labels and select the assignment visible at a use site.
+An assignment can refer to an earlier value of the same name. Without a
+preceding assignment, the first definition supplies the forward reference.
+Python indexes definitions by line and sorts dependencies. HoldFast
+selects the source of a value and allows a missing symbol to stand for
+zero only during provisional layout.
 
 The [section planner](../src/holdfast/layout.hf) advances each section cursor,
 including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
 preserve the diagnostic order for budgets, alignment and address limits.
+After each provisional pass, HoldFast checks whether both labels and
+assignment addresses have stabilized. An eighth unsettled pass fails.
+During emission it counts whole instructions for executable padding and
+truncates signed data to the directive's width.
 
 ## Look up registers and parse operands
 
 The [register planner](../src/holdfast/registers.hf) generates integer,
 capability, and vector register names, ABI aliases, named control and
-status registers, and special capability registers. Each record stores
+status registers, and special capability registers. It also provides
+the canonical ABI name for each integer register. Each record stores
 the ASCII name above a 12-bit register number. A zero record ends each
 bank. Python indexes these records once for constant-time lookup.
 
@@ -88,8 +108,11 @@ errors. A missing base register takes priority over a forbidden offset.
 
 ## Check fields and encode operands
 
-The [field validator](../src/holdfast/layout.hf) checks the operand width and
-alignment and reserves each slice against two maps of occupied bits.
+The [table and field validator](../src/holdfast/layout.hf) checks the version,
+row count and reserved `fence` name. It supplies the authored fence fields
+and checks fixed patterns, slot names and guard declarations. After
+checking operand width and alignment, it reserves each slice against
+two maps of occupied bits.
 One starts with the fixed instruction bits. The other starts with the
 implicit zeroes below the operand alignment. Reserving a field requires
 equal widths and a free run in both maps. The host caches only accepted
@@ -115,8 +138,9 @@ checks table and load extents and enforces the fixed-image permission
 rules. The writer shares each placement between both headers. HoldFast
 packs the ELF file header, program headers, section headers and symbol
 entries as little-endian records. Each step prepends a 64-bit word.
-The host checks string and symbol indices before packing and converts
-the result to a fixed number of bytes.
+HoldFast checks index bounds, selects symbol binding and decodes the
+fields in the 64-bit words supplied by Python. It validates the extent
+and alignment of an instruction lookup within the selected region.
 For a named read-only section, the policy distinguishes disjoint,
 duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
@@ -124,10 +148,10 @@ natural numbers, so the last byte of the 64-bit address space is usable.
 
 ## What Python handles
 
-The host still parses tables, classifies Unicode, indexes
-guard alternatives, resolves symbols, iterates layout, sorts
-segments, compares the loaded bytes, decodes ELF fields and assembles
-the packed records and payloads into an image.
+The host parses JSON, classifies Unicode, stores symbol and guard
+indices, iterates over the source items and runs the layout passes.
+It sorts segments, compares the loaded bytes and assembles the packed
+records and payloads into an image.
 Python also supplies package imports, the CLI, build tools and tests.
 The pure compiler supports natural numbers and Booleans.
 A standalone port also needs host interfaces for text, files and

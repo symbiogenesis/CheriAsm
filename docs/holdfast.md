@@ -29,8 +29,13 @@ from the CheriAsm root.
 Edit the relevant `.hf` source in [src/holdfast](../src/holdfast).
 The [generator](../scripts/generate_holdfast.py)
 checks each module with HoldFast's `check_source` and passes the result
-to `toolchain.pure_host.emit`. It records the source digests in the
-generated module. Commit the regenerated module with the sources.
+to `toolchain.pure_host.emit`. It records the source digests and builds
+spelling tables from checked functions that take no arguments and return
+`Nat`. In `directives.hf`, `DotP2align` supplies the tag for `.p2align`.
+In `pseudo.hf`, `ExpandMv` supplies the template for `mv` and `OpcodeAddi`
+identifies its destination instruction. The `Form` prefix in `immediate.hf`
+identifies opcodes used by `li` and `la`.
+Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
