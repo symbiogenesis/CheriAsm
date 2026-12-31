@@ -21,6 +21,7 @@ mirror = "LICENSE"
 ".toml" = ["# {}"]
 
 [exempt]
+"holdfast-revision" = "The pin must contain a single Git revision with a trailing newline."
 "LICENSE" = "Keep the distributed license identical to the text in LICENSES."
 "NOTICE" = "Ship the attribution verbatim."
 "py.typed" = "Keep the typing marker empty."

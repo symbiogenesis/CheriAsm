@@ -287,3 +287,68 @@ public Nat ExprBinary(Nat token, bool firstNegative, Nat first, bool secondNegat
         }
     }
 }
+
+// Branch guards apply to the exact PC-relative displacement before any
+// field masking. Target and PC may have either sign and arbitrary width.
+public Nat Displacement(bool targetNegative, Nat target, bool pcNegative, Nat pc) =>
+    Sum(targetNegative, target, !pcNegative, pc);
+
+// Reverse a fitted pattern into the same signed code used by source
+// guards. Zero is reserved for a rejected or incomplete field read.
+public Nat ReadOperand(Nat span, bool isSigned, Nat pattern)
+{
+    if (pattern >= span)
+    {
+        return 0;
+    }
+    else
+    {
+        if (isSigned && pattern >= span / 2)
+        {
+            return SignedValue(true, Nat.SaturatingSub(span, pattern));
+        }
+        else
+        {
+            return SignedValue(false, pattern);
+        }
+    }
+}
+
+// Each reviewed rule has one or two alternatives. Larger sets supply
+// the lower-bound candidate in both slots or zero if there is none.
+// A failed field read must also fail an exclusion rule.
+public Nat Permit(bool inclusion, Nat code, Nat first, Nat second)
+{
+    let primary = code == first;
+    if (code >= 16 && inclusion == (primary || code == second))
+    {
+        return 1;
+    }
+    else
+    {
+        return 0;
+    }
+}
+
+// Alignment errors take precedence over range errors. Otherwise pack
+// the absolute lower bound and the greatest aligned value into two
+// 32-bit digits. Bias by one to distinguish the misalignment result.
+public Nat OperandLimits(Nat span, Nat alignment, bool isSigned, Nat magnitude)
+{
+    if (alignment == 0 || magnitude % alignment != 0)
+    {
+        return 0;
+    }
+    else
+    {
+        if (isSigned)
+        {
+            let half = span / 2;
+            return 1 + half * 4_294_967_296 + Nat.SaturatingSub(half, alignment);
+        }
+        else
+        {
+            return 1 + Nat.SaturatingSub(span, alignment);
+        }
+    }
+}

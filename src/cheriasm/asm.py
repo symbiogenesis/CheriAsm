@@ -604,17 +604,12 @@ def _value(token: Token, asm: Assembler, item: AssemblyItem, here: int) -> int:
         raise asm._error(item.line, f"invalid integer literal {text!r}") from None
 
 
-def _signed(plan: int) -> int:
-    magnitude = (plan - 16) >> 1
-    return -magnitude if plan & 1 else magnitude
-
-
 def _binary(op: int, left: int, right: int, asm: Assembler, line: int) -> int:
     plan = _encoding.ExprBinary(
         op, left < 0, abs(left), right < 0, abs(right), asm.strict, asm.section_limit is not None
     )
     if plan >= 16:
-        return _signed(plan)
+        return dialect._signed(plan)
     if plan >= len(_BIT_OPS):
         raise asm._error(line, _ARITHMETIC_ERRORS[plan - len(_BIT_OPS)])
     try:
@@ -659,7 +654,9 @@ def _expression(text: str, asm: Assembler, item: AssemblyItem, here: int) -> int
             groups -= 1
         elif action == 3:
             value = values[-1]
-            values[-1] = _signed(_encoding.ExprUnary(operators.pop(), value < 0, abs(value)))
+            values[-1] = dialect._signed(
+                _encoding.ExprUnary(operators.pop(), value < 0, abs(value))
+            )
             continue
         elif action == 4:
             right = values.pop()
@@ -780,7 +777,7 @@ def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     if len(item.args) != 2:
         raise asm._error(item.line, "la takes a register and a symbol")
     cd = asm._register(item.args[0], item)
-    delta = asm._eval(item.args[1], item, pc) - pc
+    delta = dialect._displacement(asm._eval(item.args[1], item, pc), pc)
     plan = asm.isa._address_plan(delta)
     if not plan:
         if asm.strict:

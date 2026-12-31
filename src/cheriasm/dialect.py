@@ -3,6 +3,7 @@
 """Load an explicit generated table and supply the authored fence instruction."""
 
 import json
+from bisect import bisect_left
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
@@ -155,6 +156,20 @@ class Require:
     operand: str
     values: tuple[int, ...]
     guard: str
+
+    @cached_property
+    def _codes(self) -> tuple[int, ...]:
+        """Keep both common guard alternatives in one call, index larger sets once."""
+        return tuple(sorted(_encoding.SignedValue(v < 0, abs(v)) for v in self.values))
+
+    def _permits(self, code: int) -> bool:
+        choices = self._codes
+        if len(choices) <= 2:
+            first, second = choices[0], choices[-1]
+        else:
+            index = bisect_left(choices, code)
+            first = second = choices[index] if index < len(choices) else 0
+        return bool(_encoding.Permit(self.kind == "in", code, first, second))
 
 
 @dataclass(frozen=True)
@@ -341,11 +356,8 @@ def matches_encoding(row: Row, word: int) -> bool:
         # Reverse the units to unpack disjoint source fields with the same operation.
         for source, radix, destination in slot._fields:
             value = _encoding.Insert(value, word, destination, radix, source)
-        if value >= 1 << slot.width:
-            return False
-        if slot.signed and value & (1 << (slot.width - 1)):
-            value -= 1 << slot.width
-        if (value in requirement.values) != (requirement.kind == "in"):
+        code = _encoding.ReadOperand(1 << slot.width, slot.signed, value)
+        if not requirement._permits(code):
             return False
     return True
 
@@ -359,18 +371,18 @@ def _operand_text(slot: Slot, value: int) -> str:
 
 def _refusal(slot: Slot, value: int) -> AsmError:
     """Explain a rejected operand without converting unbounded integers to decimal."""
-    if slot.align > 1 and value % slot.align:
+    limits = _encoding.OperandLimits(1 << slot.width, slot.align, slot.signed, abs(value))
+    if not limits:
         return AsmError(f"{_operand_text(slot, value)} is not a multiple of {slot.align}")
-    span = 1 << slot.width
-    low = -(span // 2) if slot.signed else 0
-    high = low + span - slot.align
+    magnitude, high = divmod(limits - 1, 1 << 32)
+    low = -magnitude
     return AsmError(f"{_operand_text(slot, value)} is outside [{low}, {high}]")
 
 
 def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
     """Check constraints on the signed or unsigned operand before masking."""
     for want in row.requires:
-        if slot.name != want.operand or (value in want.values) == (want.kind == "in"):
+        if slot.name != want.operand or want._permits(_encoding.SignedValue(value < 0, abs(value))):
             continue
         spelled = ", ".join(str(v) for v in want.values)
         limit = "no" if want.kind == "ne" else "only"
@@ -378,6 +390,15 @@ def _required(row: Row, mnemonic: str, slot: Slot, value: int) -> None:
             f"{mnemonic} takes {limit} {slot.name} of {spelled}: the "
             f"model decodes it only `when {want.guard}`"
         )
+
+
+def _signed(plan: int) -> int:
+    magnitude = (plan - 16) >> 1
+    return -magnitude if plan & 1 else magnitude
+
+
+def _displacement(target: int, pc: int) -> int:
+    return _signed(_encoding.Displacement(target < 0, abs(target), pc < 0, abs(pc)))
 
 
 # Layout can revisit the same immediate many times. Cache only immutable plans.
@@ -428,7 +449,7 @@ class Dialect:
             if type(given) is not int:
                 raise AsmError(f"{mnemonic} operand {slot.name} must be an integer")
             # A guard on a target applies to the encoded displacement.
-            operand = given - pc if slot.kind == "sym" else given
+            operand = _displacement(given, pc) if slot.kind == "sym" else given
             if row.requires:
                 _required(row, mnemonic, slot, operand)
             word = self._insert_operand(word, slot, operand)

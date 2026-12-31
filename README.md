@@ -65,6 +65,14 @@ implicit zeroes below the operand alignment. Reserving a field requires
 equal widths and a free run in both maps. The host caches only accepted
 reservations and requires complete coverage before admitting the row.
 
+The [operand functions](scripts/expression.hf) subtract the PC before
+applying a target guard. Guards compare exact signed values before field
+masking. Reverse matching sign-extends a recovered pattern and refuses a
+failed read even for an exclusion rule. Both consumer tables need at most
+two alternatives per rule. Longer lists use a sorted index and binary
+search to select the candidate for HoldFast to compare. Misalignment
+takes precedence over the diagnostic for an out-of-range operand.
+
 The [immediate planner](scripts/immediate.hf) chooses the instruction
 sequence. For `li` it rounds signed low fields, folds trailing zeroes
 into each shift, skips zero addends and stops at a signed 32-bit base.
@@ -114,8 +122,8 @@ duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
 natural numbers, so the last byte of the 64-bit address space is usable.
 
-The host still parses tables and directives, lexes expressions, applies operand guards,
-resolves symbols and PC-relative targets, iterates layout, sorts
+The host still parses tables and directives, lexes expressions, indexes
+guard alternatives, resolves symbols, iterates layout, sorts
 segments, compares the loaded bytes and reads and writes ELF records.
 Python also supplies package imports, the CLI, build tools and tests.
 The pure compiler supports natural numbers and Booleans.
@@ -131,8 +139,8 @@ generated module. Commit the regenerated module with the sources.
 Consumers verify the module through the same inventory as the rest
 of the package.
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/2645cd3cb732c54ca25a63a013f1cd805fb4be3b)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/2645cd3cb732c54ca25a63a013f1cd805fb4be3b/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/a2e4324b80bf990756b680ef734391a944af3c00)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/a2e4324b80bf990756b680ef734391a944af3c00/tools/README.md#native-tooling).
 The adapter imports the checkout's Python code and uses its pure evaluator
 internals. The linked revision was tested with Python 3.15.3 and WSL.
 From a CheriAsm checkout next to HoldFast, run the first command
@@ -258,6 +266,18 @@ and HoldFast checkouts with the Linux or WSL prerequisites above. From CheriAsm 
 python3 -B scripts/check_holdfast.py --qualify --holdfast-root ../HoldFast --freehold-root ../FreeHold
 ```
 
+Qualification requires Git and the checkout root at the exact
+[HoldFast revision](scripts/holdfast-revision). Before loading the
+compiler and again at completion, it checks the commit and rejects
+staged, modified or untracked files under `tools/`. Ignored build
+caches are allowed. The report records the commit and pin digest.
+
+To update HoldFast, review the compiler and tool changes, replace the
+pin with the full lowercase Git commit ID and one LF, and update both
+checkout links above. Regenerate the bindings and run the tests and
+`--qualify` using a clean checkout of that commit. Review any change
+to the consumer tables separately.
+
 [Qualification](scripts/qualify_holdfast.py) requires both consumers'
 `tools/generated/dialect-table.json` files. It checks the SHA-256 of each
 snapshot against its own reviewed digest. After a table changes, review
@@ -319,6 +339,14 @@ encoding, addition, prefix operations and floor division with remainder.
 The complete stack machine, lexer and host primitives remain outside
 these proofs.
 
+The guard checks compare both decision directions with the [previous
+assembler](https://github.com/symbiogenesis/CheriAsm/tree/4e35d6a7654195c275b2127ba7c211089feb74e3).
+They vary PC, displacement, sign, alignment, rule polarity, duplicates
+and large alternatives. Every four-bit pattern is checked. The proofs
+cover exact displacement subtraction, signed pattern recovery and the
+two-candidate rule decision. The host index and supplied slot geometry
+remain outside these proofs.
+
 The ELF checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
@@ -337,12 +365,13 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/5` JSON with the input,
+A successful run writes `cheriasm-packing/6` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host
 tools. The field sweep samples combinations of operands. All three paths
-share table parsing, guard and PC handling, the assembler and ELF writer.
+share table parsing, the generated guard and PC bindings, the assembler
+and ELF writer.
 The host emitter, pseudoinstruction plans, native equivalence and
 execution under Sail remain outside the proofs.
 
