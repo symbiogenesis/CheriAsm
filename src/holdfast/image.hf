@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted for CheriAsm from HoldFast and FreeHold.
+module Image;
+import Host;
+
+// Both readers validate the file header and program table. Only named
+// section lookup needs a section table.
+private Host._Header ReadHeader(Bytes raw)
+{
+    if (len(raw) < Host.EHDR_SIZE) { Host._fail("ELF header is truncated"); }
+    let (ident, _, target, entry, phoff, shoff, sizes, numbers) =
+        Host._ELF_HEADER.unpack_from(raw);
+    let end = Host._encoding.ProgramTable(ident, target, sizes, numbers, phoff, len(raw));
+    if (end == 0) { Host._fail("image must be an ELF64 RISC-V executable"); }
+    if (end == 1) { Host._fail("ELF program header table is invalid or truncated"); }
+    return Host._Header(entry, range(phoff, end, Host.PHDR_SIZE), shoff, numbers);
+}
+
+private Maybe<Host._ProgramHeader> LoadAt(Bytes raw, Int offset)
+{
+    let (tag, start, mapped, physical, stored, memory) =
+        Host._PROGRAM_HEADER.unpack_from(raw, offset);
+    let plan = Host._encoding.LoadHeader(tag, start, physical, stored, memory, len(raw));
+    if (plan == 1) { Host._fail("unexpected ELF load segment extent"); }
+    if (plan == 0) { return None; }
+    return Host._ProgramHeader(plan - 2, start, mapped, physical, stored, memory);
+}
+
+public Host.FixedElfLoads ReadFixedLoads(Bytes raw, bool allowEmpty)
+{
+    let header = ReadHeader(raw);
+    // Check every extent before enforcing fixed-image policy. Defer copying
+    // payload bytes until all nonempty loads are known to be disjoint.
+    var List<Host._ProgramHeader> programs = list();
+    foreach (let offset in header.programs)
+    {
+        let program = LoadAt(raw, offset);
+        if (program != None) { programs.append(program); }
+    }
+    if (len(programs) == 0) { Host._fail("ELF executable has no load segments"); }
+
+    var List<Host._ProgramHeader> loads = list();
+    foreach (let program in programs)
+    {
+        let status = Host._encoding.FixedLoad(program.physical, program.virtual,
+            program.file_size, program.memory_size, program.flags, allowEmpty);
+        if (status == 1) { Host._fail("unexpected ELF load segment extent"); }
+        if (status == 2) { Host._fail("unexpected ELF load segment permissions"); }
+        if (status == 0) { loads.append(program); }
+    }
+    loads.sort(key: Host._PHYSICAL);
+    foreach (let i in 1..len(loads))
+    {
+        let previous = loads[i - 1];
+        if (!Host._encoding.DisjointAfter(previous.physical, previous.memory_size,
+                                          loads[i].physical))
+        {
+            Host._fail("ELF load segments overlap");
+        }
+    }
+    var List<Host.LoadSegment> segments = list();
+    foreach (let load in loads)
+    {
+        let data = Host._slice(raw, load.offset, load.offset + load.file_size);
+        segments.append(Host.LoadSegment(load.physical, load.flags, data));
+    }
+    return Host.FixedElfLoads(header.entry, tuple(segments));
+}
+
+public Host.ExecutableImage Executable(Host.FixedElfLoads loads)
+{
+    let executable = Host._encoding.Permissions(false, true, true);
+    var List<type (Int, Bytes)> regions = list();
+    foreach (let segment in loads.segments)
+    {
+        if (segment.flags == executable)
+        {
+            regions.append((segment.address, segment.data));
+        }
+    }
+    return Host.ExecutableImage(tuple(regions));
+}
+
+// The index is the insertion point after all regions starting at or below pc.
+public Maybe<Int> Instruction(Host.ExecutableImage image, Int pc, Int index)
+{
+    if (index == 0) { return None; }
+    let (address, data) = image.regions[index - 1];
+    let end = Host._encoding.InstructionEnd(pc, address, len(data));
+    if (end == 0) { return None; }
+    return int.from_bytes(Host._slice(data, end - 4, end), "little");
+}
+
+private Host._SectionHeader SectionAt(Bytes raw, Int shoff, Int index)
+{
+    let (tag, flags, address, offset, size) =
+        Host._SECTION_HEADER.unpack_from(raw, shoff + index * Host.SHDR_SIZE);
+    return Host._SectionHeader(tag, flags, address, offset, size);
+}
+
+private Host._SectionHeader FindSection(Bytes raw, Host._Header header, Text name)
+{
+    let table = Host._encoding.SectionTable(header.numbers, header.shoff, len(raw));
+    if (table == 0) { Host._fail("ELF section header table is invalid or truncated"); }
+    let (names, count) = divmod(table, 65536);
+    let strings = SectionAt(raw, header.shoff, names);
+    let start = strings.offset;
+    let end = start + strings.size;
+    if (!Host._encoding.NameTable(strings.tag, start, strings.size, len(raw)))
+    {
+        Host._fail("invalid ELF section-name string table");
+    }
+    if (strings.size == 0 || raw[start] != 0 || raw[end - 1] != 0)
+    {
+        Host._fail("ELF section-name string table must start and end with NUL");
+    }
+    let needle = name.encode() + bytes(1);
+    var Maybe<Host._SectionHeader> selected = None;
+    foreach (let i in 0..count)
+    {
+        let section = SectionAt(raw, header.shoff, i);
+        let location = Host._encoding.NameOffset(section.tag, start, strings.size);
+        if (location == 0) { Host._fail("ELF section name is outside the string table"); }
+        if (raw.startswith(needle, location, end))
+        {
+            if (selected != None)
+            {
+                Host._fail("ELF must contain exactly one " + name + " section");
+            }
+            selected = section;
+        }
+    }
+    if (selected == None) { Host._fail("ELF must contain exactly one " + name + " section"); }
+    return selected;
+}
+
+public Host.Section ReadOnlySection(Bytes raw, Text name)
+{
+    if (Host._contains(name, chr(0))) { Host._fail("ELF section name contains NUL"); }
+    let header = ReadHeader(raw);
+    let section = FindSection(raw, header, name);
+    let size = section.size;
+    let address = section.address;
+    let status = Host._encoding.ReadOnly(section.tag, section.flags, address, section.offset,
+                                        size, len(raw));
+    if (status == 1)
+    {
+        Host._fail("ELF " + name + " section must be allocated, read-only and non-executable");
+    }
+    if (status == 2) { Host._fail("ELF " + name + " section wraps its physical address extent"); }
+    if (status != 0) { Host._fail("ELF extent exceeds the image bytes"); }
+
+    // A second load can overwrite a validated section. Inspect all headers,
+    // including loads whose zero-filled tail overlaps the section.
+    let window = memoryview(raw);
+    let data = Host._slice(window, section.offset, section.offset + size);
+    var bool loaded = false;
+    foreach (let offset in header.programs)
+    {
+        let program = LoadAt(raw, offset);
+        if (program == None) { continue; }
+        let carrier = Host._encoding.Carrier(address, size, program.physical, program.memory_size,
+            program.file_size, program.flags, program.offset, loaded);
+        if (carrier == 0) { continue; }
+        if (carrier == 1) { Host._fail("ELF load segments overlap " + name); }
+        if (carrier == 2)
+        {
+            Host._fail("ELF " + name + " needs a complete read-only, non-executable load segment");
+        }
+        let start = carrier - 3;
+        if (start != section.offset && Host._slice(window, start, start + size) != data)
+        {
+            Host._fail("ELF load segment substitutes " + name + " bytes");
+        }
+        loaded = true;
+    }
+    if (!loaded) { Host._fail("ELF " + name + " is not physically loaded"); }
+    return Host.Section(name, address, bytearray(data));
+}
+
+// Build file and section headers from the same ordered payload plan.
+private Unit CheckAddress(Int address, Text label)
+{
+    if (!Host._integer(address) || address < 0 || !Host._encoding.PhysicalExtent(address, 1))
+    {
+        Host._fail("ELF " + label + " address must be an unsigned 64-bit integer");
+    }
+}
+
+private Int AddName(Buffer strings, Text name)
+{
+    if (Host._contains(name, chr(0))) { Host._fail("ELF name contains NUL: " + Host._repr(name)); }
+    if (len(name) == 0) { return 0; }
+    let offset = Host._index32(len(strings));
+    strings.extend(name.encode());
+    strings.append(0);
+    return offset;
+}
+
+// The symbol table starts with the null symbol, followed by locals and
+// globals in lexical order within each group. The first global index is
+// shared by the symbol records and the table's section header.
+private (Buffer, Buffer, Int) SymbolTables(Host._Symbols symbols, Maybe<Host._Exports> exports,
+                                          Map<Text, Int> indices)
+{
+    var Set<Text> localNames = set();
+    if (exports != None) { localNames = symbols.keys() - exports; }
+    let firstGlobal = Host._index32(1 + len(localNames));
+    let ordered = sorted(localNames) + sorted(symbols.keys() - localNames);
+    let symtab = bytearray(Host.SYM_SIZE);
+    let strtab = bytearray(1);
+    var Int index = 1;
+    foreach (let name in ordered)
+    {
+        let (sectionName, value) = symbols[name];
+        let packed = Host._encoding.SymbolRecord(AddName(strtab, name), index,
+                                                firstGlobal, indices[sectionName], value);
+        symtab.extend(packed.to_bytes(Host.SYM_SIZE, "little"));
+        index += 1;
+    }
+    return (symtab, strtab, firstGlobal);
+}
+
+// Plan padding and retain payload references for one final copy.
+private Int Place(List<Host._Block> parts, Int cursor, Host._Block blob, bool loadable)
+{
+    let offset = Host._encoding.AlignFile(cursor, loadable);
+    parts.append(bytes(offset - cursor));
+    parts.append(blob);
+    return offset;
+}
+
+public Bytes ElfBytes(Host._Sections inputs, Host._Symbols symbols, Int entry,
+                      Maybe<Host._Exports> exports)
+{
+    CheckAddress(entry, "entry");
+    // A symbol in an omitted section would be emitted as SHN_UNDEF.
+    var Set<Text> named = set();
+    foreach (let binding in symbols.values()) { named.add(binding[0]); }
+    var List<Host._InputSection> sections = list();
+    foreach (let section in inputs)
+    {
+        if (len(section.data) != 0 || Host._contains(named, section.name))
+        {
+            sections.append(section);
+        }
+    }
+
+    var Int cursor = Host._encoding.FileLayout(len(sections));
+    if (cursor == 0) { Host._fail("too many ELF sections for ordinary section numbering"); }
+    let tables = (".symtab", ".strtab", ".shstrtab");
+    var Map<Text, Int> indices = dict();
+    foreach (let section in sections)
+    {
+        CheckAddress(section.addr, "section " + section.name);
+        if (!Host._encoding.PhysicalExtent(section.addr, len(section.data)))
+        {
+            Host._fail("ELF " + section.name + " section wraps its physical address extent");
+        }
+        if (Host._contains(tables, section.name) || Host._contains(indices, section.name))
+        {
+            Host._fail("duplicate or reserved ELF section name: " + section.name);
+        }
+        indices[section.name] = len(indices) + 1;
+    }
+    foreach (let name in symbols)
+    {
+        let (sectionName, value) = symbols[name];
+        CheckAddress(value, "symbol " + name);
+        if (!Host._contains(indices, sectionName))
+        {
+            Host._fail("symbol " + name + " is in no emitted section");
+        }
+    }
+
+    let shstrtab = bytearray(1);
+    var List<Int> offsets = list();
+    foreach (let section in sections) { offsets.append(AddName(shstrtab, section.name)); }
+    let symName = AddName(shstrtab, tables[0]);
+    let strName = AddName(shstrtab, tables[1]);
+    let shstrName = AddName(shstrtab, tables[2]);
+    let (symtab, strtab, firstGlobal) = SymbolTables(symbols, exports, indices);
+
+    var List<Host._Block> parts = list();
+    var List<Host._Block> payloads = list();
+    var List<Int> headers = list();
+    // Reserve the file header until its section table offset is known.
+    parts.append(bytes());
+    headers.append(0);
+    foreach (let i in 0..len(sections))
+    {
+        let section = sections[i];
+        let size = len(section.data);
+        let offset = Place(payloads, cursor, section.data, true);
+        cursor = offset + size;
+        // The physical address may have less alignment than the file offset.
+        let alignment = Host._encoding.SectionAlignment(section.addr);
+        let program = Host._encoding.ProgramRecord(section.p_flags, offset, section.addr,
+                                                   size, alignment);
+        parts.append(program.to_bytes(Host.PHDR_SIZE, "little"));
+        headers.append(Host._encoding.PayloadRecord(offsets[i], section.flags, section.addr,
+                                                    offset, size, alignment));
+    }
+
+    let symOffset = Place(payloads, cursor, symtab, false);
+    headers.append(Host._encoding.SymbolsRecord(symName, symOffset, len(symtab),
+                                               len(sections), firstGlobal));
+    let strOffset = Place(payloads, symOffset + len(symtab), strtab, false);
+    headers.append(Host._encoding.StringsRecord(strName, strOffset, len(strtab)));
+    let shstrOffset = Place(payloads, strOffset + len(strtab), shstrtab, false);
+    headers.append(Host._encoding.StringsRecord(shstrName, shstrOffset, len(shstrtab)));
+
+    let end = shstrOffset + len(shstrtab);
+    let shoff = Host._encoding.AlignFile(end, false);
+    let file = Host._encoding.FileRecord(entry, shoff, len(sections));
+    parts[0] = file.to_bytes(Host.EHDR_SIZE, "little");
+    parts.extend(payloads);
+    parts.append(bytes(shoff - end));
+    foreach (let packed in headers) { parts.append(packed.to_bytes(Host.SHDR_SIZE, "little")); }
+    return bytes().join(parts);
+}
