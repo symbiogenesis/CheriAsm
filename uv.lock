@@ -21,21 +21,21 @@ fanout = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "markguard", git = "https://github.com/symbiogenesis/MarkGuard.git?rev=452239846b5546dec1b22740ea5b3584c039f79e" },
+    { name = "markguard", git = "https://github.com/symbiogenesis/MarkGuard.git?rev=408239375b032687d58500a269580e4b1216eaf0" },
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
-fanout = [{ name = "gitfanout", git = "https://github.com/symbiogenesis/GitFanout.git?rev=3c00ddaa2eb086eb06b44cecf9fa26e600fe848d" }]
+fanout = [{ name = "gitfanout", git = "https://github.com/symbiogenesis/GitFanout.git?rev=cfdaf076fb4d1acac251501d7fff02560b01f983" }]
 
 [[package]]
 name = "gitfanout"
 version = "0.1.0"
-source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=3c00ddaa2eb086eb06b44cecf9fa26e600fe848d#3c00ddaa2eb086eb06b44cecf9fa26e600fe848d" }
+source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=cfdaf076fb4d1acac251501d7fff02560b01f983#cfdaf076fb4d1acac251501d7fff02560b01f983" }
 
 [[package]]
 name = "markguard"
 version = "0.1.0"
-source = { git = "https://github.com/symbiogenesis/MarkGuard.git?rev=452239846b5546dec1b22740ea5b3584c039f79e#452239846b5546dec1b22740ea5b3584c039f79e" }
+source = { git = "https://github.com/symbiogenesis/MarkGuard.git?rev=408239375b032687d58500a269580e4b1216eaf0#408239375b032687d58500a269580e4b1216eaf0" }
 
 [[package]]
 name = "ruff"
