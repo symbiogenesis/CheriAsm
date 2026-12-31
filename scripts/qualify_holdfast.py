@@ -666,8 +666,12 @@ def _check_pseudos(call: Callable[..., int] | None = None) -> dict[str, int | st
     for name, expand in sorted(asm.PSEUDO_INSTRUCTIONS.items()):
         if name in {"li", "la", "fence"}:
             continue
-        if call is not None and call(f"Expand{name.capitalize()}") != asm._TEMPLATES[name]:
-            raise ValueError(f"pseudoinstruction evaluator mismatch for {name}")
+        if call is not None:
+            plan = call(f"Expand{name.capitalize()}")
+            if plan != _encoding.TEMPLATES[name] or call(
+                "TemplateArity", plan
+            ) != _encoding.TemplateArity(plan):
+                raise ValueError(f"pseudoinstruction evaluator mismatch for {name}")
         for args in (
             [],
             ["cra"],
@@ -698,8 +702,12 @@ def _check_pseudos(call: Callable[..., int] | None = None) -> dict[str, int | st
         expected = mask or 15
         if unit._expand(item, PC) != [("fence", [expected, expected])]:
             raise ValueError(f"fence expansion changed for {mask}")
-        if call is not None and call("Ordering", *bits) != expected:
-            raise ValueError(f"fence evaluator mismatch for {mask}")
+        if call is not None:
+            state = 0
+            for letter in order * 2:
+                state = call("FenceStep", state, ord(letter))
+            if call("FenceDefault", state) != expected or call("FenceStep", state, 48) != 16:
+                raise ValueError(f"fence evaluator mismatch for {mask}")
     return {"accepted": len(plans) - refused, "refused": refused, "sha256": digest, "fences": 16}
 
 
@@ -1018,7 +1026,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
 
     directive, directive_translation = hf._evaluator(root, data["directives.hf"])
 
-    actions = (directive, {"Directive"})
+    actions = (directive, {"Directive", "NameCount"})
     scan = (scanner, {"ScanStep", "ScanEnd"})
     directives = _compare_modules(_check_directives, actions, scan)
     positions = _compare_modules(

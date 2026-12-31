@@ -52,6 +52,19 @@ def toolchain(root: Path) -> ModuleType:
     return pure
 
 
+def _spellings(names: list[str], prefix: str, table: str, *, dot: bool = False) -> str:
+    """Index nullary HoldFast declarations by their assembly spelling."""
+    entries: dict[str, str] = {}
+    for name in names:
+        if name.startswith(prefix):
+            spelling = ("." if dot else "") + name[len(prefix) :].lower()
+            if spelling in entries:
+                raise ValueError(f"duplicate {table} spelling {spelling}")
+            entries[spelling] = name
+    rows = (f'    "{key}": {value}(),' for key, value in entries.items())
+    return "\n".join([f"{table} = frozendict({{", *rows, "})\n"])
+
+
 def render(root: Path, data: dict[str, bytes]) -> bytes:
     pure = toolchain(root)
     host = import_module("toolchain.pure_host")
@@ -65,12 +78,20 @@ def render(root: Path, data: dict[str, bytes]) -> bytes:
     modules: list[str] = []
     for name in SOURCES:
         checked = pure.check_source(data[name])
+        nullary: list[str] = []
         for declaration in checked.module.declarations:
             function = declaration.name.text
             if function in functions:
                 raise ValueError(f"duplicate HoldFast function {function}")
             functions.add(function)
+            if not declaration.parameters and declaration.result == "Nat":
+                nullary.append(function)
         modules.append(host.emit(checked))
+        if name == "pseudo.hf":
+            modules.append(_spellings(nullary, "Expand", "TEMPLATES"))
+            modules.append(_spellings(nullary, "Opcode", "OPCODES"))
+        if name == "directives.hf":
+            modules.append(_spellings(nullary, "Dot", "DIRECTIVES", dot=True))
     return ("\n".join(header) + "\n\n\n" + "\n\n".join(modules)).encode()
 
 

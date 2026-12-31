@@ -78,14 +78,7 @@ _BANKS: Final = frozendict(
 _SPELLINGS: Final = frozendict({"": 0, "v0": 1, "v0.t": 2})
 _MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
 
-# Match the input slots of the HoldFast directive planner.
-_DIRECTIVE_NAMES: Final = (
-    ".text .data .section .globl .global .type .size .equ .set .byte .half .word .dword "
-    ".ascii .asciz .string .space .zero .align .p2align .balign"
-)
-_DIRECTIVES: Final = frozendict[str, int](
-    (name, tag) for tag, name in enumerate(_DIRECTIVE_NAMES.split(), start=1)
-)
+_DIRECTIVES: Final = _encoding.DIRECTIVES
 _DIRECTIVE_ERRORS: Final = (
     "no directive {0}",
     "{0} takes no operands",
@@ -207,10 +200,8 @@ class Assembler:
     def _directive(self, name: str, args: list[str], lineno: int) -> None:
         tag = _DIRECTIVES.get(name, 0)
         first = args[0] if args else ""
-        valid = True
-        if tag in (4, 5, 8, 9):
-            names = args if tag <= 5 else args[:1]
-            valid = all(s != "." and re.fullmatch(_NAME, s) for s in names)
+        names = _encoding.NameCount(tag, len(args))
+        valid = all(arg != "." and re.fullmatch(_NAME, arg) for arg in args[:names])
         action = _encoding.Directive(tag, len(args), first in (".text", ".data"), valid)
         if action < len(_DIRECTIVE_ERRORS):
             raise self._error(lineno, _DIRECTIVE_ERRORS[action].format(name, first))
@@ -837,43 +828,21 @@ def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
 
 
 # Decode fixed HoldFast templates once, independent of the selected table.
-_OPCODES: Final = (
-    "",
-    "addi",
-    "xori",
-    "sub",
-    "sltiu",
-    "sltu",
-    "csrrs",
-    "csrrw",
-    "cjal",
-    "cjalr",
-    "beq",
-    "bne",
-    "bge",
-    "blt",
-    "bltu",
-    "bgeu",
-)
+_OPCODES: Final = frozendict((code, name) for name, code in _encoding.OPCODES.items())
 _LITERALS: Final = (0, 1, -1)
 _INPUT_KINDS: Final = ("reg", "csr", "sym")
 
 
 def _fixed(plan: int) -> PseudoInstructionExpander:
+    count = _encoding.TemplateArity(plan)
+    if count > 3:
+        raise ValueError("invalid HoldFast pseudoinstruction")
     opcode, fields = divmod(plan, 4096)
+    name = _OPCODES[opcode]
     first, rest = divmod(fields, 256)
     second, third = divmod(rest, 16)
     selectors = (first, second, third) if third else (first, second)
-    if not 0 < opcode < len(_OPCODES) or not all(selectors):
-        raise ValueError("invalid HoldFast pseudoinstruction")
-    name = _OPCODES[opcode]
     sources = tuple(divmod(value, 4) for value in selectors)
-    inputs = sorted(index for index, _ in sources if index)
-    count = len(inputs)
-    if inputs != list(range(1, count + 1)) or any(
-        pos and kind >= len(_INPUT_KINDS) for pos, kind in sources
-    ):
-        raise ValueError("invalid HoldFast operand selector")
 
     # No operand parsing is needed for nop and ret. The caller owns the list.
     literals = tuple(_LITERALS[kind - 1] for _, kind in sources) if not count else ()
@@ -895,12 +864,12 @@ def _fixed(plan: int) -> PseudoInstructionExpander:
 
 
 def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
-    ordering = text.strip().lower()
-    if all(c in "iorw" for c in ordering):
-        return _encoding.Ordering(
-            "i" in ordering, "o" in ordering, "r" in ordering, "w" in ordering
-        )
-    return asm._eval(text, item, item.address)
+    mask = 0
+    for char in text.strip().lower():
+        mask = _encoding.FenceStep(mask, ord(char))
+        if mask == 16:
+            return asm._eval(text, item, item.address)
+    return _encoding.FenceDefault(mask)
 
 
 def _expand_fence(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
@@ -909,38 +878,11 @@ def _expand_fence(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
     return [("fence", [_fence_set(asm, item, text) for text in item.args or ("", "")])]
 
 
-_TEMPLATES: Final = frozendict[str, int | PseudoInstructionExpander](
-    {
-        "nop": _encoding.ExpandNop(),
-        "mv": _encoding.ExpandMv(),
-        "not": _encoding.ExpandNot(),
-        "neg": _encoding.ExpandNeg(),
-        "seqz": _encoding.ExpandSeqz(),
-        "snez": _encoding.ExpandSnez(),
-        "li": _expand_li,
-        "la": _expand_la,
-        "fence": _expand_fence,
-        "csrr": _encoding.ExpandCsrr(),
-        "csrw": _encoding.ExpandCsrw(),
-        "j": _encoding.ExpandJ(),
-        "call": _encoding.ExpandCall(),
-        "ret": _encoding.ExpandRet(),
-        "cjr": _encoding.ExpandCjr(),
-        "beqz": _encoding.ExpandBeqz(),
-        "bnez": _encoding.ExpandBnez(),
-        "blez": _encoding.ExpandBlez(),
-        "bgez": _encoding.ExpandBgez(),
-        "bltz": _encoding.ExpandBltz(),
-        "bgtz": _encoding.ExpandBgtz(),
-        "bgt": _encoding.ExpandBgt(),
-        "ble": _encoding.ExpandBle(),
-        "bgtu": _encoding.ExpandBgtu(),
-        "bleu": _encoding.ExpandBleu(),
-    }
-)
-
 PSEUDO_INSTRUCTIONS: Final[dict[str, PseudoInstructionExpander]] = {
-    name: _fixed(plan) if isinstance(plan, int) else plan for name, plan in _TEMPLATES.items()
+    **{name: _fixed(plan) for name, plan in _encoding.TEMPLATES.items()},
+    "li": _expand_li,
+    "la": _expand_la,
+    "fence": _expand_fence,
 }
 
 

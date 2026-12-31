@@ -3,11 +3,11 @@
 # encoding.hf sha256 b9d9f27849d9cbbf8200cfbb8b1c5857295e40c39c335387284d91e1d7901aad
 # immediate.hf sha256 8297769f2f5f4d4961f091568096663b3eb4d15429787f4d3caea954e3af8e8f
 # elf.hf sha256 19a043280bded8cdc1593597bf65957a780169e43becf616a58096e81bf0246c
-# pseudo.hf sha256 aaa502a1284bdf4f15928a1b4b05b041cf7746051f4ad9851409349f6c82ec8f
+# pseudo.hf sha256 fa62a20d85a4f9f0af5fd33d6b7d29fc4c4a033fa952d63cc59d970e84e5d284
 # registers.hf sha256 e1952cf6a82fd4aa1aadacd7e15ecbd5cfb57091d464b4cd6f89d4005cd4346e
 # operands.hf sha256 1fea4667971b5746b9a7e18f6cc3be1322e8fc65d14b46213503785bde4ebfd9
 # layout.hf sha256 c8f4310f96ee5ba62f599b9edefc4f8d47c5cdb0919c2c7fef255e79d22310bb
-# directives.hf sha256 facf3c9bf07b261c528ddee918846be579d35c808691c90491ded794be20e50c
+# directives.hf sha256 29d8c739f4612dcebc8cedf66fdea9967c4864dc8b53f7843bcd36189cb7ecb8
 # scanner.hf sha256 f861fe7ea3cccf0a1e6515b679ee05e37e58157382b6ef5731700623e302458c
 # lexer.hf sha256 95850a949e6046932943c1eb005bd5b51eacfb0dd81491c26e8ea1efae22222e
 # expression.hf sha256 df69e8f4b641305eba8b8256c7f1db0609734fca68239362153050418da8f5bc
@@ -288,107 +288,267 @@ def Template(opcode: int, first: int, second: int, third: int) -> int:
     return ((((opcode * 4096) + (first * 256)) + (second * 16)) + third)
 
 
+def OpcodeAddi() -> int:
+    return 1
+
+
+def OpcodeXori() -> int:
+    return 2
+
+
+def OpcodeSub() -> int:
+    return 3
+
+
+def OpcodeSltiu() -> int:
+    return 4
+
+
+def OpcodeSltu() -> int:
+    return 5
+
+
+def OpcodeCsrrs() -> int:
+    return 6
+
+
+def OpcodeCsrrw() -> int:
+    return 7
+
+
+def OpcodeCjal() -> int:
+    return 8
+
+
+def OpcodeCjalr() -> int:
+    return 9
+
+
+def OpcodeBeq() -> int:
+    return 10
+
+
+def OpcodeBne() -> int:
+    return 11
+
+
+def OpcodeBge() -> int:
+    return 12
+
+
+def OpcodeBlt() -> int:
+    return 13
+
+
+def OpcodeBltu() -> int:
+    return 14
+
+
+def OpcodeBgeu() -> int:
+    return 15
+
+
 def ExpandNop() -> int:
-    return Template(1, Zero(), Zero(), Zero())
+    return Template(OpcodeAddi(), Zero(), Zero(), Zero())
 
 
 def ExpandMv() -> int:
-    return Template(1, Reg(1), Reg(2), Zero())
+    return Template(OpcodeAddi(), Reg(1), Reg(2), Zero())
 
 
 def ExpandNot() -> int:
-    return Template(2, Reg(1), Reg(2), MinusOne())
+    return Template(OpcodeXori(), Reg(1), Reg(2), MinusOne())
 
 
 def ExpandNeg() -> int:
-    return Template(3, Reg(1), Zero(), Reg(2))
+    return Template(OpcodeSub(), Reg(1), Zero(), Reg(2))
 
 
 def ExpandSeqz() -> int:
-    return Template(4, Reg(1), Reg(2), One())
+    return Template(OpcodeSltiu(), Reg(1), Reg(2), One())
 
 
 def ExpandSnez() -> int:
-    return Template(5, Reg(1), Zero(), Reg(2))
+    return Template(OpcodeSltu(), Reg(1), Zero(), Reg(2))
 
 
 def ExpandCsrr() -> int:
-    return Template(6, Reg(1), Csr(2), Zero())
+    return Template(OpcodeCsrrs(), Reg(1), Csr(2), Zero())
 
 
 def ExpandCsrw() -> int:
-    return Template(7, Zero(), Csr(1), Reg(2))
+    return Template(OpcodeCsrrw(), Zero(), Csr(1), Reg(2))
 
 
 def ExpandJ() -> int:
-    return Template(8, Zero(), Target(1), 0)
+    return Template(OpcodeCjal(), Zero(), Target(1), 0)
 
 
 def ExpandCall() -> int:
-    return Template(8, One(), Target(1), 0)
+    return Template(OpcodeCjal(), One(), Target(1), 0)
 
 
 def ExpandRet() -> int:
-    return Template(9, Zero(), One(), Zero())
+    return Template(OpcodeCjalr(), Zero(), One(), Zero())
 
 
 def ExpandCjr() -> int:
-    return Template(9, Zero(), Reg(1), Zero())
+    return Template(OpcodeCjalr(), Zero(), Reg(1), Zero())
 
 
 def ExpandBeqz() -> int:
-    return Template(10, Reg(1), Zero(), Target(2))
+    return Template(OpcodeBeq(), Reg(1), Zero(), Target(2))
 
 
 def ExpandBnez() -> int:
-    return Template(11, Reg(1), Zero(), Target(2))
+    return Template(OpcodeBne(), Reg(1), Zero(), Target(2))
 
 
 def ExpandBlez() -> int:
-    return Template(12, Zero(), Reg(1), Target(2))
+    return Template(OpcodeBge(), Zero(), Reg(1), Target(2))
 
 
 def ExpandBgez() -> int:
-    return Template(12, Reg(1), Zero(), Target(2))
+    return Template(OpcodeBge(), Reg(1), Zero(), Target(2))
 
 
 def ExpandBltz() -> int:
-    return Template(13, Reg(1), Zero(), Target(2))
+    return Template(OpcodeBlt(), Reg(1), Zero(), Target(2))
 
 
 def ExpandBgtz() -> int:
-    return Template(13, Zero(), Reg(1), Target(2))
+    return Template(OpcodeBlt(), Zero(), Reg(1), Target(2))
 
 
 def ExpandBgt() -> int:
-    return Template(13, Reg(2), Reg(1), Target(3))
+    return Template(OpcodeBlt(), Reg(2), Reg(1), Target(3))
 
 
 def ExpandBle() -> int:
-    return Template(12, Reg(2), Reg(1), Target(3))
+    return Template(OpcodeBge(), Reg(2), Reg(1), Target(3))
 
 
 def ExpandBgtu() -> int:
-    return Template(14, Reg(2), Reg(1), Target(3))
+    return Template(OpcodeBltu(), Reg(2), Reg(1), Target(3))
 
 
 def ExpandBleu() -> int:
-    return Template(15, Reg(2), Reg(1), Target(3))
+    return Template(OpcodeBgeu(), Reg(2), Reg(1), Target(3))
 
 
-def Included(present: bool, value: int) -> int:
-    if present:
-        return value
-    else:
+def SelectorCount(field: int) -> int:
+    if (field <= 3):
         return 0
+    else:
+        if ((field % 4) == 3):
+            return 64
+        else:
+            if (field < 8):
+                return 1
+            else:
+                if (field < 12):
+                    return 4
+                else:
+                    return 16
 
 
-def Ordering(inputs: bool, outputs: bool, reads: bool, writes: bool) -> int:
-    bits = (((Included(inputs, 8) + Included(outputs, 4)) + Included(reads, 2)) + Included(writes, 1))
-    if (bits == 0):
+def TemplateArity(plan: int) -> int:
+    a = ((plan // 256) % 16)
+    b = ((plan // 16) % 16)
+    c = (plan % 16)
+    if ((((plan < 4096) or (plan >= 65536)) or (a == 0)) or (b == 0)):
+        return 4
+    else:
+        counts = ((SelectorCount(a) + SelectorCount(b)) + SelectorCount(c))
+        if (counts <= 1):
+            return counts
+        else:
+            if (counts == (1 + 4)):
+                return 2
+            else:
+                if (counts == ((1 + 4) + 16)):
+                    return 3
+                else:
+                    return 4
+
+
+def FenceBit(code: int) -> int:
+    if (code == 105):
+        return 8
+    else:
+        if (code == 111):
+            return 4
+        else:
+            if (code == 114):
+                return 2
+            else:
+                if (code == 119):
+                    return 1
+                else:
+                    return 0
+
+
+def FenceStep(mask: int, code: int) -> int:
+    bit = FenceBit(code)
+    if ((mask >= 16) or (bit == 0)):
+        return 16
+    else:
+        if (((mask // bit) % 2) == 0):
+            return (mask + bit)
+        else:
+            return mask
+
+
+def FenceDefault(mask: int) -> int:
+    if (mask == 0):
         return 15
     else:
-        return bits
+        return mask
+
+
+TEMPLATES = frozendict({
+    "nop": ExpandNop(),
+    "mv": ExpandMv(),
+    "not": ExpandNot(),
+    "neg": ExpandNeg(),
+    "seqz": ExpandSeqz(),
+    "snez": ExpandSnez(),
+    "csrr": ExpandCsrr(),
+    "csrw": ExpandCsrw(),
+    "j": ExpandJ(),
+    "call": ExpandCall(),
+    "ret": ExpandRet(),
+    "cjr": ExpandCjr(),
+    "beqz": ExpandBeqz(),
+    "bnez": ExpandBnez(),
+    "blez": ExpandBlez(),
+    "bgez": ExpandBgez(),
+    "bltz": ExpandBltz(),
+    "bgtz": ExpandBgtz(),
+    "bgt": ExpandBgt(),
+    "ble": ExpandBle(),
+    "bgtu": ExpandBgtu(),
+    "bleu": ExpandBleu(),
+})
+
+
+OPCODES = frozendict({
+    "addi": OpcodeAddi(),
+    "xori": OpcodeXori(),
+    "sub": OpcodeSub(),
+    "sltiu": OpcodeSltiu(),
+    "sltu": OpcodeSltu(),
+    "csrrs": OpcodeCsrrs(),
+    "csrrw": OpcodeCsrrw(),
+    "cjal": OpcodeCjal(),
+    "cjalr": OpcodeCjalr(),
+    "beq": OpcodeBeq(),
+    "bne": OpcodeBne(),
+    "bge": OpcodeBge(),
+    "blt": OpcodeBlt(),
+    "bltu": OpcodeBltu(),
+    "bgeu": OpcodeBgeu(),
+})
 
 
 def LastPair(name: int) -> int:
@@ -666,36 +826,130 @@ def ReserveSlice(used: int, source: int, width: int, hi: int, lo: int, top: int,
         return 0
 
 
+def DotText() -> int:
+    return 1
+
+
+def DotData() -> int:
+    return 2
+
+
+def DotSection() -> int:
+    return 3
+
+
+def DotGlobl() -> int:
+    return 4
+
+
+def DotGlobal() -> int:
+    return 5
+
+
+def DotType() -> int:
+    return 6
+
+
+def DotSize() -> int:
+    return 7
+
+
+def DotEqu() -> int:
+    return 8
+
+
+def DotSet() -> int:
+    return 9
+
+
+def DotByte() -> int:
+    return 10
+
+
+def DotHalf() -> int:
+    return 11
+
+
+def DotWord() -> int:
+    return 12
+
+
+def DotDword() -> int:
+    return 13
+
+
+def DotAscii() -> int:
+    return 14
+
+
+def DotAsciz() -> int:
+    return 15
+
+
+def DotString() -> int:
+    return 16
+
+
+def DotSpace() -> int:
+    return 17
+
+
+def DotZero() -> int:
+    return 18
+
+
+def DotAlign() -> int:
+    return 19
+
+
+def DotP2align() -> int:
+    return 20
+
+
+def DotBalign() -> int:
+    return 21
+
+
+def NameCount(tag: int, count: int) -> int:
+    if ((tag == DotGlobl()) or (tag == DotGlobal())):
+        return count
+    else:
+        if (((tag == DotEqu()) or (tag == DotSet())) and (count != 0)):
+            return 1
+        else:
+            return 0
+
+
 def DataWidth(tag: int) -> int:
-    if (tag == 10):
+    if (tag == DotByte()):
         return 1
     else:
-        if (tag == 11):
+        if (tag == DotHalf()):
             return 2
         else:
-            if (tag == 12):
+            if (tag == DotWord()):
                 return 4
             else:
                 return 8
 
 
 def Payload(tag: int, count: int) -> int:
-    if (tag <= 13):
+    if (tag <= DotDword()):
         if (count == 0):
             return 6
         else:
             return (20 + DataWidth(tag))
     else:
-        if (tag <= 16):
+        if (tag <= DotString()):
             if (count == 0):
                 return 7
             else:
-                if (tag == 14):
+                if (tag == DotAscii()):
                     return 16
                 else:
                     return 17
         else:
-            if (tag <= 18):
+            if (tag <= DotZero()):
                 if (count == 1):
                     return 18
                 else:
@@ -711,16 +965,16 @@ def Payload(tag: int, count: int) -> int:
 
 
 def Directive(tag: int, count: int, knownSection: bool, validNames: bool) -> int:
-    if ((tag == 0) or (tag > 21)):
+    if ((tag == 0) or (tag > DotBalign())):
         return 0
     else:
-        if (tag <= 2):
+        if (tag <= DotData()):
             if (count == 0):
                 return 11
             else:
                 return 1
         else:
-            if (tag == 3):
+            if (tag == DotSection()):
                 if (count == 0):
                     return 2
                 else:
@@ -729,22 +983,47 @@ def Directive(tag: int, count: int, knownSection: bool, validNames: bool) -> int
                     else:
                         return 3
             else:
-                if (tag <= 5):
+                if (tag <= DotGlobal()):
                     if ((count > 0) and validNames):
                         return 13
                     else:
                         return 4
                 else:
-                    if (tag <= 7):
+                    if (tag <= DotSize()):
                         return 14
                     else:
-                        if (tag <= 9):
+                        if (tag <= DotSet()):
                             if ((count == 2) and validNames):
                                 return 15
                             else:
                                 return 5
                         else:
                             return Payload(tag, count)
+
+
+DIRECTIVES = frozendict({
+    ".text": DotText(),
+    ".data": DotData(),
+    ".section": DotSection(),
+    ".globl": DotGlobl(),
+    ".global": DotGlobal(),
+    ".type": DotType(),
+    ".size": DotSize(),
+    ".equ": DotEqu(),
+    ".set": DotSet(),
+    ".byte": DotByte(),
+    ".half": DotHalf(),
+    ".word": DotWord(),
+    ".dword": DotDword(),
+    ".ascii": DotAscii(),
+    ".asciz": DotAsciz(),
+    ".string": DotString(),
+    ".space": DotSpace(),
+    ".zero": DotZero(),
+    ".align": DotAlign(),
+    ".p2align": DotP2align(),
+    ".balign": DotBalign(),
+})
 
 
 def Quoted(state: int, code: int) -> int:
