@@ -124,6 +124,29 @@ public Nat ScanEnd(Nat state)
     }
 }
 
+// Classify ASCII for the host's bulk string operations by observing
+// transitions in the plain and double-quoted states. Keep the operand
+// actions for quotes (1, 2), comma (5) and parentheses (6, 8).
+// The other roles are a comment (3), escape (4), and paired comment (7).
+public Nat ScanRole(Nat code)
+{
+    let field = ScanStep(0, code, false, false);
+    if (field != 0) { return field; }
+    else
+    {
+        if (Quoted(2, code) == 4) { return 4; }
+        else
+        {
+            if (Punctuation(0, code, true, false) == 5) { return 3; }
+            else
+            {
+                if (Punctuation(0, code, true, true) == 5) { return 7; }
+                else { return 0; }
+            }
+        }
+    }
+}
+
 // The scanner has already isolated one escaped scalar. Unknown escapes
 // keep the scalar, including quotes, a backslash and non-ASCII text.
 public Nat Unescape(Nat code)
@@ -142,4 +165,20 @@ public Nat Unescape(Nat code)
             }
         }
     }
+}
+
+// Only the outer double quotes may be unescaped. Check the boundaries
+// before interpreting any escape in the body, including a final backslash.
+public Nat LiteralBounds(Nat length, Nat first, Nat last)
+{
+    if (length >= 2 && ScanRole(first) == 2 && last == first) { return 1; }
+    else { return 0; }
+}
+
+// Every inner quote or escape must be part of an escape pair, and LF
+// cannot be escaped. Bias by one to distinguish a NUL from refusal.
+public Nat LiteralEscape(bool paired, Nat code)
+{
+    if (paired && code != 10) { return 1 + Unescape(code); }
+    else { return 0; }
 }

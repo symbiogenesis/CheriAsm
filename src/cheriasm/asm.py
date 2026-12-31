@@ -100,8 +100,6 @@ _DIRECTIVE_ERRORS: Final = (
     "{0} takes only a boundary; explicit fill is unsupported",
 )
 
-_ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
-
 
 @dataclass(frozen=True, slots=True)
 class Site:
@@ -536,17 +534,8 @@ class Assembler:
 
 
 # ---------------------------------------------------------------------------
-# Operator numbers are shared with the HoldFast expression machine. Leaves
-# and the end marker carry no operator spelling. Only the host supplies
-# unbounded bit primitives and storage for the two stacks.
-_EXPR_CODES: Final = frozendict(
-    {
-        name: i
-        for i, name in enumerate(
-            ("", "(", ")", "~", "atom", "|", "^", "&", "<<", ">>", "+", "-", "*", "/", "%")
-        )
-    }
-)
+# The lexer has already checked the complete spelling of each operator.
+_EXPR_CODES: Final = bytes(_encoding.Operator(code) for code in range(128))
 _BIT_OPS: Final = (operator.or_, operator.xor, operator.and_, operator.lshift, operator.rshift)
 _ARITHMETIC_ERRORS: Final = (
     "invalid constant expression: division by zero",
@@ -567,16 +556,28 @@ _TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
 _SHORT_EXPRESSION: Final = 256
 
 
-def _lexer_runs() -> dict[int, re.Pattern[bytes]]:
-    """Compile accepting self-loops to skip long token runs."""
-    return {
-        state: re.compile(chars + b"++")
-        for state, row in enumerate(_LEX_ROWS[1:], start=1)
-        if row[0] and (chars := _lex_class(state, state))
-    }
+def _lexer_pattern() -> tuple[re.Pattern[bytes], bytes]:
+    """Compile the HoldFast transitions once. Only self-loops repeat."""
+    tags = [0]
+
+    def step(state: int) -> bytes:
+        row = _LEX_ROWS[state]
+        loop = _lex_class(state, state) if state else b""
+        choices = [
+            _lex_class(state, target) + step(target) for target in sorted(set(row[1:]) - {0, state})
+        ]
+        # Try longer continuations first. An empty capture at a successful
+        # exit gives its tag even after backing up from an incomplete prefix.
+        if row[0]:
+            choices.append(b"()")
+            tags.append(row[0])
+        run = loop + b"*+" if loop else b""
+        return run + b"(?:" + b"|".join(choices) + b")"
+
+    return re.compile(step(0)), bytes(tags)
 
 
-_LEX_RUNS: Final = _lexer_runs()
+_TOKEN, _LEX_TAGS = _lexer_pattern()
 
 
 def _lex_codes(text: str) -> bytes:
@@ -592,27 +593,12 @@ def _lex(text: str) -> tuple[Token, ...]:
     codes = _lex_codes(text)
     tokens: list[Token] = []
     start = 0
-    length = len(codes)
-    while start < length:
-        row = _LEX_ROWS[0]
-        cursor = stop = start
-        tag = 0
-        while cursor < length:
-            state = row[codes[cursor] + 1]
-            if not state:
-                break
-            row = _LEX_ROWS[state]
-            cursor += 1
-            if (
-                length > _SHORT_EXPRESSION
-                and (run := _LEX_RUNS.get(state))
-                and (m := run.prefixmatch(codes, cursor))
-            ):
-                cursor = m.end()
-            if row[0]:
-                stop, tag = cursor, row[0]
-        if not tag:
+    while start < len(codes):
+        token = _TOKEN.prefixmatch(codes, start)
+        if token is None or token.lastindex is None:
             raise ValueError(f"cannot read {text[start:]!r}")
+        stop = token.end()
+        tag = _LEX_TAGS[token.lastindex]
         if tag != 7:
             tokens.append((_TOKEN_NAMES[tag], text[start:stop]))
         start = stop
@@ -646,7 +632,7 @@ def _value(token: Token, asm: Assembler, item: AssemblyItem, here: int) -> int:
     if kind == "name":
         return asm.value_of(text, item, here)
     if kind == "char":
-        return ord(_unescape(text[1:-1]))
+        return _encoding.Unescape(ord(text[2])) if len(text) == 4 else ord(text[1])
     # Use decimal explicitly for leading zeros. int validates digit separators.
     try:
         return int(text, 10 if kind == "dec" else 0)
@@ -654,9 +640,9 @@ def _value(token: Token, asm: Assembler, item: AssemblyItem, here: int) -> int:
         raise asm._error(item.line, f"invalid integer literal {text!r}") from None
 
 
-def _binary(op: int, left: int, right: int, asm: Assembler, line: int) -> int:
+def _binary(frame: int, left: int, right: int, asm: Assembler, line: int) -> int:
     plan = _encoding.ExprBinary(
-        op, left < 0, abs(left), right < 0, abs(right), asm.strict, asm.section_limit is not None
+        frame, left < 0, abs(left), right < 0, abs(right), asm.strict, asm.section_limit is not None
     )
     if plan >= 16:
         return dialect._signed(plan)
@@ -677,31 +663,28 @@ def _expression(text: str, asm: Assembler, item: AssemblyItem, here: int) -> int
     # The common single-leaf case needs neither stack.
     if len(tokens) == 1 and tokens[0][0] != "op":
         value = _value(tokens[0], asm, item, here)
-        if bounded and _encoding.ExprStep(False, 0, 0, 1, limit, value.bit_length()):
+        if bounded and _encoding.ExprStep(False, 0, 0, limit, value.bit_length()):
             raise asm._error(item.line, _PARSE_ERRORS[-1])
         return value
     operators = [0]
     values: list[int] = []
     needed = True
-    groups = at = 0
+    at = 0
     while True:
-        kind, spelling = tokens[at] if at < len(tokens) else ("op", "")
-        token = _EXPR_CODES[spelling] if kind == "op" else 4
-        top = operators[-1]
+        kind, spelling = tokens[at] if at < len(tokens) else ("op", "\0")
+        token = _EXPR_CODES[ord(spelling[0])] if kind == "op" else 4
         bits = values[-1].bit_length() if bounded and not needed else 0
-        action = _encoding.ExprStep(needed, top, token, len(operators) + groups, limit, bits)
+        action = _encoding.ExprStep(needed, operators[-1], token, limit, bits)
         if action == 0:
             return values[0]
         if action >= 16:
-            operators.append(action - 16)
-            groups += action == 17
+            operators.append(action)
             needed = True
         elif action == 1:
             values.append(_value(tokens[at], asm, item, here))
             needed = False
         elif action == 2:
             operators.pop()
-            groups -= 1
         elif action == 3:
             value = values[-1]
             values[-1] = dialect._signed(
@@ -720,7 +703,13 @@ def _expression(text: str, asm: Assembler, item: AssemblyItem, here: int) -> int
 
 # An ordinary run clears at most one pending escape and otherwise leaves
 # the scanner unchanged. Pass its first code point in a single transition.
-_EVENTS: Final = re.compile(r"""['"\\(),#/]|[^'"\\(),#/]++""")
+_ROLES: Final = bytes(_encoding.ScanRole(code) for code in range(128))
+_SYNTAX: Final = "".join(chr(_ROLES.index(role)) for role in range(1, 9))
+_SINGLE, _DOUBLE, _HASH, _ESCAPE, _COMMA, _CLOSE, _SLASH, _OPEN = _SYNTAX
+_PAIRED_COMMENT: Final = _SLASH * 2
+_SPECIAL: Final = re.escape(_SYNTAX)
+_EVENTS: Final = re.compile(f"[{_SPECIAL}]|[^{_SPECIAL}]++")
+_LITERAL: Final = re.compile(f"{re.escape(_DOUBLE)}|{re.escape(_ESCAPE)}(.)?", re.DOTALL)
 _SCAN_ERRORS: Final = {6: "unbalanced parenthesis", 7: "unterminated quoted literal"}
 
 
@@ -729,7 +718,7 @@ def _groups(text: str, comments: bool) -> Iterator[str]:
     state = start = 0
     for match in _EVENTS.finditer(text):
         at = match.start()
-        state = _encoding.ScanStep(state, ord(text[at]), comments, text.startswith("/", at + 1))
+        state = _encoding.ScanStep(state, ord(text[at]), comments, text.startswith(_SLASH, at + 1))
         if state == 5:
             yield text[start:at]
             if comments:
@@ -744,10 +733,14 @@ def _groups(text: str, comments: bool) -> Iterator[str]:
     yield text[start:]
 
 
+def _unquoted(text: str) -> bool:
+    return _DOUBLE not in text and _SINGLE not in text
+
+
 def without_comment(text: str, *, scan: dialect.Scanner | None = None) -> str:
     """Discard line comments, preserving quoted strings and character constants."""
-    if scan is None and '"' not in text and "'" not in text:
-        return text.partition("#")[0].partition("//")[0]
+    if scan is None and _unquoted(text):
+        return text.partition(_HASH)[0].partition(_PAIRED_COMMENT)[0]
     return next((scan or _groups)(text, True))
 
 
@@ -755,8 +748,8 @@ def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[st
     """Split on commas outside parentheses and outside quotes."""
     if not text.strip():
         return []
-    if scan is None and '"' not in text and "'" not in text and "(" not in text and ")" not in text:
-        fields = text.split(",")
+    if scan is None and _unquoted(text) and _OPEN not in text and _CLOSE not in text:
+        fields = text.split(_COMMA)
     else:
         fields = (scan or _groups)(text, False)
     out = [field.strip() for field in fields]
@@ -765,20 +758,25 @@ def split_operands(text: str, *, scan: dialect.Scanner | None = None) -> list[st
     return out
 
 
-def _unescape(text: str) -> str:
-    if "\\" not in text:
-        return text
-    return _ESCAPED.sub(lambda match: chr(_encoding.Unescape(ord(match[1]))), text)
-
-
 def _string(text: str, line: int, asm: Assembler) -> bytes:
+    """Encode only after validating all quotes and escapes."""
+
+    def invalid() -> AsmError:
+        return asm._error(line, f"expected a quoted string, got {text!r}")
+
+    def escape(match: re.Match[str]) -> str:
+        scalar = match[1]
+        value = _encoding.LiteralEscape(scalar is not None, ord(scalar or "\0"))
+        if not value:
+            raise invalid()
+        return chr(value - 1)
+
     if asm.isa._literal is not None:
-        decoded = asm.isa._literal(text)
-        if decoded is not None:
+        if (decoded := asm.isa._literal(text)) is not None:
             return decoded
-    elif re.fullmatch(r'"(?:[^"\\]|\\.)*+"', text):
-        return _unescape(text[1:-1]).encode()
-    raise asm._error(line, f"expected a quoted string, got {text!r}")
+    elif text and _encoding.LiteralBounds(len(text), ord(text[0]), ord(text[-1])):
+        return _LITERAL.sub(escape, text[1:-1]).encode()
+    raise invalid()
 
 
 # ---------------------------------------------------------------------------
