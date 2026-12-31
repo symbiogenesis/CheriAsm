@@ -620,7 +620,14 @@ def _check_readers() -> dict[str, int | str]:
     return cases.check("ELF reader result", READER_DIGEST)
 
 
-ELF_THEOREMS = ("load_extent", "carrier_spec", "carrier_bounds", "word_fields", "program_fields")
+ELF_THEOREMS = (
+    "load_extent",
+    "instruction_end",
+    "carrier_spec",
+    "carrier_bounds",
+    "word_fields",
+    "program_fields",
+)
 
 
 def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | str]:
@@ -632,7 +639,9 @@ def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | s
         "SymbolsRecord",
         "StringsRecord",
         "Permissions",
-        "ContainsExtent",
+        "PhysicalExtent",
+        "FileLayout",
+        "TableIndex",
         "SectionAlignment",
         "AlignFile",
     }
@@ -641,17 +650,28 @@ def _compare_elf(call: Callable[..., int], *, writer: bool) -> dict[str, int | s
     else:
         expected.update(
             {
-                "ExecutableHeader",
                 "ProgramTable",
                 "SectionTable",
-                "LoadExtent",
+                "NameTable",
+                "NameOffset",
+                "LoadHeader",
                 "FixedLoad",
                 "DisjointAfter",
+                "InstructionEnd",
                 "ReadOnly",
                 "Carrier",
             }
         )
-    return _compare_assembly(call, _check_writer if writer else _check_readers, expected, image)
+
+    def check_readers() -> dict[str, int | str]:
+        # Keep the frozen file-reader digest independent of instruction lookup.
+        program = image.ExecutableImage(((1, b"abc\x13\0\0\0\xff"),))
+        for pc in range(10):
+            if program.word(pc) != (19 if pc == 4 else None):
+                raise ValueError("ELF executable lookup changed")
+        return _check_readers()
+
+    return _compare_assembly(call, _check_writer if writer else check_readers, expected, image)
 
 
 # Capture output operands and the first diagnostic, including reversed branches.
