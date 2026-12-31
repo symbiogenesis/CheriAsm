@@ -4,7 +4,7 @@ CheriAsm turns assembly for a CHERI-RISC-V pure-capability dialect into
 a fixed-address ELF64 executable. It can also encode individual instructions,
 report the source line behind each instruction, and inspect physical load
 segments. HoldFast defines operand packing, pseudoinstruction plans, source
-scanning, section placement and ELF layout and load checks. The Python
+scanning, expression evaluation, section placement and ELF layout and load checks. The Python
 host runs the generated bindings with the standard library.
 
 ## Try it
@@ -81,6 +81,23 @@ including byte and exponent alignment, with exact arithmetic. A successful
 result encodes the exclusive end, which can reach 2⁶⁴. Seven error codes
 preserve the diagnostic order for budgets, alignment and address limits.
 
+The [expression machine](scripts/expression.hf) chooses when to push
+or reduce an operator, close a group or report a syntax error. Prefix
+operators bind first. Binary operators of the same precedence associate
+to the left. The machine checks bounded widths after a complete prefix
+chain or binary operation. Its signed arithmetic rounds division toward
+negative infinity and gives a nonzero remainder the sign of its divisor.
+It defers arithmetic faults during provisional layout so a later pass
+can resolve forward names. A bounded left shift over 128 is always an
+error.
+
+The host caches short token sequences without caching symbol values.
+Single leaves need no stacks. For other expressions the host supplies
+two stacks, bitwise operations and shifts. The explicit nesting budget
+uses the interpreter recursion limit. Each pending operator costs one
+level, each parenthesis pair costs two, and the outer level costs one.
+The cutoff no longer depends on how many Python frames the caller used.
+
 The [ELF policy](scripts/elf.hf) chooses section and table alignment,
 checks table and load extents and enforces the fixed-image permission
 rules. The writer shares each placement between both headers.
@@ -89,7 +106,7 @@ duplicate and incomplete loads from a covering read-only load.
 The latter yields the byte offset to compare. Extent ends are exact
 natural numbers, so the last byte of the 64-bit address space is usable.
 
-The host still parses tables, directives and expressions, applies operand guards,
+The host still parses tables and directives, lexes expressions, applies operand guards,
 resolves symbols and PC-relative targets, iterates layout, sorts
 segments, compares the loaded bytes and reads and writes ELF records.
 Python also supplies package imports, the CLI, build tools and tests.
@@ -276,6 +293,17 @@ advances, prove that positive alignments reach a multiple and show that
 the chosen padding is minimal. They cover the translated arithmetic.
 The parser, layout iteration and native scanner remain outside the proofs.
 
+The expression checks compare values and first errors with [the
+previous parser](https://github.com/symbiogenesis/CheriAsm/tree/8755a07a444cf47ff80516cb4fa3cf097083acf9).
+They exercise every binary pair, prefix chains, signed operands, malformed
+input, forward names and width boundaries in provisional and strict
+modes. They compare each distinct transition and arithmetic call with
+the direct evaluator. The [expression proofs](scripts/ExpressionProofs.v)
+cover binary reduction versus push at the declared precedences, signed
+encoding, addition, prefix operations and floor division with remainder.
+The complete stack machine, lexer and host primitives remain outside
+these proofs.
+
 The ELF checks vary each byte of a fixed image, try every truncated
 prefix and vary the location, size and permissions of a read-only load.
 They compare each distinct call to the policy with its pure evaluation
@@ -294,7 +322,7 @@ proof. A changed field multiplier must compile, produce the expected
 wrong word and fail the same ELF comparison. A missing tool or failure
 to build either changed source stops qualification.
 
-A successful run writes `cheriasm-packing/4` JSON with the input,
+A successful run writes `cheriasm-packing/5` JSON with the input,
 translation, native artifact and ELF digests, proof names, coverage
 and control results. Capture stdout
 and require exit status zero. The result covers these snapshots and host

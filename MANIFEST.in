@@ -5,4 +5,5 @@ include scripts/sync.py scripts/check_holdfast.py scripts/encoding.hf scripts/En
 include scripts/assemble_holdfast.py scripts/bounded.hf scripts/encoding_abi.c
 include scripts/elf.hf scripts/ElfProofs.v scripts/pseudo.hf
 include scripts/layout.hf scripts/LayoutProofs.v scripts/scanner.hf
+include scripts/expression.hf scripts/ExpressionProofs.v
 include uv.lock
