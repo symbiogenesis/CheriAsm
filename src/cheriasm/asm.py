@@ -32,9 +32,9 @@ type Token = tuple[str, str]
 TEXT_BASE = 0x8000_0000
 DATA_BASE = 0x8000_8000
 
-CANONICAL_BITS: Final = 32
-MASK64 = (1 << 64) - 1
 _WORD = struct.Struct("<I")
+CANONICAL_BITS: Final = 8 * _WORD.size
+MASK64 = (1 << 64) - 1
 _PLACEMENT_ERRORS: Final = (
     "alignment exponent exceeds the bounded section size",
     "invalid alignment exponent",
@@ -57,10 +57,15 @@ def _lexer_table() -> tuple[bytes, ...]:
 _LEX_ROWS: Final = _lexer_table()
 
 
+def _lex_class(state: int, target: int) -> bytes:
+    """Build a regex class for all codes that take the same lexer transition."""
+    codes = bytes(c for c, step in enumerate(_LEX_ROWS[state][1:]) if step == target)
+    return b"[" + re.escape(codes) + b"]" if codes else b""
+
+
 def _name_class(state: int) -> str:
     """Use the same ASCII alphabet in labels, names and register operands."""
-    codes = bytes(c for c, target in enumerate(_LEX_ROWS[state][1:]) if target == 5)
-    return "[" + re.escape(codes.decode("ascii")) + "]"
+    return _lex_class(state, 5).decode("ascii")
 
 
 _NAME_TAIL: Final = _name_class(5)
@@ -96,6 +101,10 @@ _DIRECTIVE_ERRORS: Final = (
 )
 
 _ESCAPED: Final = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _operand_count(name: str, wanted: int, given: int) -> str:
+    return f"{name} takes {wanted} operands, given {given}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,39 +218,32 @@ class Assembler:
         action = _encoding.Directive(tag, len(args), first in (".text", ".data"), valid)
         if action < len(_DIRECTIVE_ERRORS):
             raise self._error(lineno, _DIRECTIVE_ERRORS[action].format(name, first))
-        if action == 11:
-            self.section = name
-        elif action == 12:
-            self.section = first
-        elif action == 13:
-            self.global_symbols.update(args)
-        elif action == 14:
+        if action in (11, 12):
+            self.section = name if action == 11 else first
             return
-        elif action == 15:
+        if action == 13:
+            self.global_symbols.update(args)
+            return
+        if action == 14:
+            return
+        if action == 15:
             self.constant_lines.setdefault(first, []).append(lineno)
-            self.items.append(AssemblyItem("equ", lineno, self.section, text=first, args=args[1:]))
+            item = AssemblyItem("equ", lineno, self.section, text=first, args=args[1:])
         elif action in (16, 17):
             # Terminate each argument separately, including empty strings.
             tail = b"\0" if action == 17 else b""
             blob = b"".join(_string(a, lineno, self) + tail for a in args)
-            self.items.append(
-                AssemblyItem("data", lineno, self.section, text=name, payload=blob, size=len(blob))
+            item = AssemblyItem(
+                "data", lineno, self.section, text=name, payload=blob, size=len(blob)
             )
         elif action == 18:
-            self.items.append(AssemblyItem("space", lineno, self.section, args=args))
+            item = AssemblyItem("space", lineno, self.section, args=args)
         elif action == 19:
-            self.items.append(AssemblyItem("align", lineno, self.section, text=name, args=args))
+            item = AssemblyItem("align", lineno, self.section, text=name, args=args)
         else:
-            self.items.append(
-                AssemblyItem(
-                    "data",
-                    lineno,
-                    self.section,
-                    text=name,
-                    args=args,
-                    size=(action - 20) * len(args),
-                )
-            )
+            size = (action - 20) * len(args)
+            item = AssemblyItem("data", lineno, self.section, text=name, args=args, size=size)
+        self.items.append(item)
 
     def _error(self, lineno: int, message: str) -> AsmError:
         return AsmError(message, source=self.name, line=lineno)
@@ -357,7 +359,7 @@ class Assembler:
             elif item.kind == "insn" and (first or item.text in PSEUDO_INSTRUCTIONS):
                 # Check operand syntax on the first pass. Only pseudo-instructions
                 # can change width as labels move. Encoding resolves all operands again.
-                item.size = 4 * len(self._expand(item, here))
+                item.size = _WORD.size * len(self._expand(item, here))
             elif item.kind == "space":
                 item.size = self._eval(item.args[0], item, here)
             if item.kind == "align":
@@ -411,13 +413,15 @@ class Assembler:
         if item.kind == "align":
             if item.section != ".text" or not item.size:
                 return
-            if item.address % 4 or item.size % 4:
+            if item.address % _WORD.size or item.size % _WORD.size:
                 raise self._error(item.line, "executable alignment needs whole 32-bit instructions")
             word = self._encode_word(item, "addi", [0, 0, 0], item.address)
             if sites is not None:
-                for address in range(item.address, item.address + item.size, 4):
+                for address in range(item.address, item.address + item.size, _WORD.size):
                     self._record(sites, item, address, "addi", word)
-            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (item.size // 4)
+            memoryview(out)[offset : offset + item.size] = _WORD.pack(word) * (
+                item.size // _WORD.size
+            )
             return
         if item.kind == "data":
             if item.payload is not None:
@@ -432,14 +436,14 @@ class Assembler:
             return
         pc = item.address
         instructions = self._expand(item, pc)
-        if 4 * len(instructions) != item.size:
+        if _WORD.size * len(instructions) != item.size:
             raise self._error(item.line, f"{item.text} changed size after layout")
         for mnemonic, operands in instructions:
             word = self._encode_word(item, mnemonic, operands, pc)
             _WORD.pack_into(out, pc - section.addr, word)
             if sites is not None:
                 self._record(sites, item, pc, mnemonic, word)
-            pc += 4
+            pc += _WORD.size
 
     # -- instructions -------------------------------------------------------
 
@@ -459,37 +463,38 @@ class Assembler:
         if arity == 2:
             given = [*given, ""]
         elif arity == 0:
-            raise self._error(item.line, f"{name} takes {len(wanted)} operands, given {len(given)}")
+            raise self._error(item.line, _operand_count(name, len(wanted), len(given)))
         return [
             *self._operand(spec, text, item, pc) for spec, text in zip(wanted, given, strict=True)
         ]
 
+    def _scalar(self, spec: str, text: str, item: AssemblyItem, pc: int) -> list[int]:
+        bank = _BANKS.get(spec)
+        number = bank.get(text.strip().lower()) if bank is not None else None
+        spelling = _SPELLINGS.get(text.lower(), 3) if spec in ("vm", "v0") else 3
+        action = _encoding.ScalarOperand(dialect._TAGS.get(spec, 0), spelling, number is not None)
+        if action == 1 and number is not None:
+            return [number]
+        if action == 2:
+            return [self._eval(text, item, pc)]
+        if action in (3, 4):
+            return [action - 3]
+        if action == 5:
+            return []
+        if action == 6:
+            raise self._error(item.line, f"no {dialect.KINDS[spec]} {text}")
+        if action == 7:
+            raise self._error(item.line, f"the vector mask is spelled v0.t, given {text!r}")
+        if action == 8:
+            raise self._error(
+                item.line, f"{item.text} takes the mask register spelled v0, given {text!r}"
+            )
+        raise AssertionError(f"no operand kind {spec}")
+
     def _operand(self, spec: str, text: str, item: AssemblyItem, pc: int) -> list[int]:
         text = text.strip()
         if spec not in ("index", "mem", "mem0"):
-            bank = _BANKS.get(spec)
-            number = bank.get(text.lower()) if bank is not None else None
-            spelling = _SPELLINGS.get(text.lower(), 3) if spec in ("vm", "v0") else 3
-            action = _encoding.ScalarOperand(
-                dialect._TAGS.get(spec, 0), spelling, number is not None
-            )
-            if action == 1 and number is not None:
-                return [number]
-            if action == 2:
-                return [self._eval(text, item, pc)]
-            if action == 3 or action == 4:
-                return [action - 3]
-            if action == 5:
-                return []
-            if action == 6:
-                raise self._error(item.line, f"no {dialect.KINDS[spec]} {text}")
-            if action == 7:
-                raise self._error(item.line, f"the vector mask is spelled v0.t, given {text!r}")
-            if action == 8:
-                raise self._error(
-                    item.line, f"{item.text} takes the mask register spelled v0, given {text!r}"
-                )
-            raise AssertionError(f"no operand kind {spec}")
+            return self._scalar(spec, text, item, pc)
         if spec == "index":
             # Omitted scale in cs1[rs2 << scale] encodes the unscaled case.
             match = _INDEX.fullmatch(text)
@@ -512,10 +517,7 @@ class Assembler:
         return [self._eval(offset, item, pc) if mode == 3 else 0, base]
 
     def _register(self, text: str, item: AssemblyItem) -> int:
-        key = text.strip().lower()
-        if key not in dialect.REGISTERS:
-            raise self._error(item.line, f"no register {text}")
-        return dialect.REGISTERS[key]
+        return self._scalar("reg", text, item, item.address)[0]
 
     # -- expressions --------------------------------------------------------
 
@@ -569,13 +571,12 @@ _TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
 
 
 def _lexer_runs() -> dict[int, re.Pattern[bytes]]:
-    """Compile self-loops from the same table to skip long token runs."""
-    runs: dict[int, re.Pattern[bytes]] = {}
-    for state, row in enumerate(_LEX_ROWS[1:], start=1):
-        codes = bytes(c for c, target in enumerate(row[1:]) if target == state)
-        if codes and row[0]:
-            runs[state] = re.compile(b"[" + re.escape(codes) + b"]++")
-    return runs
+    """Compile accepting self-loops to skip long token runs."""
+    return {
+        state: re.compile(chars + b"++")
+        for state, row in enumerate(_LEX_ROWS[1:], start=1)
+        if row[0] and (chars := _lex_class(state, state))
+    }
 
 
 _LEX_RUNS: Final = _lexer_runs()
@@ -805,20 +806,21 @@ def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     out.extend(_instructions(rd, dialect._load_plan(value & MASK64)))
 
 
-def _expand_li(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
+def _load_operands(asm: Assembler, item: AssemblyItem, pc: int, error: str) -> tuple[int, int]:
     if len(item.args) != 2:
-        raise asm._error(item.line, "li takes a register and a value")
-    rd = asm._register(item.args[0], item)
-    bits = asm._eval(item.args[1], item, pc) & MASK64
-    return list(_instructions(rd, asm.isa._load_plan(bits)))
+        raise asm._error(item.line, error)
+    return asm._register(item.args[0], item), asm._eval(item.args[1], item, pc)
+
+
+def _expand_li(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
+    rd, value = _load_operands(asm, item, pc, "li takes a register and a value")
+    return list(_instructions(rd, asm.isa._load_plan(value & MASK64)))
 
 
 def _expand_la(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
     """Expand `la cd, symbol` into PC-relative `auipcc` + `cincoffsetimm`."""
-    if len(item.args) != 2:
-        raise asm._error(item.line, "la takes a register and a symbol")
-    cd = asm._register(item.args[0], item)
-    delta = dialect._displacement(asm._eval(item.args[1], item, pc), pc)
+    cd, target = _load_operands(asm, item, pc, "la takes a register and a symbol")
+    delta = dialect._displacement(target, pc)
     plan = asm.isa._address_plan(delta)
     if not plan:
         if asm.strict:
@@ -848,6 +850,7 @@ _OPCODES: Final = (
     "bgeu",
 )
 _LITERALS: Final = (0, 1, -1)
+_INPUT_KINDS: Final = ("reg", "csr", "sym")
 
 
 def _fixed(plan: int) -> PseudoInstructionExpander:
@@ -861,7 +864,9 @@ def _fixed(plan: int) -> PseudoInstructionExpander:
     sources = tuple(divmod(value, 4) for value in selectors)
     inputs = sorted(index for index, _ in sources if index)
     count = len(inputs)
-    if inputs != list(range(1, count + 1)) or any(pos and kind == 3 for pos, kind in sources):
+    if inputs != list(range(1, count + 1)) or any(
+        pos and kind >= len(_INPUT_KINDS) for pos, kind in sources
+    ):
         raise ValueError("invalid HoldFast operand selector")
 
     # No operand parsing is needed for nop and ret. The caller owns the list.
@@ -869,21 +874,15 @@ def _fixed(plan: int) -> PseudoInstructionExpander:
 
     def expand(asm: Assembler, item: AssemblyItem, pc: int) -> list[Instr]:
         if len(item.args) != count:
-            raise asm._error(
-                item.line, f"{item.text} takes {count} operands, given {len(item.args)}"
-            )
+            raise asm._error(item.line, _operand_count(item.text, count, len(item.args)))
         if literals:
             return [(name, list(literals))]
         operands = []
         for position, kind in sources:
             if not position:
                 operands.append(_LITERALS[kind - 1])
-            elif kind == 0:
-                operands.append(asm._register(item.args[position - 1], item))
-            elif kind == 1:
-                operands.extend(asm._operand("csr", item.args[position - 1], item, pc))
             else:
-                operands.append(asm._eval(item.args[position - 1], item, pc))
+                operands.extend(asm._scalar(_INPUT_KINDS[kind], item.args[position - 1], item, pc))
         return [(name, operands)]
 
     return expand
@@ -901,8 +900,7 @@ def _fence_set(asm: Assembler, item: AssemblyItem, text: str) -> int:
 def _expand_fence(asm: Assembler, item: AssemblyItem, _pc: int) -> list[Instr]:
     if len(item.args) not in (0, 2):
         raise asm._error(item.line, "fence takes two ordering sets, or none")
-    pred, succ = [*item.args, "", ""][:2]
-    return [("fence", [_fence_set(asm, item, pred), _fence_set(asm, item, succ)])]
+    return [("fence", [_fence_set(asm, item, text) for text in item.args or ("", "")])]
 
 
 _TEMPLATES: Final = frozendict[str, int | PseudoInstructionExpander](
