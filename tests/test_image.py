@@ -116,6 +116,21 @@ class ImageTests(unittest.TestCase):
                 image.elf_bytes([self.text, image.FixedSection(name, 0x5000, b"x")], {}, 0x1000)
         with self.assertRaisesRegex(ValueError, "no emitted section"):
             image.elf_bytes([self.text], {"absent": (".missing", 0x6000)}, 0x1000)
+        with self.assertRaisesRegex(ValueError, "contains NUL"):
+            image.elf_bytes([self.text], {"a\0b": (".text", 0x1000)}, 0x1000)
+
+    def test_utf8_names_use_byte_offsets(self) -> None:
+        first = image.FixedSection(".\u03b1", 0x1000, b"a")
+        second = image.FixedSection(".\u03b2", 0x2000, b"b")
+        symbols = {"\u03b1": (first.name, first.addr), "\u03b2": (second.name, second.addr)}
+        raw = image.elf_bytes([first, second], symbols, first.addr)
+        self.assertEqual(image.read_only_section(raw, second.name).data, second.data)
+        shoff = HEADER.unpack_from(raw)[6]
+        symtab = SECTION.unpack_from(raw, shoff + 3 * SECTION.size)
+        strings = SECTION.unpack_from(raw, shoff + symtab[6] * SECTION.size)
+        offset = SYMBOL.unpack_from(raw, symtab[4] + 2 * SYMBOL.size)[0]
+        self.assertEqual(offset, 1 + len("\u03b1".encode()) + 1)
+        self.assertTrue(raw.startswith("\u03b2\0".encode(), strings[4] + offset))
 
     def test_elf_index_limit(self) -> None:
         self.assertEqual(image._index32((1 << 32) - 1), (1 << 32) - 1)
