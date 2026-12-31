@@ -49,15 +49,15 @@ class QualificationTests(ExampleDialectTestCase):
             self.assertEqual(hf._checked_revision(Path.cwd(), pin), pin[:-1].decode())
 
     def test_checked_in_bindings_and_immediate_sequences(self) -> None:
-        artifact = generate.TARGET.read_bytes()
+        artifacts = {name: (generate.PACKAGE / name).read_bytes() for name in generate.OUTPUTS}
         for name in generate.SOURCES:
+            target = "_encoding.py" if name in generate.PURE else f"_{Path(name).stem}.py"
             digest = qualification._digest((generate.HOLDFAST / name).read_bytes())
-            self.assertIn(f"# {name} sha256 {digest}\n".encode(), artifact)
-        with (
-            patch.object(generate, "render", return_value=artifact),
-            self.assertRaisesRegex(ValueError, "stale HoldFast"),
-        ):
-            generate.check(Path.cwd(), {}, artifact + b"\n")
+            self.assertIn(f"# {name} sha256 {digest}\n".encode(), artifacts[target])
+        with patch.object(generate, "render", return_value=artifacts):
+            for name, artifact in artifacts.items():
+                with self.subTest(name=name), self.assertRaisesRegex(ValueError, "stale HoldFast"):
+                    generate.check(Path.cwd(), {**artifacts, name: artifact + b"\n"})
         qualification._check_immediates()
 
     def test_signed_guard_oracle_rejects_changed_matching(self) -> None:
