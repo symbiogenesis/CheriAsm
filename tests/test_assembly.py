@@ -11,6 +11,22 @@ from tests.test_support import ExampleDialectTestCase
 
 
 class AssemblyTests(ExampleDialectTestCase):
+    def test_forward_dependencies_and_repeated_uses_are_iterative(self) -> None:
+        depth = sys.getrecursionlimit() + 1
+        chain = [f".equ n{i}, n{i + 1} + 1" for i in range(depth)]
+        source = "\n".join([*chain, f".equ n{depth}, 7", ".set n0, n0 + n0", ".word n0"])
+        unit = asm.Assembler(source, isa=self.isa)
+        self.assertEqual(unit.assemble()[0][0].data, struct.pack("<I", 2 * (depth + 7)))
+
+    def test_cycle_diagnostic_discards_the_acyclic_prefix(self) -> None:
+        source = ".equ base, 2\n.equ left, right + base\n.equ mid, left\n.equ right, mid"
+        with self.assertRaises(dialect.AsmError) as failed:
+            asm.Assembler(source, "cycle.s", isa=self.isa).assemble()
+        self.assertEqual(
+            str(failed.exception),
+            "cycle.s:2: cyclic constant definition: left -> mid -> right -> left",
+        )
+
     def test_fence_letters_and_expression_fallback(self) -> None:
         for text, operands in (
             ("fence", [15, 15]),

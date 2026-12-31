@@ -7,7 +7,7 @@ import Host;
 public Unit ParseLine(Host.Assembler unit, Text raw, Int line)
 {
     let scan = unit.isa._scanner;
-    var text = Host.without_comment(raw, scan: scan).strip();
+    var text = WithoutComment(raw, scan).strip();
     while (len(text) != 0)
     {
         let label = Host.LABEL_RE.prefixmatch(text);
@@ -22,7 +22,7 @@ public Unit ParseLine(Host.Assembler unit, Text raw, Int line)
     if (len(text) == 0) { return; }
     let parts = text.split(maxsplit: 1);
     let head = parts[0].lower();
-    let List<Text> args = if (len(parts) == 2) Host.split_operands(parts[1], scan: scan) else list();
+    let List<Text> args = if (len(parts) == 2) SplitOperands(parts[1], scan) else list();
     if (head.startswith("."))
     {
         Directive(unit, line, head, args);
@@ -41,6 +41,19 @@ private Host.Never Fail(Host.Assembler unit, Int line, Text reason)
 // The pure directive planner returns a diagnostic, state change or item shape.
 private Unit Directive(Host.Assembler unit, Int line, Text name, List<Text> args)
 {
+    let errors = (
+        "no directive {0}",
+        "{0} takes no operands",
+        ".section takes a section name",
+        "no section {1}: the image has .text and .data",
+        "{0} takes one or more symbol names",
+        "{0} takes a name and a value",
+        "{0} takes at least one value",
+        "{0} takes at least one string",
+        "{0} takes a size and no fill value",
+        "{0} takes a boundary",
+        "{0} takes only a boundary; explicit fill is unsupported"
+    );
     let tag = Host._DIRECTIVES.get(name, 0);
     let first = if (len(args) > 0) args[0] else "";
     let names = Host._encoding.NameCount(tag, len(args));
@@ -55,9 +68,9 @@ private Unit Directive(Host.Assembler unit, Int line, Text name, List<Text> args
     }
     let section = first == ".text" || first == ".data";
     let action = Host._encoding.Directive(tag, len(args), section, valid);
-    if (action < len(Host._DIRECTIVE_ERRORS))
+    if (action < len(errors))
     {
-        Fail(unit, line, Host._DIRECTIVE_ERRORS[action].format(name, first));
+        Fail(unit, line, errors[action].format(name, first));
     }
     if (action == 11 || action == 12)
     {
@@ -79,7 +92,7 @@ private Unit Directive(Host.Assembler unit, Int line, Text name, List<Text> args
         let blob = bytearray();
         foreach (let arg in args)
         {
-            blob.extend(Host._string(arg, line, unit));
+            blob.extend(String(arg, line, unit));
             if (action == 17) { blob.append(0); }
         }
         items.append(Host.AssemblyItem("data", line, unit.section, text: name,
@@ -125,6 +138,109 @@ private Map<Int, Host.AssemblyItem> Definitions(Host.Assembler unit)
     return assignments;
 }
 
+// A use can see the most recent strictly earlier assignment. In its
+// absence, even the first assignment may refer to itself.
+private Int Assignment(Host.Assembler unit, Text name, Int line)
+{
+    let lines = unit.constant_lines[name];
+    var low = 0;
+    var high = len(lines);
+    while (low < high)
+    {
+        let middle = (low + high) / 2;
+        if (lines[middle] < line) { low = middle + 1; }
+        else { high = middle; }
+    }
+    return lines[Host._encoding.AssignmentIndex(low)];
+}
+
+// Traverse the same definition-to-use edges in first-seen order on failure.
+// The explicit stack keeps a long chain independent of host recursion limits.
+private Host.Never ReportCycle(Host.Assembler unit, Map<Int, Host.AssemblyItem> definitions,
+                               Map<Int, List<Int>> users)
+{
+    let Set<Int> visited = set();
+    let Map<Int, Int> active = dict();
+    foreach (let root in users)
+    {
+        if (Host.operator.contains(visited, root)) { continue; }
+        let path = Host._single(root);
+        let indices = Host._single(0);
+        active[root] = 0;
+        visited.add(root);
+        while (len(path) > 0)
+        {
+            let children = users[path[-1]];
+            let index = indices[-1];
+            if (index == len(children))
+            {
+                active.pop(path.pop());
+                indices.pop();
+                continue;
+            }
+            indices[-1] += 1;
+            let child = children[index];
+            let start = active.get(child);
+            if (start != None)
+            {
+                let List<Text> names = list();
+                foreach (let i in start..len(path)) { names.append(definitions[path[i]].text); }
+                names.append(definitions[child].text);
+                Fail(unit, child, "cyclic constant definition: " + " -> ".join(names));
+            }
+            if (!Host.operator.contains(visited, child))
+            {
+                visited.add(child);
+                active[child] = len(path);
+                path.append(child);
+                indices.append(0);
+            }
+        }
+    }
+    Host._invalid("inconsistent assignment dependencies");
+}
+
+// Index by definition line rather than symbol so each .set has its own
+// dependencies. Queue roots in discovery order, including forward references.
+// Multiple uses of the same definition have matching edges and counts.
+private List<Host.AssemblyItem> OrderedConstants(Host.Assembler unit, Map<Int, Host.AssemblyItem> definitions)
+{
+    let Map<Int, List<Int>> users = dict();
+    let Map<Int, Int> pending = dict();
+    foreach (let item in definitions.values())
+    {
+        users.setdefault(item.line, list());
+        pending[item.line] = 0;
+        foreach (let token in Host._tokenize(item.args[0], unit, item.line))
+        {
+            let (kind, name) = token;
+            if (kind == "name" && Host.operator.contains(unit.constant_lines, name))
+            {
+                let source = Assignment(unit, name, item.line);
+                users.setdefault(source, list()).append(item.line);
+                pending[item.line] += 1;
+            }
+        }
+    }
+    let List<Host.AssemblyItem> ready = list();
+    foreach (let line in users)
+    {
+        if (pending[line] == 0) { ready.append(definitions[line]); }
+    }
+    var cursor = 0;
+    while (cursor < len(ready))
+    {
+        foreach (let line in users[ready[cursor].line])
+        {
+            pending[line] -= 1;
+            if (pending[line] == 0) { ready.append(definitions[line]); }
+        }
+        cursor += 1;
+    }
+    if (len(ready) != len(definitions)) { ReportCycle(unit, definitions, users); }
+    return ready;
+}
+
 private Unit EvaluateConstants(Host.Assembler unit, List<Host.AssemblyItem> constants)
 {
     foreach (let item in constants)
@@ -147,7 +263,7 @@ public Host.AssemblyResult Assemble(Host.Assembler unit, bool recordSites)
     unit.sites = list();
     unit.constants = dict();
     let assignments = Definitions(unit);
-    let constants = unit._ordered_constants(assignments);
+    let constants = OrderedConstants(unit, assignments);
     unit.strict = false;
     var iteration = 1;
     while (iteration != 0)
@@ -193,6 +309,15 @@ public Host.AssemblyResult Assemble(Host.Assembler unit, bool recordSites)
 
 public Map<Text, Int> Layout(Host.Assembler unit, bool first)
 {
+    let errors = (
+        "alignment exponent exceeds the bounded section size",
+        "invalid alignment exponent",
+        "alignment must be positive",
+        "assembly exceeds the bounded section size",
+        "negative item size",
+        "section exceeds the 64-bit address space",
+        "section exceeds the host buffer size limit"
+    );
     let Map<Text, Int> bases = dict();
     bases[".text"] = unit.text_base;
     bases[".data"] = unit.data_base;
@@ -226,8 +351,8 @@ public Map<Text, Int> Layout(Host.Assembler unit, bool first)
         {
             result = Host._encoding.Place(base, here, item.size < 0, abs(item.size), budget, Host._MAX_SIZE);
         }
-        if (result < len(Host._PLACEMENT_ERRORS)) { Fail(unit, item.line, Host._PLACEMENT_ERRORS[result]); }
-        let end = result - len(Host._PLACEMENT_ERRORS);
+        if (result < len(errors)) { Fail(unit, item.line, errors[result]); }
+        let end = result - len(errors);
         item.size = end - here;
         cursor[item.section] = end;
     }
@@ -357,7 +482,12 @@ private Maybe<Int> Scalar(Host.Assembler unit, Text spec, Text text, Host.Assemb
 {
     let bank = Host._BANKS.get(spec);
     let number = if (bank == None) None else bank.get(text.strip().lower());
-    let spelling = if (spec == "vm" || spec == "v0") Host._SPELLINGS.get(text.lower(), 3) else 3;
+    var spelling = 3;
+    if (spec == "vm" || spec == "v0")
+    {
+        let mask = text.lower();
+        spelling = if (mask == "") 0 else if (mask == "v0") 1 else if (mask == "v0.t") 2 else 3;
+    }
     let action = Host._encoding.ScalarOperand(Host.dialect._TAGS.get(spec, 0), spelling, number != None);
     if (action == 1 && number != None) { return number; }
     if (action == 2) { return Expression(text, unit, item, pc); }
@@ -388,7 +518,7 @@ public Int ValueOf(Host.Assembler unit, Text name, Host.AssemblyItem item, Int h
     if (source == 1) { return here; }
     if (source == 2) { return unit.symbols[name]; }
     if (source == 3) { return unit.externals[name]; }
-    if (source == 4) { return unit.constant_values[unit._constant_line(name, item.line)]; }
+    if (source == 4) { return unit.constant_values[Assignment(unit, name, item.line)]; }
     if (source == 5) { Fail(unit, item.line, "no symbol " + name); }
     return 0;
 }
@@ -397,7 +527,7 @@ public Int ValueOf(Host.Assembler unit, Text name, Host.AssemblyItem item, Int h
 // Save the last accepting prefix so 0x without hex digits starts with decimal 0.
 public Host.Tokens Lex(Text text)
 {
-    let codes = Host._lex_codes(text);
+    let codes = LexCodes(text);
     let List<Host.Token> tokens = list();
     var start = 0;
     while (start < len(codes))
@@ -432,12 +562,17 @@ private Int Atom(Host.Token token, Host.Assembler unit, Host.AssemblyItem item, 
 
 private Int Binary(Int frame, Int left, Int right, Host.Assembler unit, Int line)
 {
+    let errors = (
+        "invalid constant expression: division by zero",
+        "invalid constant expression: negative shift count",
+        "left shift exceeds the bounded expression width"
+    );
     let plan = Host._encoding.ExprBinary(frame, left < 0, abs(left), right < 0, abs(right),
                                          unit.strict, unit.section_limit != None);
     if (plan >= 16) { return Host.dialect._signed(plan); }
     if (plan >= len(Host._BIT_OPS))
     {
-        Fail(unit, line, Host._ARITHMETIC_ERRORS[plan - len(Host._BIT_OPS)]);
+        Fail(unit, line, errors[plan - len(Host._BIT_OPS)]);
     }
     return Host._bits(plan, left, right, unit, line);
 }
@@ -445,6 +580,14 @@ private Int Binary(Int frame, Int left, Int right, Host.Assembler unit, Int line
 // Use explicit stacks. Each step consumes a token, reduces a frame, or stops.
 public Int Expression(Text text, Host.Assembler unit, Host.AssemblyItem item, Int here)
 {
+    let errors = (
+        "expression ended early",
+        "cannot read {!r} here",
+        "unbalanced parenthesis",
+        "trailing input in {!r}",
+        "expression nested too deeply",
+        "constant exceeds the bounded expression width"
+    );
     let tokens = Host._tokenize(text, unit, item.line);
     let bounded = unit.section_limit != None;
     let limit = Host.sys.getrecursionlimit();
@@ -453,7 +596,7 @@ public Int Expression(Text text, Host.Assembler unit, Host.AssemblyItem item, In
         let value = Atom(tokens[0], unit, item, here);
         if (bounded && Host._encoding.ExprStep(false, 0, 0, limit, value.bit_length()) != 0)
         {
-            Fail(unit, item.line, Host._PARSE_ERRORS[-1]);
+            Fail(unit, item.line, errors[-1]);
         }
         return value;
     }
@@ -493,7 +636,7 @@ public Int Expression(Text text, Host.Assembler unit, Host.AssemblyItem item, In
         }
         else
         {
-            let message = Host._PARSE_ERRORS[action - 5].format(if (action == 6) spelling else text);
+            let message = errors[action - 5].format(if (action == 6) spelling else text);
             Fail(unit, item.line, message);
         }
         at += 1;
@@ -720,16 +863,22 @@ public Host.LexRows LexerTable()
     return tuple(rows);
 }
 
-public List<Int> Dependencies(Host.Assembler unit, Host.AssemblyItem item)
+public List<Host.Instr> Materialize(Int rd, Int value)
 {
-    let List<Int> lines = list();
-    foreach (let token in Host._tokenize(item.args[0], unit, item.line))
-    {
-        let (kind, name) = token;
-        if (kind == "name" && Host.operator.contains(unit.constant_lines, name))
-        {
-            lines.append(unit._constant_line(name, item.line));
-        }
-    }
-    return lines;
+    let bits = Host._encoding.DataBits(Host._U64, value < 0, abs(value));
+    return Instructions(rd, Host.dialect._load_plan(bits));
+}
+
+// Do not publish sites until the output write has succeeded.
+public Int WriteFile(Host.Path source, Host.Path elf, Maybe<List<Host.Site>> sites,
+                     Host.dialect.Dialect isa, Maybe<Int> limit)
+{
+    let unit = Host.Assembler(source.read_text(encoding: "utf-8"), source.name,
+                              isa: isa, section_limit: limit);
+    let (sections, symbols, entry) = unit.assemble(record_sites: sites != None);
+    Host.image.write_elf(elf, sections, symbols, entry);
+    if (sites != None) { sites.extend(unit.sites); }
+    var size = 0;
+    foreach (let section in sections) { size += len(section.data); }
+    return size;
 }

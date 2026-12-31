@@ -151,9 +151,16 @@ private Host.Slot DecodeSlot(Host.Value value)
     var List<Host._Piece> pieces = list();
     foreach (let part in Host._array(item["pieces"]))
     {
-        let (hi, lo, top, bottom) = Host._array(part);
-        pieces.append((Host._scalar(hi, int), Host._scalar(lo, int),
-                       Host._scalar(top, int), Host._scalar(bottom, int)));
+        // Unpacking probes at most five values. Check each scalar before
+        // reporting a length error, including the first surplus coordinate.
+        let List<Int> coordinates = list();
+        foreach (let index in Host._array(part))
+        {
+            coordinates.append(Host._scalar(index, int));
+            if (len(coordinates) > 4) { break; }
+        }
+        let (hi, lo, top, bottom) = coordinates;
+        pieces.append((hi, lo, top, bottom));
     }
     return Host.Slot(kind, name, width, signed, align, tuple(pieces));
 }
