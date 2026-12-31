@@ -29,6 +29,12 @@ class ImageTests(unittest.TestCase):
         }
         self.raw = image.elf_bytes(self.sections, self.symbols, 0x1004)
 
+    def assert_readers_reject(self, raw: bytes, reason: str) -> None:
+        with self.assertRaisesRegex(ValueError, reason):
+            image.read_fixed_loads(raw)
+        with self.assertRaisesRegex(ValueError, reason):
+            image.read_only_section(raw, ".rodata")
+
     def test_file_layout_and_physical_loads(self) -> None:
         ident, kind, machine, version, entry, phoff, shoff, flags, *sizes = HEADER.unpack_from(
             self.raw
@@ -138,10 +144,7 @@ class ImageTests(unittest.TestCase):
             with self.subTest(offset=offset):
                 raw = bytearray(self.raw)
                 struct.pack_into("<Q", raw, 32, offset)  # e_phoff
-                with self.assertRaisesRegex(ValueError, "program header table"):
-                    image.read_fixed_loads(bytes(raw))
-                with self.assertRaisesRegex(ValueError, "program header table"):
-                    image.read_only_section(bytes(raw), ".rodata")
+                self.assert_readers_reject(bytes(raw), "program header table")
 
     def test_program_table_without_loads(self) -> None:
         raw = bytearray(self.raw)
@@ -174,10 +177,7 @@ class ImageTests(unittest.TestCase):
                 image.read_fixed_loads(bytes(raw))
         overlap = image.FixedSection(".conflict", self.ro.addr + 3, b"!")
         conflicting = image.elf_bytes([*self.sections, overlap], self.symbols, 0x1004)
-        with self.assertRaisesRegex(ValueError, "overlap"):
-            image.read_fixed_loads(conflicting)
-        with self.assertRaisesRegex(ValueError, "overlap"):
-            image.read_only_section(conflicting, ".rodata")
+        self.assert_readers_reject(conflicting, "overlap")
 
     def test_read_only_section_matches_loaded_bytes(self) -> None:
         data = image.read_only_section(self.raw, ".rodata")

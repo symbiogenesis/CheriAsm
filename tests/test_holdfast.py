@@ -20,10 +20,9 @@ class HoldFastTests(ExampleDialectTestCase):
     def test_native_argument_conversion_rejects_wrapping(self) -> None:
         check_holdfast._check_abi((0, 32, 1, False, False, 2**64 - 1))
         for value in (-1, 2**64, 2**64 + 1, 2**128, False):
-            with self.subTest(value=value), self.assertRaisesRegex(dialect.AsmError, "u64"):
-                check_holdfast._check_abi((0, 32, 1, False, False, value))
-            with self.subTest(value=value), self.assertRaisesRegex(dialect.AsmError, "u64"):
-                check_holdfast._check_abi((value, 32, 1, True, False, 0))
+            for args in ((0, 32, 1, False, False, value), (value, 32, 1, True, False, 0)):
+                with self.subTest(args=args), self.assertRaisesRegex(dialect.AsmError, "u64"):
+                    check_holdfast._check_abi(args)
         with self.assertRaisesRegex(ValueError, "Boolean"):
             check_holdfast._check_abi((0, 32, 1, 1, False, 0))
 

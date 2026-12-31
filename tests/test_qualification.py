@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Qualification controls that run without installing either consumer."""
 
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -13,6 +14,19 @@ from tests.test_support import TABLE, ExampleDialectTestCase
 
 
 class QualificationTests(ExampleDialectTestCase):
+    def assert_both_outcomes(self, report: Mapping[str, int | str]) -> None:
+        self.assertGreater(int(report["accepted"]), 0)
+        self.assertGreater(int(report["refused"]), 0)
+
+    def assert_change_detected(
+        self, check: Callable[[], object], binding: str, value: int, reason: str
+    ) -> None:
+        with (
+            patch.object(_encoding, binding, return_value=value),
+            self.assertRaisesRegex(ValueError, reason),
+        ):
+            check()
+
     def test_qualification_requires_exact_holdfast_checkout(self) -> None:
         pin = (hf.SCRIPTS / "holdfast-revision").read_bytes()
         self.assertRegex(pin, rb"^[0-9a-f]{40}\n\Z")
@@ -48,13 +62,11 @@ class QualificationTests(ExampleDialectTestCase):
 
     def test_signed_guard_oracle_rejects_changed_matching(self) -> None:
         report = qualification._check_guards()
-        for key in ("accepted", "refused", "matched"):
-            self.assertGreater(int(report[key]), 0)
-        with (
-            patch.object(_encoding, "Permit", return_value=0),
-            self.assertRaisesRegex(ValueError, "guard validation changed"),
-        ):
-            qualification._check_guards()
+        self.assert_both_outcomes(report)
+        self.assertGreater(int(report["matched"]), 0)
+        self.assert_change_detected(
+            qualification._check_guards, "Permit", 0, "guard validation changed"
+        )
 
     def test_register_and_operand_plans(self) -> None:
         self.assertEqual(qualification._check_registers()["names"], 223)
@@ -67,11 +79,9 @@ class QualificationTests(ExampleDialectTestCase):
             qualification._check_registers()
         report = qualification._check_operands()
         self.assertEqual((report["accepted"], report["refused"]), (477, 194))
-        with (
-            patch.object(_encoding, "MemoryOperand", return_value=1),
-            self.assertRaisesRegex(ValueError, "operand result changed"),
-        ):
-            qualification._check_operands()
+        self.assert_change_detected(
+            qualification._check_operands, "MemoryOperand", 1, "operand result changed"
+        )
         with self.assertRaisesRegex(ValueError, "invalid register entry"):
             dialect._bank(lambda _: 1)
         with self.assertRaisesRegex(ValueError, "invalid register entry"):
@@ -91,21 +101,15 @@ class QualificationTests(ExampleDialectTestCase):
             (qualification._check_scanner, {"ScanStep", "ScanEnd"}),
         ):
             with self.subTest(names=names):
-                report = run()
-                self.assertGreater(int(report["accepted"]), 0)
-                self.assertGreater(int(report["refused"]), 0)
+                self.assert_both_outcomes(run())
                 with self.assertRaisesRegex(RuntimeError, "assembly evaluator mismatch"):
                     qualification._compare_assembly(lambda *_: -1, run, names)
-        with (
-            patch.object(_encoding, "PowerOfTwo", return_value=1),
-            self.assertRaisesRegex(ValueError, "layout result changed"),
-        ):
-            qualification._check_layout()
-        with (
-            patch.object(_encoding, "ScanEnd", return_value=5),
-            self.assertRaisesRegex(ValueError, "scanner result changed"),
-        ):
-            qualification._check_scanner()
+        self.assert_change_detected(
+            qualification._check_layout, "PowerOfTwo", 1, "layout result changed"
+        )
+        self.assert_change_detected(
+            qualification._check_scanner, "ScanEnd", 5, "scanner result changed"
+        )
 
     def test_selected_scanner_is_used_for_both_comments_and_fields(self) -> None:
         scan = Mock(side_effect=asm._groups)
@@ -124,9 +128,7 @@ class QualificationTests(ExampleDialectTestCase):
             self.assertEqual(asm._INDEX.fullmatch(f"x1[{c}]") is not None, continues)
 
     def test_expression_lexer_preserves_spelling_and_diagnostics(self) -> None:
-        report = qualification._check_lexer()
-        self.assertGreater(int(report["accepted"]), 0)
-        self.assertGreater(int(report["refused"]), 0)
+        self.assert_both_outcomes(qualification._check_lexer())
         self.assertEqual(
             asm._lex("0x+٠٢"), (("dec", "0"), ("name", "x"), ("op", "+"), ("dec", "٠٢"))
         )
@@ -144,11 +146,9 @@ class QualificationTests(ExampleDialectTestCase):
 
     def test_string_decoder_and_refusal(self) -> None:
         qualification._check_literals()
-        with (
-            patch.object(_encoding, "Unescape", return_value=0),
-            self.assertRaisesRegex(ValueError, "quoted string result changed"),
-        ):
-            qualification._check_literals()
+        self.assert_change_detected(
+            qualification._check_literals, "Unescape", 0, "quoted string result changed"
+        )
         literal = Mock(side_effect=[b"", b"hi", None])
         isa = dialect.Dialect({}, _literal=literal)
         unit = asm.Assembler('.asciz "1", "2"', isa=isa)
@@ -162,21 +162,15 @@ class QualificationTests(ExampleDialectTestCase):
         self.assertEqual(result["images"], 513)
         with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
             qualification._compare_elf(lambda *_: 0, writer=True)
-        with (
-            patch.object(_encoding, "SymbolRecord", return_value=0),
-            self.assertRaisesRegex(ValueError, "ELF writer result changed"),
-        ):
-            qualification._check_writer()
+        self.assert_change_detected(
+            qualification._check_writer, "SymbolRecord", 0, "ELF writer result changed"
+        )
 
     def test_elf_readers_preserve_results_and_refusal_order(self) -> None:
-        result = qualification._check_readers()
-        self.assertGreater(int(result["accepted"]), 0)
-        self.assertGreater(int(result["refused"]), 0)
-        with (
-            patch.object(_encoding, "Carrier", return_value=0),
-            self.assertRaisesRegex(ValueError, "ELF reader result changed"),
-        ):
-            qualification._check_readers()
+        self.assert_both_outcomes(qualification._check_readers())
+        self.assert_change_detected(
+            qualification._check_readers, "Carrier", 0, "ELF reader result changed"
+        )
         with self.assertRaisesRegex(RuntimeError, "ELF evaluator mismatch"):
             qualification._compare_elf(lambda *_: 0, writer=False)
 
