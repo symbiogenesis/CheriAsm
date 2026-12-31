@@ -19,6 +19,7 @@ from cheriasm import _encoding, asm, dialect, image
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
 from scripts.check_holdfast import PC
+from scripts.generate_holdfast import digest as _digest
 
 # Updating a table requires reviewing its changed rows and guard conventions.
 TABLES = {
@@ -33,10 +34,6 @@ ELF_DIGESTS = {
     "packing.s": "fdb53c35a10d85d23aaa847d44de8de618c916bd1873bcb70d630207938bf6c5",
     "immediate.s": "ce969d1911039214a61f5e878f9b63e20a7219580bd160c4cc81fa86e4f330d8",
 }
-
-
-def _digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def _compact_json(value: object) -> str:

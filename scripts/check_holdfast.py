@@ -3,7 +3,6 @@
 
 import argparse
 import ctypes
-import hashlib
 import json
 import re
 import subprocess
@@ -22,15 +21,15 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "src"), str(root)]
 
 from cheriasm import asm, dialect, image
-from scripts.generate_holdfast import HOLDFAST
+from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
 from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
 
-SCRIPTS = Path(__file__).resolve().parent
 PROOFS = SCRIPTS.parent / "tests/proofs"
 EXAMPLES = SCRIPTS.parent / "examples"
 THEOREMS = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
 PC = 0x8000_18E0
+COMMAND_ERRORS = (OSError, RuntimeError, ValueError, dialect.AsmError, subprocess.SubprocessError)
 
 
 @dataclass(frozen=True)
@@ -140,7 +139,7 @@ def _prove(
         raise ValueError(f"Rocq replay failed: {error.stderr or error.stdout or error}") from error
     if axioms:
         raise ValueError(f"unexpected encoder assumptions: {axioms}")
-    return {name: hashlib.sha256(text.encode()).hexdigest() for name, text in units}
+    return {name: digest(text.encode()) for name, text in units}
 
 
 def _check_abi(values: tuple[int | bool, ...]) -> None:
@@ -205,8 +204,10 @@ def _compile_native(
         module.write_bytes(bounded)
         receipt = lowering.lower_file(root.resolve(), module, output_c=source)
         lowered = source.read_bytes()
-        if receipt["source_sha256"] != hashlib.sha256(bounded).hexdigest() or (
-            receipt["lowered_c_sha256"] != hashlib.sha256(lowered).hexdigest()
+        lowered_digest = digest(lowered)
+        if (
+            receipt["source_sha256"] != digest(bounded)
+            or receipt["lowered_c_sha256"] != lowered_digest
         ):
             raise ValueError("HoldFast lowering differs from its receipt")
         exports = (
@@ -229,9 +230,9 @@ def _compile_native(
         subprocess.run(command, check=True, timeout=60)
         loaded = ctypes.CDLL(str(library))
         artifacts = {
-            "lowered_c": hashlib.sha256(lowered).hexdigest(),
-            "exports": hashlib.sha256(exports).hexdigest(),
-            "library": hashlib.sha256(library.read_bytes()).hexdigest(),
+            "lowered_c": lowered_digest,
+            "exports": digest(exports),
+            "library": digest(library.read_bytes()),
         }
 
     word = ctypes.c_ulong
@@ -483,11 +484,14 @@ def check(
     return count
 
 
+def check_proof_support(parser: argparse.ArgumentParser, *, prove: bool) -> None:
+    if prove and sys.platform == "win32":
+        parser.error("run --prove in WSL with HoldFast's Linux toolchain")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument(
-        "--holdfast-root", required=True, type=Path, help="trusted HoldFast checkout"
-    )
+    add_holdfast_root(parser)
     parser.add_argument("--source", type=Path, help="comparison assembly input (default copy.s)")
     parser.add_argument("--freehold-root", type=Path, help="FreeHold checkout for qualification")
     parser.add_argument(
@@ -511,8 +515,7 @@ def main() -> None:
             parser.error("run --qualify on Linux or in WSL")
     elif args.freehold_root is not None:
         parser.error("--freehold-root requires --qualify")
-    if args.prove and sys.platform == "win32":
-        parser.error("run --prove in WSL with HoldFast's Linux toolchain")
+    check_proof_support(parser, prove=args.prove)
     if args.native and sys.platform != "linux":
         parser.error("run --native on Linux or in WSL")
     try:
@@ -525,13 +528,7 @@ def main() -> None:
         candidate = with_holdfast(isa, args.holdfast_root, prove=args.prove)
         native = with_native(isa, args.holdfast_root) if args.native else None
         count = check(isa, candidate, source.read_text(encoding="utf-8"), native=native)
-    except (
-        OSError,
-        RuntimeError,
-        ValueError,
-        dialect.AsmError,
-        subprocess.SubprocessError,
-    ) as error:
+    except COMMAND_ERRORS as error:
         parser.error(str(error))
     if args.prove:
         sys.stdout.write("Rocq checked the pure HoldFast translation with no assumptions.\n")
