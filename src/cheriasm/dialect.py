@@ -2,15 +2,14 @@
 # Adapted for CheriAsm from HoldFast and FreeHold.
 """Load an explicit generated table and supply the authored fence instruction."""
 
-import json
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from pathlib import Path
-from typing import Final, cast
+from typing import Final
 
-from . import _encoding
+from . import _encoding, _json
 
 VERSION: Final = 1
 
@@ -211,25 +210,13 @@ def _validate(row: Row) -> None:
             raise ValueError("invalid operand constraint")
 
 
-type _JSON = dict[str, _JSON] | list[_JSON] | str | int | float | None
-
-
-def _unique(pairs: list[tuple[str, _JSON]]) -> dict[str, _JSON]:
-    result: dict[str, _JSON] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate key {key!r}")
-        result[key] = value
-    return result
-
-
-def _object(value: _JSON) -> dict[str, _JSON]:
+def _object(value: _json.Value) -> dict[str, _json.Value]:
     if not isinstance(value, dict):
         raise ValueError("expected a JSON object")
     return value
 
 
-def _array(value: _JSON) -> list[_JSON]:
+def _array(value: _json.Value) -> list[_json.Value]:
     if not isinstance(value, list):
         raise ValueError("expected a JSON array")
     return value
@@ -242,12 +229,12 @@ def _scalar[T](value: object, expected: type[T]) -> T:
     return value
 
 
-def _piece(value: _JSON) -> _Piece:
+def _piece(value: _json.Value) -> _Piece:
     hi, lo, top, bottom = (_scalar(index, int) for index in _array(value))
     return hi, lo, top, bottom
 
 
-def _slot(value: _JSON) -> Slot:
+def _slot(value: _json.Value) -> Slot:
     item = _object(value)
     return Slot(
         kind=_scalar(item["kind"], str),
@@ -259,7 +246,7 @@ def _slot(value: _JSON) -> Slot:
     )
 
 
-def _require(value: _JSON, guard: str) -> Require:
+def _require(value: _json.Value, guard: str) -> Require:
     kind, operand, values = _array(value)
     return Require(
         _scalar(kind, str),
@@ -269,7 +256,7 @@ def _require(value: _JSON, guard: str) -> Require:
     )
 
 
-def _row(value: _JSON) -> Row:
+def _row(value: _json.Value) -> Row:
     record = _object(value)
     guard = _scalar(record["guard"], str)
     row = Row(
@@ -403,7 +390,7 @@ class Dialect:
 
 def load(path: Path) -> Dialect:
     """Load one versioned instruction set independently of other assemblers."""
-    decoded = cast(_JSON, json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique))
+    decoded = _json.load(path)
     try:
         raw = _object(decoded)
         header, rows = _object(raw["header"]), _object(raw["rows"])

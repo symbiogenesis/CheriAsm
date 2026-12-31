@@ -2,10 +2,11 @@
 """Verify an offline package against a reviewed Git revision and file inventory."""
 
 import hashlib
-import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
+
+from . import _json
 
 REPOSITORY = "https://github.com/symbiogenesis/CheriAsm"
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -27,13 +28,6 @@ def _snapshot_paths(
     return package, manifest
 
 
-def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate key in CheriAsm pin")
-    return fields
-
-
 def verify(tools: Path, *, expected: Mapping[str, object] | None = None) -> str:
     """Verify the package and optionally its pin against a Git snapshot, returning its revision."""
     revision, _ = _verify(tools, expected)
@@ -50,7 +44,7 @@ def _verify(tools: Path, expected: Mapping[str, object] | None) -> tuple[str, tu
     package, manifest = _snapshot_paths(tools)
     if not manifest.is_file() or not package.is_dir():
         raise ValueError("expected a CheriAsm package directory and pin file")
-    pin: object = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    pin = _json.load(manifest, duplicate_error="duplicate key in CheriAsm pin")
     if not isinstance(pin, dict) or pin.get("repository") != REPOSITORY:
         raise ValueError("invalid CheriAsm source identity")
     revision = pin.get("revision")
