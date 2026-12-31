@@ -38,6 +38,7 @@ EHDR_SIZE, PHDR_SIZE = _ELF_HEADER.size, _PROGRAM_HEADER.size
 SHDR_SIZE, SYM_SIZE = _SECTION_HEADER.size, 24
 _SHN_LORESERVE = 0xFF00
 _ADDRESS_SPACE = 1 << 64
+_TABLE_NAMES = (".symtab", ".strtab", ".shstrtab")
 
 
 class _Header(NamedTuple):
@@ -250,6 +251,11 @@ def _check_address(address: int, label: str) -> None:
         raise ValueError(f"ELF {label} address must be an unsigned 64-bit integer")
 
 
+def _check_section_extent(name: str, address: int, size: int) -> None:
+    if not _encoding.ContainsExtent(address, size, _ADDRESS_SPACE):
+        raise ValueError(f"ELF {name} section wraps its physical address extent")
+
+
 def elf_bytes(
     sections: Sequence[Section | FixedSection],
     symbols: Mapping[str, tuple[str, int]],
@@ -269,15 +275,14 @@ def elf_bytes(
     named = {section for section, _ in symbols.values()}
     sections = [s for s in sections if s.data or s.name in named]
     # The null section and three metadata tables also need ordinary section indices.
-    if len(sections) + 4 >= _SHN_LORESERVE:
+    if len(sections) + 1 + len(_TABLE_NAMES) >= _SHN_LORESERVE:
         raise ValueError("too many ELF sections for ordinary section numbering")
     # Symbols identify sections by name, and the loader finds .symtab by name.
     # Ambiguous names would silently bind either lookup to the wrong section.
-    section_names = {".symtab", ".strtab", ".shstrtab"}
+    section_names = set(_TABLE_NAMES)
     for section in sections:
         _check_address(section.addr, f"section {section.name}")
-        if not _encoding.ContainsExtent(section.addr, len(section.data), _ADDRESS_SPACE):
-            raise ValueError(f"ELF {section.name} section wraps its physical address extent")
+        _check_section_extent(section.name, section.addr, len(section.data))
         if section.name in section_names:
             raise ValueError(f"duplicate or reserved ELF section name: {section.name}")
         section_names.add(section.name)
@@ -289,8 +294,8 @@ def elf_bytes(
 
     shstrtab, strtab = _Strtab(), _Strtab()
     # Section header names, in the order the headers are written.
-    sh_names = [shstrtab.add("")] + [shstrtab.add(s.name) for s in sections]
-    sh_names += [shstrtab.add(n) for n in (".symtab", ".strtab", ".shstrtab")]
+    sh_names = [shstrtab.add(s.name) for s in sections]
+    sym_name, str_name, shstr_name = map(shstrtab.add, _TABLE_NAMES)
 
     symtab = bytearray(SYM_SIZE)  # the null symbol
     locals_first: set[str] = set() if global_symbols is None else symbols.keys() - global_symbols
@@ -303,57 +308,48 @@ def elf_bytes(
             )
             symtab += record.to_bytes(SYM_SIZE, "little")
 
-    # The file: headers, then each section's bytes at an aligned offset, then
-    # the two string tables and the symbol table, then the section headers.
-    offset = EHDR_SIZE + PHDR_SIZE * len(sections)
-    placements: list[tuple[int, int]] = []
-    for section in sections:
-        # Keep file offsets sixteen-byte aligned. The headers below declare
-        # only the alignment the section's absolute address also satisfies.
-        offset = _encoding.AlignFile(offset, True)
-        placements.append((offset, _encoding.SectionAlignment(section.addr)))
-        offset += len(section.data)
-
-    tables: list[tuple[int, bytearray]] = []
-    for blob in (symtab, strtab.blob, shstrtab.blob):
-        offset = _encoding.AlignFile(offset, False)
-        tables.append((offset, blob))
-        offset += len(blob)
-
-    shoff = _encoding.AlignFile(offset, False)
-
-    header = _encoding.FileRecord(entry, shoff, len(sections))
-    parts: list[bytes | bytearray] = [header.to_bytes(EHDR_SIZE, "little")]
-    # Reuse the same placement in the program and section headers.
-    for section, (file_offset, alignment) in zip(sections, placements, strict=True):
-        program = _encoding.ProgramRecord(
-            section.p_flags, file_offset, section.addr, len(section.data), alignment
-        )
-        parts.append(program.to_bytes(PHDR_SIZE, "little"))
-
+    programs: list[bytes] = []
+    payloads: list[bytes | bytearray] = []
+    headers = [0]  # the null section header
     cursor = EHDR_SIZE + PHDR_SIZE * len(sections)
-    payloads = ((at, s.data) for s, (at, _) in zip(sections, placements, strict=True))
-    for at, blob in (*payloads, *tables):
-        parts.extend((bytes(at - cursor), blob))
-        cursor = at + len(blob)
-    parts.append(bytes(shoff - cursor))
 
-    parts.append(bytes(SHDR_SIZE))  # the null section header
-    for i, (section, (file_offset, alignment)) in enumerate(zip(sections, placements, strict=True)):
-        payload = _encoding.PayloadRecord(
-            sh_names[i + 1], section.flags, section.addr, file_offset, len(section.data), alignment
+    def place(blob: bytes | bytearray, *, loadable: bool = False) -> int:
+        """Append the aligned payload and return its file offset for both headers."""
+        nonlocal cursor
+        offset = _encoding.AlignFile(cursor, loadable)
+        payloads.extend((bytes(offset - cursor), blob))
+        cursor = offset + len(blob)
+        return offset
+
+    for section, name in zip(sections, sh_names, strict=True):
+        offset = place(section.data, loadable=True)
+        # The file offset is sixteen-byte aligned. Advertise only the alignment
+        # the section's absolute address also satisfies.
+        alignment = _encoding.SectionAlignment(section.addr)
+        size = len(section.data)
+        program = _encoding.ProgramRecord(section.p_flags, offset, section.addr, size, alignment)
+        programs.append(program.to_bytes(PHDR_SIZE, "little"))
+        headers.append(
+            _encoding.PayloadRecord(name, section.flags, section.addr, offset, size, alignment)
         )
-        parts.append(payload.to_bytes(SHDR_SIZE, "little"))
 
-    symtab_off, symtab_blob = tables[0]
-    symbols_record = _encoding.SymbolsRecord(
-        sh_names[-3], symtab_off, len(symtab_blob), len(sections), first_global
+    headers.append(
+        _encoding.SymbolsRecord(sym_name, place(symtab), len(symtab), len(sections), first_global)
     )
-    parts.append(symbols_record.to_bytes(SHDR_SIZE, "little"))
-    for name_offset, (at, blob) in zip(sh_names[-2:], tables[1:], strict=True):
-        strings = _encoding.StringsRecord(name_offset, at, len(blob))
-        parts.append(strings.to_bytes(SHDR_SIZE, "little"))
-    return b"".join(parts)
+    for name, blob in ((str_name, strtab.blob), (shstr_name, shstrtab.blob)):
+        headers.append(_encoding.StringsRecord(name, place(blob), len(blob)))
+
+    shoff = _encoding.AlignFile(cursor, False)
+    header = _encoding.FileRecord(entry, shoff, len(sections))
+    return b"".join(
+        (
+            header.to_bytes(EHDR_SIZE, "little"),
+            *programs,
+            *payloads,
+            bytes(shoff - cursor),
+            *(record.to_bytes(SHDR_SIZE, "little") for record in headers),
+        )
+    )
 
 
 def write_elf(
@@ -414,8 +410,7 @@ def read_only_section(blob: bytes, name: str) -> Section:
     address, size = section.address, section.size
     if not _encoding.ReadOnly(section.kind, size, section.flags):
         raise ValueError(f"ELF {name} section must be allocated, read-only and non-executable")
-    if not _encoding.ContainsExtent(address, size, _ADDRESS_SPACE):
-        raise ValueError(f"ELF {name} section wraps its physical address extent")
+    _check_section_extent(name, address, size)
     if not _encoding.ContainsExtent(section.offset, size, len(blob)):
         raise ValueError("ELF extent exceeds the image bytes")
     view = memoryview(blob)

@@ -13,6 +13,20 @@ PACKAGE_FILE = re.compile(r"[a-z_][a-z_0-9]*\.py|py\.typed")
 REQUIRED_MODULES = frozenset({"__init__.py", "asm.py", "dialect.py", "image.py", "pin.py"})
 
 
+def _redirected(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def _snapshot_paths(
+    tools: Path, *, redirect_error: str = "CheriAsm source paths must not redirect"
+) -> tuple[Path, Path]:
+    """Locate the package and pin without following redirects, even before export."""
+    package, manifest = tools / "cheriasm", tools / "cheriasm-pin.json"
+    if _redirected(package) or _redirected(manifest):
+        raise ValueError(redirect_error)
+    return package, manifest
+
+
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -33,10 +47,7 @@ def verified_paths(tools: Path) -> tuple[Path, ...]:
 
 
 def _verify(tools: Path, expected: Mapping[str, object] | None) -> tuple[str, tuple[Path, ...]]:
-    manifest = tools / "cheriasm-pin.json"
-    package = tools / "cheriasm"
-    if any(path.is_symlink() or path.is_junction() for path in (package, manifest)):
-        raise ValueError("CheriAsm source paths must not redirect")
+    package, manifest = _snapshot_paths(tools)
     if not manifest.is_file() or not package.is_dir():
         raise ValueError("expected a CheriAsm package directory and pin file")
     pin: object = json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique)
@@ -49,7 +60,7 @@ def _verify(tools: Path, expected: Mapping[str, object] | None) -> tuple[str, tu
         raise ValueError("snapshot does not match the selected Git blobs")
     found: dict[str, str] = {}
     for path in package.iterdir():
-        if path.is_symlink() or path.is_junction():
+        if _redirected(path):
             raise ValueError(f"unexpected CheriAsm redirect: {path}")
         if path.name == "__pycache__" and path.is_dir():
             continue

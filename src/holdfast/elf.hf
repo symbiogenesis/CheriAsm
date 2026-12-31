@@ -5,13 +5,15 @@ module Elf;
 // Use mathematical addition even when the supplied segment would wrap.
 public bool ContainsExtent(Nat start, Nat size, Nat limit) => start + size <= limit;
 
-public bool ProgramTable(Nat stride, Nat count, Nat offset, Nat length) =>
-    stride == 56 && count > 0 && count < 65_535 &&
+public bool TableExtent(Nat stride, Nat count, Nat offset, Nat length) =>
     offset >= 64 && ContainsExtent(offset, stride * count, length);
+
+public bool ProgramTable(Nat stride, Nat count, Nat offset, Nat length) =>
+    stride == 56 && count > 0 && count < 65_535 && TableExtent(stride, count, offset, length);
 
 public bool SectionTable(Nat stride, Nat names, Nat count, Nat offset, Nat length) =>
     stride == 64 && names > 0 && names < count && count < 65_280 &&
-    offset >= 64 && ContainsExtent(offset, stride * count, length);
+    TableExtent(stride, count, offset, length);
 
 // Validate every PT_LOAD before enforcing fixed-image policy.
 public bool LoadExtent(Nat offset, Nat physical, Nat stored, Nat memory, Nat length) =>
@@ -39,7 +41,7 @@ public Nat FixedLoad(Nat physical, Nat mapped, Nat stored, Nat memory, Nat flags
 }
 
 // Sorted nonempty segments may meet at an endpoint.
-public bool DisjointAfter(Nat earlier, Nat size, Nat later) => earlier + size <= later;
+public bool DisjointAfter(Nat earlier, Nat size, Nat later) => ContainsExtent(earlier, size, later);
 
 // Check the three ELF section permission bits. Other metadata is independent.
 public bool ReadOnly(Nat kind, Nat size, Nat flags) => kind == 1 && size > 0 && flags % 8 == 2;
@@ -170,23 +172,26 @@ public Nat ProgramRecord(Nat flags, Nat offset, Nat address, Nat size, Nat align
 public Nat SymbolRecord(Nat name, Nat binding, Nat section, Nat value) =>
     Word(name + 4_294_967_296 * (16 * binding + 65_536 * section), value);
 
-public Nat PayloadRecord(Nat name, Nat flags, Nat address, Nat offset, Nat size, Nat alignment)
+// Every section header uses the same eight words. Only the symbol table
+// supplies a link, an info field and a nonzero entry size.
+public Nat SectionRecord(Nat name, Nat kind, Nat flags, Nat address, Nat offset,
+                         Nat size, Nat linkInfo, Nat alignment, Nat entrySize)
 {
-    let placement = Word(offset, Word(size, Word(0, alignment)));
-    return Word(name + 4_294_967_296, Word(flags, Word(address, placement)));
+    let geometry = Word(linkInfo, Word(alignment, entrySize));
+    let placement = Word(address, Word(offset, Word(size, geometry)));
+    return Word(name + kind * 4_294_967_296, Word(flags, placement));
 }
+
+public Nat PayloadRecord(Nat name, Nat flags, Nat address, Nat offset, Nat size, Nat alignment) =>
+    SectionRecord(name, 1, flags, address, offset, size, 0, alignment, 0);
 
 // The symbol table links to the string table after all payloads and
 // itself. Its info field holds the first non-local symbol index.
 public Nat SymbolsRecord(Nat name, Nat offset, Nat size, Nat count, Nat firstGlobal)
 {
     let link = count + 2 + 4_294_967_296 * firstGlobal;
-    let geometry = Word(size, Word(link, Word(8, 24)));
-    return Word(name + 2 * 4_294_967_296, Word(0, Word(0, Word(offset, geometry))));
+    return SectionRecord(name, 2, 0, 0, offset, size, link, 8, 24);
 }
 
-public Nat StringsRecord(Nat name, Nat offset, Nat size)
-{
-    let geometry = Word(size, Word(0, 1));
-    return Word(name + 3 * 4_294_967_296, Word(0, Word(0, Word(offset, geometry))));
-}
+public Nat StringsRecord(Nat name, Nat offset, Nat size) =>
+    SectionRecord(name, 3, 0, 0, offset, size, 0, 1, 0);

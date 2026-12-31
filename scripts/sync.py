@@ -13,7 +13,7 @@ from tempfile import NamedTemporaryFile
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from cheriasm.pin import PACKAGE_FILE, REPOSITORY, REQUIRED_MODULES, REVISION, verify
+from cheriasm import pin
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -32,13 +32,18 @@ def _replace(path: Path, data: bytes) -> None:
         Path(output.name).replace(path)
 
 
+def _check_pin(manifest: Path, encoded: bytes) -> None:
+    if manifest.read_bytes() != encoded:
+        raise ValueError("pin does not match the selected Git blobs")
+
+
 def sync(tools: Path, revision: str, *, check: bool = False, pin_only: bool = False) -> None:
-    if not REVISION.fullmatch(revision) or git("cat-file", "-t", revision).strip() != b"commit":
+    if not pin.REVISION.fullmatch(revision) or git("cat-file", "-t", revision).strip() != b"commit":
         raise ValueError("supply a full Git commit ID")
-    package = tools / "cheriasm"
-    manifest = tools / "cheriasm-pin.json"
-    if not tools.is_dir() or any(p.is_symlink() or p.is_junction() for p in (package, manifest)):
-        raise ValueError("expected a tools directory and plain package and pin paths")
+    path_error = "expected a tools directory and plain package and pin paths"
+    if not tools.is_dir():
+        raise ValueError(path_error)
+    package, manifest = pin._snapshot_paths(tools, redirect_error=path_error)
     # Older revisions kept the package at the repository root.
     source = "src/cheriasm"
     if not git("ls-tree", "--name-only", revision, "--", source):
@@ -46,31 +51,31 @@ def sync(tools: Path, revision: str, *, check: bool = False, pin_only: bool = Fa
     blobs: dict[str, bytes] = {}
     for entry in git("ls-tree", "-z", f"{revision}:{source}").decode().split("\0")[:-1]:
         info, name = entry.split("\t", 1)
-        if not info.startswith("100644 blob ") or not PACKAGE_FILE.fullmatch(name):
+        if not info.startswith("100644 blob ") or not pin.PACKAGE_FILE.fullmatch(name):
             raise ValueError(f"unexpected package entry: {name}")
         blobs[name] = git("cat-file", "blob", f"{revision}:{source}/{name}")
-    if not REQUIRED_MODULES.issubset(blobs):
+    if not pin.REQUIRED_MODULES.issubset(blobs):
         raise ValueError("incomplete package")
-    pin = {
-        "repository": REPOSITORY,
+    snapshot = {
+        "repository": pin.REPOSITORY,
         "revision": revision,
         "files": {k: hashlib.sha256(v).hexdigest() for k, v in blobs.items()},
     }
-    encoded = (json.dumps(pin, indent=2) + "\n").encode()
+    encoded = (json.dumps(snapshot, indent=2) + "\n").encode()
     if pin_only:
-        if not check:
+        if check:
+            _check_pin(manifest, encoded)
+        else:
             _replace(manifest, encoded)
-        elif manifest.read_bytes() != encoded:
-            raise ValueError("pin does not match the selected Git blobs")
         return
     if check:
-        verify(tools, expected=pin)
+        pin.verify(tools, expected=snapshot)
         return
-    if manifest.exists() and not package.exists():
-        if manifest.read_bytes() != encoded:
-            raise ValueError("pin does not match the selected Git blobs")
-    elif manifest.exists():
-        verify(tools)
+    if manifest.exists():
+        if package.exists():
+            pin.verify(tools)
+        else:
+            _check_pin(manifest, encoded)
     elif package.exists() and any(package.iterdir()):
         raise ValueError("refusing to overwrite an unmanaged package")
     package.mkdir(exist_ok=True)
@@ -80,7 +85,7 @@ def sync(tools: Path, revision: str, *, check: bool = False, pin_only: bool = Fa
     for name, data in blobs.items():
         _replace(package / name, data)
     _replace(manifest, encoded)
-    verify(tools, expected=pin)
+    pin.verify(tools, expected=snapshot)
 
 
 class _Args(argparse.Namespace):
