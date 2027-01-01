@@ -21,6 +21,8 @@ cheriasm = "cheriasm.__main__:main"
 
 [dependency-groups]
 dev = [
+    # HoldFast's native parser cache uses the same lock as the pinned toolchain.
+    "filelock==4.7.0; sys_platform == 'linux'",
     "markguard @ git+https://github.com/symbiogenesis/MarkGuard.git@386742c11ee5386097ae7e56fe457bf3054fd43e",
     "ruff>=0.17.8",
     "ty>=1.5.0",
@@ -70,8 +72,12 @@ select = [
 "src/cheriasm/_pin.py" = ["C408", "PERF401", "UP032", "UP034"]
 "scripts/_sync.py" = ["C408", "E501", "PIE808", "UP012", "UP032", "UP034"]
 "scripts/_comparison.py" = ["C408", "C410", "E501", "PERF401", "PIE808", "UP032", "UP034"]
+"scripts/_qualification.py" = [
+    "C405", "C408", "C410", "E501", "PERF401", "PIE808", "PLC0206", "RUF005", "UP012",
+    "UP018", "UP032", "UP034",
+]
 # These commands use argument lists with known executables and no shell.
 "scripts/sync.py" = ["S603"]
 "scripts/check_holdfast.py" = ["S603"]
 "scripts/generate_holdfast.py" = ["S603"]
-"tests/test_distribution.py" = ["S603"]
+"scripts/test_hosted.py" = ["S603"]

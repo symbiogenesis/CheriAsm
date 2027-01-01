@@ -9,19 +9,38 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    env:
+      VOS_BUILD_ROOT: ${{ github.workspace }}/out/holdfast
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: latest-known
+          version: "0.14.0"
           require-checksums: true
-          python-version: "3.15"
+          python-version: "3.15.3"
       - run: uv sync --locked
       - run: uv run --locked ruff format --check
       - run: uv run --locked ruff check
       - run: uv run --locked ty check
-      - run: uv run --locked python -X dev -W error -m unittest discover -s tests -v
+      - name: Prepare the pinned HoldFast parser and proof tools
+        run: |
+          revision=$(cat scripts/holdfast-revision)
+          [[ $revision =~ ^[0-9a-f]{40}$ ]]
+          git init ../HoldFast
+          git -C ../HoldFast fetch --depth=1 https://github.com/symbiogenesis/HoldFast.git "$revision"
+          git -C ../HoldFast checkout --detach "$revision"
+          sudo apt-get update
+          sudo apt-get install -y opam build-essential pkg-config libgmp-dev
+          opam init --bare -y
+          cd ../HoldFast
+          opam switch create holdfast-menhir-ocaml-5.5.2 --repos=default --empty --no-switch -y
+          opam switch import tools/opam/menhir.lock --switch=holdfast-menhir-ocaml-5.5.2 -y
+          opam switch create holdfast-rocq-9.3.1-ocaml-5.5.2 --repos=default --empty --no-switch -y
+          opam switch import tools/opam/rocq.lock --switch=holdfast-rocq-9.3.1-ocaml-5.5.2 -y
+          uv run --no-project --python 3.15.3 python tools/run.py holdfast-parser support
+      - run: uv run --locked python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
+      - run: uv run --locked python -B scripts/check_holdfast.py --holdfast-root ../HoldFast --prove --native
       - run: uv build --no-sources
       - run: uv run --locked markguard verify-distribution dist/*.whl dist/*.tar.gz

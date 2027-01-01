@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run trusted hosted HoldFast cases against the checkout's Python interfaces."""
+"""Run the hosted cases, optionally checking generated bindings and the native suite."""
 
 import argparse
 import hashlib
@@ -20,7 +20,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
 from typing import Any, Never
-from unittest.mock import Mock, PropertyMock, call, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
@@ -100,19 +100,15 @@ HOST = SimpleNamespace(
     ValueError=ValueError,
     RuntimeError=RuntimeError,
     SystemExit=SystemExit,
-    Exception=Exception,
-    AssertionError=AssertionError,
     Mock=Mock,
     PropertyMock=PropertyMock,
     patch=patch,
-    call=call,
     replace=replace,
     ExitStack=ExitStack,
     StringIO=StringIO,
     redirect_stderr=redirect_stderr,
     packed=_packed,
     slice=slice,
-    pow=pow,
     shl=operator.lshift,
     shr=operator.rshift,
     contains=operator.contains,
@@ -137,7 +133,6 @@ IMPORTS = {
     "sys": sys,
     "json": json,
     "tomllib": tomllib,
-    "struct": struct,
     "re": re,
     "hashlib": hashlib,
     "subprocess": subprocess,
@@ -147,7 +142,11 @@ IMPORTS = {
 
 def _load(path: Path, root: Path, output: Path, support: ModuleType | None) -> ModuleType:
     # Keep the emitted code available to tracebacks only for the duration of the run.
-    source = generate.emit_hosted(root, path.read_bytes())
+    try:
+        source = generate.emit_hosted(root, path.read_bytes())
+    except (ValueError, subprocess.CalledProcessError) as error:
+        error.add_note(f"While compiling {path}")
+        raise
     target = output / f"{path.stem}.py"
     target.write_text(source, encoding="utf-8")
     module = ModuleType(path.stem)
@@ -159,10 +158,16 @@ def _load(path: Path, root: Path, output: Path, support: ModuleType | None) -> M
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     generate.add_holdfast_root(parser)
-    parser.add_argument("--suite", action="append", help="only run this module (repeatable)")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--suite", action="append", help="only run this module (repeatable)")
+    selection.add_argument(
+        "--all", action="store_true", help="also check regeneration and all native cases"
+    )
     args = parser.parse_args()
     root = args.holdfast_root.resolve()
     hf._checked_revision(root, (ROOT / "scripts/holdfast-revision").read_bytes())
+    if args.all:
+        generate.check_checkout(root)
     modules = {p.stem: p for p in sorted(SUITES.glob("*.hf"))}
     helpers = modules.pop("support", None)
     selected = args.suite or list(modules)
@@ -180,7 +185,8 @@ def main() -> None:
             for test in tests:
                 try:
                     with ExitStack() as stack:
-                        test(Case(stack))
+                        if test(Case(stack)) is not None:
+                            raise AssertionError("hosted cases must return Unit")
                 except Skip as exc:
                     skipped += 1
                     sys.stdout.write(f"SKIP {name}.{test.__name__} {exc}\n")
@@ -191,6 +197,15 @@ def main() -> None:
                     passed += 1
             sys.stdout.write(f"{name} ran {len(tests)} cases\n")
     sys.stdout.write(f"{passed} passed, {skipped} skipped\n")
+    if args.all:
+        # tools/run.py forwards Windows arguments unchanged to WSL from the HoldFast root.
+        manifest = (ROOT / "holdfast.tests.toml").relative_to(root, walk_up=True).as_posix()
+        sys.stdout.flush()
+        subprocess.run(
+            [sys.executable, "-B", "tools/run.py", "holdfast", "test", manifest, "--all"],
+            cwd=root,
+            check=True,
+        )
 
 
 if __name__ == "__main__":

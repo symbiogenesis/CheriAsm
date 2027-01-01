@@ -13,7 +13,7 @@ from types import ModuleType
 SCRIPTS = Path(__file__).resolve().parent
 HOLDFAST = SCRIPTS.parent / "src/holdfast"
 PACKAGE = SCRIPTS.parent / "src/cheriasm"
-SCRIPT_HOSTS = {"sync": "sync", "comparison": "check_holdfast"}
+SCRIPT_HOSTS = {"sync": "sync", "comparison": "check_holdfast", "qualification": "qualify_holdfast"}
 HOSTED = ("asm", "dialect", "image", "pin", *SCRIPT_HOSTS)
 PURE = (
     "encoding.hf",
@@ -167,16 +167,21 @@ def check(root: Path, data: dict[str, bytes]) -> None:
             )
 
 
+def check_checkout(root: Path) -> None:
+    data = {name: (HOLDFAST / name).read_bytes() for name in SOURCES}
+    data.update({name: output_path(name).read_bytes() for name in OUTPUTS})
+    check(root, data)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_holdfast_root(parser)
     parser.add_argument("--check", action="store_true", help="compare without updating")
     args = parser.parse_args()
-    data = {name: (HOLDFAST / name).read_bytes() for name in SOURCES}
     if args.check:
-        data.update({name: output_path(name).read_bytes() for name in OUTPUTS})
-        check(args.holdfast_root, data)
+        check_checkout(args.holdfast_root)
     else:
+        data = {name: (HOLDFAST / name).read_bytes() for name in SOURCES}
         for name, generated in render(args.holdfast_root, data).items():
             output_path(name).write_bytes(generated)
 
