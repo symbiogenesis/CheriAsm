@@ -4,6 +4,14 @@ module BoundedEncoding;
 // The host passes a sign and an unsigned magnitude without truncation.
 // The slot span is at most 2^32 and doubles as the refusal sentinel.
 public u64 Fit(u64 span, u64 alignment, bool isSigned, bool negative, u64 magnitude)
+    ~> none
+    ensures (alignment == 0u64 || magnitude % alignment != 0u64) ==> result == span
+    ensures (negative && !isSigned) ==> result == span
+    ensures result == (if (alignment != 0u64 && magnitude % alignment == 0u64)
+        (if (negative)
+             (if (isSigned && magnitude <= span / 2u64) span.SaturatingSub(magnitude) else span)
+         else if (magnitude < span && (!isSigned || magnitude < span / 2u64)) magnitude else span)
+        else span)
 {
     if (alignment != 0 && magnitude % alignment == 0)
     {
@@ -38,6 +46,11 @@ public u64 Fit(u64 span, u64 alignment, bool isSigned, bool negative, u64 magnit
 
 // A validated row assigns only empty destination fields within a 32-bit word.
 public u64 Insert(u64 word, u64 value, u64 sourceUnit, u64 radix, u64 wordUnit)
+    ~> none
+    ensures (sourceUnit == 0u64 || wordUnit == 0u64 || radix == 0u64)
+        ==> result == 4_294_967_296u64
+    ensures (wordUnit != 0u64 && radix != 0u64 && (word / wordUnit) % radix != 0u64)
+        ==> result == 4_294_967_296u64
 {
     if (sourceUnit != 0 && radix != 0 && wordUnit != 0 && (word / wordUnit) % radix == 0)
     {
@@ -57,6 +70,10 @@ public u64 Insert(u64 word, u64 value, u64 sourceUnit, u64 radix, u64 wordUnit)
 public u64 Pack(in Span<byte> fields, u64 word, u64 span, u64 alignment,
                 bool isSigned, bool negative, u64 magnitude)
     ~> reads(fields), calls(Fit, Insert)
+    ensures (!fields.CanRead || fields.Length == 0usize || fields.Length > 96usize ||
+        fields.Length % 3usize != 0usize || word >= 4_294_967_296u64 ||
+        span < 2u64 || span > 4_294_967_296u64 || alignment == 0u64 || alignment >= span)
+        ==> result == 4_294_967_297u64
 {
     if (!fields.CanRead || fields.Length == 0usize || fields.Length > 96usize ||
         fields.Length % 3usize != 0usize || word >= 4_294_967_296u64 ||
@@ -113,6 +130,8 @@ public u64 Pack(in Span<byte> fields, u64 word, u64 span, u64 alignment,
 // the top usize for invalid span geometry, separate from syntax errors.
 public usize Scan(in Span<byte> data, usize start, bool comments)
     ~> reads(data)
+    ensures (!data.CanRead || start > data.Length || data.Length > 0x7FFFFFFFFFFFFFFFusize)
+        ==> result == 0xFFFFFFFFFFFFFFFFusize
 {
     if (!data.CanRead || start > data.Length || data.Length > 0x7FFFFFFFFFFFFFFFusize)
     {
@@ -185,7 +204,14 @@ public usize Scan(in Span<byte> data, usize start, bool comments)
 // Decode an assembler string in caller-owned scratch storage. A UTF-8
 // continuation byte is never ASCII punctuation. An unknown escape keeps
 // the character after the backslash, including every byte of a scalar.
-private u8 Unescape(u8 code)
+public u8 Unescape(u8 code)
+    ~> none
+    ensures (code != 110u8 && code != 116u8 && code != 114u8 && code != 48u8)
+        ==> result == code
+    ensures code == 110u8 ==> result == 10u8
+    ensures code == 116u8 ==> result == 9u8
+    ensures code == 114u8 ==> result == 13u8
+    ensures code == 48u8 ==> result == 0u8
 {
     if (code == 110u8) { return 10u8; }
     if (code == 116u8) { return 9u8; }
@@ -199,6 +225,7 @@ private u8 Unescape(u8 code)
 public usize DecodeLiteral(ref Span<byte> data)
     ~> reads(data), writes(data), calls(Unescape)
     requires data.CanRead && data.CanWrite
+    ensures (old(data.Length) < 2usize || old(data[0usize]) != 34u8) ==> result == old(data.Length)
 {
     if (data.Length < 2usize || data[0usize] != 34u8)
     {
@@ -275,6 +302,8 @@ private usize LexPrefix(in Span<byte> table, ref Span<byte> text, usize start)
 public usize Tokenize(in Span<byte> table, ref Span<byte> text)
     ~> reads(table, text), writes(text), calls(LexPrefix)
     requires table.CanRead && text.CanRead && text.CanWrite
+    requires table.Disjoint(text)
+    ensures table.Length != 2244usize ==> result == 0xFFFFFFFFFFFFFFFFusize
 {
     if (table.Length != 2244usize) { return 0xFFFFFFFFFFFFFFFFusize; }
     var usize end = 0usize;
@@ -292,4 +321,89 @@ public usize Tokenize(in Span<byte> table, ref Span<byte> text)
         }
     }
     return text.Length;
+}
+
+// Executable checks share this module so the native runner exercises the
+// same functions as the exported span adapters.
+public bool TestBranchBounds()
+    ~> none
+{
+    return Fit(8192, 2, true, true, 4096) == 4096u64 &&
+           Fit(8192, 2, true, false, 4096) == 8192u64 &&
+           Fit(8192, 2, true, false, 4094) == 4094u64;
+}
+
+// A branch displacement is even and lies in [-4096, 4094]. The adapter
+// never spells zero as negative. That encoding must also be refused.
+public bool PropertyBranch(bool negative, u64 magnitude)
+    ~> none
+{
+    let bits = Fit(8192, 2, true, negative, magnitude);
+    if ((magnitude & 1u64) != 0u64 || magnitude > 4096u64 ||
+        (negative && magnitude == 0u64) || (!negative && magnitude == 4096u64))
+    {
+        return bits == 8192u64;
+    }
+    if (negative) { return bits < 8192u64 && bits.WrappingAdd(magnitude) == 8192u64; }
+    return bits == magnitude;
+}
+
+// Insert the low five bits at rd (bits 11..7). All surrounding bits
+// must survive. A non-empty destination is a malformed table entry.
+public bool PropertyDestination(u32 word, u64 value)
+    ~> none
+{
+    let base = u64.From(word & 0xFFFFF07Fu32);
+    let packed = Insert(base, value, 1, 32, 128);
+    return packed == (base | (value & 31u64).ShiftLeft(7usize)) &&
+           Insert(base | 128u64, value, 1, 32, 128) == 4_294_967_296u64;
+}
+
+// Check that each control byte has exactly two spellings, and that
+// escaping an already decoded byte leaves it unchanged.
+public bool PropertyEscape(u8 code)
+    ~> none
+{
+    let value = Unescape(code);
+    return Unescape(value) == value &&
+           ((value == 10u8) == (code == 10u8 || code == 110u8)) &&
+           ((value == 9u8) == (code == 9u8 || code == 116u8)) &&
+           ((value == 13u8) == (code == 13u8 || code == 114u8)) &&
+           ((value == 0u8) == (code == 0u8 || code == 48u8));
+}
+
+// The integration client supplies scratch storage for each byte. A
+// quoted escape cannot split a group or start a comment. The decoder
+// refuses an escaped LF and emits one byte for every other code.
+public bool CheckEscapedByte(ref Span<byte> data, u8 code)
+    ~> reads(data), writes(data), calls(Scan, DecodeLiteral, Unescape)
+    requires data.CanRead && data.CanWrite && data.Length == 4usize
+{
+    data[0usize] = 34u8;
+    data[1usize] = 92u8;
+    data[2usize] = code;
+    data[3usize] = 34u8;
+    if (Scan(in data, 0usize, true) != 4usize || Scan(in data, 0usize, false) != 4usize)
+    {
+        return false;
+    }
+    let count = DecodeLiteral(ref data);
+    if (code == 10u8) { return count == 4usize; }
+    return count == 1usize && data[0usize] == Unescape(code);
+}
+
+// Probe one entry in the last row. Row 16, class 130 is the last
+// legal transition. A corrupt class, state or tag must never alias
+// another row or escape the table.
+public bool CheckTokenByte(in Span<byte> table, ref Span<byte> text, u8 code)
+    ~> reads(table, text), writes(text), calls(Tokenize)
+    requires table.CanRead && table.Length == 2244usize
+    requires text.CanRead && text.CanWrite && text.Length == 2usize
+    requires table.Disjoint(text)
+{
+    text[0usize] = 39u8;
+    text[1usize] = code;
+    let stop = Tokenize(in table, ref text);
+    if (code > 130u8) { return stop == 0xFFFFFFFFFFFFFFFFusize; }
+    return stop == 2usize && text[0usize] == 4u8 && text[1usize] == 0u8;
 }
