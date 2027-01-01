@@ -31,9 +31,13 @@ sibling directory.
 Check out the commit in [`scripts/holdfast-revision`](../scripts/holdfast-revision)
 and keep HoldFast's `tools/` clean. For an unpublished revision use a local
 clone containing that commit. The test launcher checks the pin before
-loading the compiler. Use uv 0.14.0 for the pinned HoldFast tools. Run
-`python3 tools/run.py holdfast-parser support` from HoldFast in Linux or WSL
-after installing the two locked opam switches.
+loading the compiler. Use uv 0.14.0 for the pinned HoldFast tools.
+
+On Linux or inside WSL, install the two locked opam switches. If running
+as a non-root user, set a writable, persistent build root with
+`export VOS_BUILD_ROOT="$HOME/.cache/holdfast"`. Keep that setting for
+both repositories. The tools default to `/root/build`. From HoldFast,
+run `python3 tools/run.py holdfast-parser support` before the first check.
 
 ## Run the tests
 
