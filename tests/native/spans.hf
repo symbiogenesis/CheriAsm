@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0
+module NativeSpans;
+import Host;
+import ctypes;
+
+// The separately compiled reader recovers the displacement. All other
+// bits must still encode beq x1, x2, .
+private bool BranchRoundTrip(Host.Any native)
+{
+    let fields = bytes((31, 12, 1, 25, 5, 6, 8, 1, 4, 7, 11, 1));
+    let base = 0x00208063;
+    foreach (let delta in range(-4096, 4096, 2))
+    {
+        let word = native.hf_Pack(fields, len(fields), base, 8192, 2, true, delta < 0, abs(delta));
+        if (word > 0xFFFFFFFF || (word & 0x01FFF07F) != base ||
+            native.hf_ReadBranch(word) != (delta & 8191))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+private Unit CheckLiterals(Host.Case t, Host.Any native)
+{
+    let source = "\"a,#\\n\",b//comment".encode();
+    let line = ctypes.create_string_buffer(source, len(source));
+    t.expect("comment", native.hf_Scan(line, len(line), 0, true) == 9);
+    t.expect("comma", native.hf_Scan(line, len(line), 0, false) == 7);
+    t.expect("decoded", native.hf_DecodeLiteral(line, 7) == 4 &&
+             line.raw.startswith("a,#\n".encode()) && line.raw[7] == ',');
+
+    let scratch = ctypes.create_string_buffer(4);
+    var ok = true;
+    foreach (let code in 0..256)
+    {
+        ok &= bool(native.hf_CheckEscapedByte(scratch, len(scratch), code));
+    }
+    t.expect("escaped-bytes", ok);
+}
+
+private Unit CheckTokens(Host.Case t, Host.Any native)
+{
+    // Two states accept runs of 'a' and the standalone '+'.
+    let row = 132;
+    let size = 17 * row;
+    let storage = ctypes.create_string_buffer(size + 3);
+    storage[1 + 'a'] = 1;
+    storage[row] = 1;
+    storage[row + 1 + 'a'] = 1;
+    storage[1 + '+'] = 2;
+    storage[2 * row] = 2;
+    storage[size] = 'a';
+    storage[size + 1] = 'a';
+    storage[size + 2] = '+';
+    t.expect("tokenized", native.hf_Tokenize(storage, size, 3) == 3 &&
+             storage.raw.endswith(bytes((1, 0, 2))));
+
+    // Enter row 16 at a quote. All legal codes complete a character.
+    storage[1 + 39] = 16;
+    foreach (let i in 1..row) { storage[16 * row + i] = 4; }
+    storage[4 * row] = 4;
+    var ok = true;
+    foreach (let code in 0..256)
+    {
+        ok &= bool(native.hf_CheckTokenByte(storage, size, 2, code));
+    }
+    t.expect("token-classes", ok);
+
+    let refused = 0xFFFFFFFFFFFFFFFF;
+    storage[size] = 39;
+    storage[size + 1] = 130;
+    storage[4 * row] = 8;
+    t.expect("bad-tag", native.hf_Tokenize(storage, size, 2) == refused);
+    storage[4 * row] = 4;
+    storage[size - 1] = 17;
+    t.expect("bad-state", native.hf_Tokenize(storage, size, 2) == refused);
+}
+
+public Unit TestSpans(Host.Case t, Host.Any native)
+{
+    t.expect("branch-round-trip", BranchRoundTrip(native));
+    let triple = bytes((25, 5, 6));
+    t.expect("unaligned", native.hf_Pack(triple, 3, 0, 8192, 2, true, false, 1) == 4_294_967_296);
+    t.expect("short-vector", native.hf_Pack(triple, 2, 0, 8192, 2, true, false, 2) == 4_294_967_297);
+    CheckLiterals(t, native);
+    CheckTokens(t, native);
+}
