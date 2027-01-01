@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+schema = 2
+
+[[case]]
+name = "branch-limits"
+kind = "unit"
+source = "src/holdfast/bounded.hf"
+function = "TestBranchBounds"
+
+[[case]]
+name = "negative-immediate"
+kind = "unit"
+source = "src/holdfast/bounded.hf"
+function = "Fit"
+args = [4096, 1, true, true, 2048]
+expected = 2048
+
+[[case]]
+name = "branch-range"
+kind = "property"
+source = "src/holdfast/bounded.hf"
+function = "PropertyBranch"
+domains = { magnitude = [0, 4098] }
+examples = 8198
+
+[[case]]
+name = "destination-register"
+kind = "property"
+source = "src/holdfast/bounded.hf"
+function = "PropertyDestination"
+examples = 4096
+seed = 23
+
+[[case]]
+name = "escape-alphabet"
+kind = "property"
+source = "src/holdfast/bounded.hf"
+function = "PropertyEscape"
+examples = 256
+
+[[case]]
+name = "native-spans"
+kind = "integration"
+source = "src/holdfast/bounded.hf"
+harness = "tests/native/spans.c"
+providers = [{ source = "tests/native/branch.hf", adapter = "tests/native/branch.c" }]
+expected_trace = [
+    "branch-round-trip", "unaligned", "short-vector", "comment", "comma", "decoded",
+    "escaped-bytes", "tokenized", "token-classes", "bad-tag", "bad-state",
+]
+expected_stdout = ""
+timeout_seconds = 10
+
+[[case]]
+name = "native-laws"
+kind = "proof"
+source = "src/holdfast/bounded.hf"
+required_claims = [
+    "BoundedEncoding.Fit", "BoundedEncoding.Insert", "BoundedEncoding.Pack",
+    "BoundedEncoding.Scan", "BoundedEncoding.Unescape", "BoundedEncoding.DecodeLiteral",
+    "BoundedEncoding.Tokenize",
+]
+
+[case.claim_sha256]
+"BoundedEncoding.Fit" = "12bb55be01d094b69787f05ac70eaafef63d12b4085de4416ba54a3a1eba8e81"
+"BoundedEncoding.Insert" = "b2e423b65db5553a0ecac3c798501f76059cdab0b1c4e0021a3b18def1d0174a"
+"BoundedEncoding.Pack" = "0ae39b67826a215e5dbe32ad68faa7dcd7d1c7acd43dee2220082cb3f57a4366"
+"BoundedEncoding.Scan" = "acc8bc85ebd12a1653d3db647ae2d8c463013036fd3c99d2917acc78dd200e57"
+"BoundedEncoding.Unescape" = "4d78166afefe517a7b3aedd7d3701f1aa7a41ad1f7c757205ae05855c5e59ad7"
+"BoundedEncoding.DecodeLiteral" = "573e2f05298fe2337cd9eb711b954ccb16f13a1110d2fe2bbd68a9153241cbc1"
+"BoundedEncoding.Tokenize" = "fe73e41f250f0a7d69e136b8461bfab1132b0d28894202f6ffeca532f63526c7"
+
+[[case]]
+name = "branch-laws"
+kind = "proof"
+source = "tests/native/branch.hf"
+required_claims = ["BranchReader.BranchRoundTrip", "BranchReader.ReadBranch"]
+
+[case.claim_sha256]
+"BranchReader.BranchRoundTrip" = "e8f320be8cb19d9fdb044fb3edddc0fc7830922d07c3a78069a35fe2fbd147b4"
+"BranchReader.ReadBranch" = "1db0ad0dc386ba32611e1fa1de8cf84ec2a38becb6a53c7a6aec2e84b291b1a0"
+
+[[case]]
+name = "missing-branch-piece"
+kind = "reject"
+source = "tests/native/bad-index.hf"
+diagnostic = { kind = "type", at = "FSucc(FSucc(FSucc(FSucc(FZero<0>()))))", message_contains = "dependent indices" }
+
+[[case]]
+name = "overlapping-lexer-storage"
+kind = "reject"
+source = "tests/native/overlap.hf"
+[case.diagnostic]
+kind = "type"
+at = "in table, ref text"
+rule = "loan.span-argument-disjointness"
+related = ["in table", "ref text"]
+
+[[case]]
+name = "signed-boundaries"
+kind = "mutation"
+source = "src/holdfast/bounded.hf"
+function = "Fit"
+tests = ["negative-immediate", "branch-range"]
+edits = [
+    { before = "<=", after = "<" },
+    { before = "<", after = "<=", occurrence = 2 },
+]
+
+[[case]]
+name = "field-placement"
+kind = "mutation"
+source = "src/holdfast/bounded.hf"
+function = "Insert"
+tests = ["destination-register"]
+edits = [{ before = "wordUnit", after = "1u64", occurrence = 3 }]
+
+[[case]]
+name = "escape-decoder"
+kind = "mutation"
+source = "src/holdfast/bounded.hf"
+function = "Unescape"
+tests = ["escape-alphabet"]
+limit = 3
+
+[[case]]
+name = "misaligned-displacement"
+kind = "mutation"
+source = "src/holdfast/bounded.hf"
+function = "Pack"
+tests = ["native-spans"]
+edits = [{ before = "alignment", after = "1u64", occurrence = 3 }]

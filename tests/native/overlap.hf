@@ -1,0 +1,20 @@
+// SPDX-License-Identifier: Apache-2.0
+module LexicalOverlap;
+
+// Token marks may overwrite the input, never the read-only table.
+private Unit Mark(in Span<byte> table, ref Span<byte> text)
+    ~> reads(table), writes(text)
+    requires table.Disjoint(text)
+    requires table.CanRead && table.Length > 0usize
+    requires text.CanWrite && text.Length > 0usize
+{
+    text[0usize] = table[0usize];
+}
+
+public Unit Overlap()
+{
+    var arena = Span.AllocZeroed(2245usize);
+    let table = arena.Slice(0usize, 2244usize);
+    var text = arena.Slice(2243usize, 2usize);
+    Mark(in table, ref text);
+}
