@@ -1,7 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
-// Frozen qualification corpora and independent oracles for the three encoders.
+// Qualification of the three encoders with frozen corpora and independent oracles.
 module Qualification;
 import Host;
+
+// Freeze the outcome order, diagnostics and final newline of each corpus.
+public Unit Record(Host._Cases cases, Text line, bool refused)
+{
+    cases.digest.update((line + "\n").encode());
+    if (refused) { cases.refused += 1; }
+    else { cases.accepted += 1; }
+}
+
+private Host.Report Corpus(Host._Cases cases, Text label, Text expected)
+{
+    let digest = cases.digest.hexdigest();
+    if (digest != expected) { Host._fail("{} changed: {}".format(label, digest)); }
+    return dict(accepted: cases.accepted, refused: cases.refused, sha256: digest);
+}
+
+// Check the result type as well as its value. True and 1 compare equal in Python.
+public Int CheckResult(Text label, Text name, Host.Arguments args, Int generated, Int evaluated)
+{
+    if (!Host._contains((int, bool), Host._type(generated))
+        || !Host._is(Host._type(generated), Host._type(evaluated)) || generated != evaluated)
+    {
+        Host._runtime("{} evaluator mismatch for {}{}".format(label, name, args));
+    }
+    return generated;
+}
+
+public Host.Report Compare(Host.Evaluator call, Host.CorpusRunner run,
+                            Set<Text> expected, Host.ModuleType target)
+{
+    // Cached table decisions must not hide calls from the observer.
+    if (Host._is(target, Host.dialect))
+    {
+        Host.dialect._slot_start.cache_clear();
+        Host.dialect._reserve.cache_clear();
+    }
+    let elf = Host._is(target, Host.image);
+    let label = if (elf) "ELF" else "assembly";
+    let (results, seen, count) = Host._observe_bindings(call, run, target, label);
+    if (seen != expected)
+    {
+        let coverage = if (elf) "ELF policy" else "assembly";
+        Host._fail("incomplete {} coverage: {}".format(coverage, sorted(seen)));
+    }
+    results["distinct_calls"] = count;
+    return results;
+}
 
 // Include carry transitions, long runs of zeroes and dense nonzero chunks.
 public List<Int> Immediates()
@@ -296,7 +343,7 @@ public Host.Report CheckScanner(Maybe<Host.dialect.Scanner> scan)
         cases.tagged(Host._invalid, Host.asm.without_comment, text, scan: scan);
         cases.tagged(Host._invalid, Host.asm.split_operands, text, scan: scan);
     }
-    return cases.check("scanner result", Host.SCANNER_DIGEST);
+    return Corpus(cases, "scanner result", Host.SCANNER_DIGEST);
 }
 
 // Mix escapes with delimiters, UTF-8, NUL and malformed closing quotes.
@@ -321,7 +368,7 @@ public Host.Report CheckLiterals(Maybe<Host.dialect.Dialect> isa)
     {
         cases.tagged((Host.dialect.AsmError, Host._unicode_error), Literal, text, unit);
     }
-    return cases.check("quoted string result", Host.LITERAL_DIGEST);
+    return Corpus(cases, "quoted string result", Host.LITERAL_DIGEST);
 }
 
 // Exercise every operator pair, all signed quadrants and first-error order.
@@ -384,7 +431,7 @@ public Host.Report CheckLexer(Host.dialect.Lexer lex)
     inputs.extend(("0x" + "F" * 16384, "X" * 4096 + " + 1", "1" * 256, "0xF" * 1024));
     let cases = Host._Cases();
     foreach (let text in inputs) { cases.tagged(Host._invalid, lex, text); }
-    return cases.check("lexer result", Host.LEXER_DIGEST);
+    return Corpus(cases, "lexer result", Host.LEXER_DIGEST);
 }
 
 public Host.Report CheckExpressions(Maybe<Host.dialect.Dialect> isa)
@@ -402,7 +449,7 @@ public Host.Report CheckExpressions(Maybe<Host.dialect.Dialect> isa)
             foreach (let text in inputs) { cases.tagged(Host.dialect.AsmError, unit._eval, text, item, 37); }
         }
     }
-    return cases.check("expression result", Host.EXPRESSION_DIGEST);
+    return Corpus(cases, "expression result", Host.EXPRESSION_DIGEST);
 }
 
 // Exercise every alignment and permission pair, empty sections and both symbol groups.
@@ -558,7 +605,7 @@ private Unit Operand(Host._Cases cases, Host.asm.Assembler unit, Host.Kinds kind
     unit.isa.table["test"] = Host.dialect.Row("T", "test", 0, 0, "", kinds, tuple(), tuple());
     let item = Host.asm.AssemblyItem("insn", 9, ".text", text: "test", args: args);
     let (result, refused) = Host._operand(unit, item);
-    cases.add(Host.json.dumps((kinds, args, result)), refused: refused);
+    Record(cases, Host.json.dumps((kinds, args, result)), refused: refused);
 }
 
 private Unit Scalar(Host._Cases cases, Host.asm.Assembler unit, Text kind, Text text)
@@ -602,7 +649,7 @@ public Host.Report CheckOperands()
         Scalar(cases, unit, kind, "{}[cx31{}]".format(base, shift));
         Scalar(cases, unit, kind, "{}[unknown << {}]".format(base, offset));
     }
-    return cases.check("operand result", Host.OPERAND_DIGEST);
+    return Corpus(cases, "operand result", Host.OPERAND_DIGEST);
 }
 
 private Text Directive(Text source)
@@ -625,7 +672,7 @@ public Host.Report CheckDirectives()
             cases.observe(Host.dialect.AsmError, str, Directive, name + " " + args);
         }
     }
-    return cases.check("directive result", Host.DIRECTIVE_DIGEST);
+    return Corpus(cases, "directive result", Host.DIRECTIVE_DIGEST);
 }
 
 private Text Layout(Host.asm.Assembler unit)
@@ -656,7 +703,7 @@ public Host.Report CheckLayout()
                                       data_base: 0, section_limit: budget);
         cases.observe(Host.dialect.AsmError, Host._compact_json, Layout, unit);
     }
-    return cases.check("layout result", Host.LAYOUT_DIGEST);
+    return Corpus(cases, "layout result", Host.LAYOUT_DIGEST);
 }
 
 private Text AssembleData(Host.asm.Assembler unit)
@@ -698,7 +745,7 @@ public Host.Report CheckAssembly()
         let unit = Host.asm.Assembler(source, isa: isa, text_base: base, data_base: base);
         cases.observe(Host.dialect.AsmError, str, SectionSizes, unit);
     }
-    return cases.check("assembly result", Host.ASSEMBLY_DIGEST);
+    return Corpus(cases, "assembly result", Host.ASSEMBLY_DIGEST);
 }
 
 private Text Validate(Host.dialect.Row row)
@@ -758,7 +805,7 @@ public Host.Report CheckFields()
         Field(cases, 3, 2, full - 3, Host._only((hi, lo, top, bottom)));
     }
     Field(cases, 1, 1, 0, Host._only((0, 0, 0, 0)));
-    return cases.check("field validation", Host.FIELD_DIGEST);
+    return Corpus(cases, "field validation", Host.FIELD_DIGEST);
 }
 
 // Check guard ordering, encoded values and reverse matching at every 4-bit word.
@@ -792,19 +839,21 @@ public Host.Report CheckGuards()
             foreach (let delta in tuple(range(-17, 18)) + (huge, -huge))
             {
                 let result = Host._branch(isa, pc + delta, pc);
-                if (isinstance(result, str)) { cases.add(result, refused: true); }
+                if (isinstance(result, str)) { Record(cases, result, refused: true); }
                 else
                 {
                     if (!Host.dialect.matches_encoding(row, result))
                     {
                         Host._fail("encoded word violates its guard");
                     }
-                    cases.add(str(result));
+                    Record(cases, str(result), refused: false);
                 }
             }
         }
     }
-    return cases.check("guard validation", Host.GUARD_DIGEST, matched: matched);
+    let result = Corpus(cases, "guard validation", Host.GUARD_DIGEST);
+    result["matched"] = matched;
+    return result;
 }
 
 private Text Read(Bytes raw, Int mode)
@@ -870,7 +919,7 @@ public Host.Report CheckReaders()
         program.pack_into(changed, at, 1, flags, origin, start, start, stored, memory, 1);
         CompareReaders(cases, bytes(changed));
     }
-    return cases.check("ELF reader result", Host.READER_DIGEST);
+    return Corpus(cases, "ELF reader result", Host.READER_DIGEST);
 }
 
 // Keep the frozen file-reader digest independent of instruction lookup.
@@ -894,11 +943,11 @@ public Host.Report CompareElf(Host.Evaluator call, bool writer)
     if (writer)
     {
         expected.add("SymbolRecord");
-        return Host._compare_assembly(call, CheckWriter, expected, Host.image);
+        return Compare(call, CheckWriter, expected, Host.image);
     }
     expected.update(("ProgramTable", "SectionTable", "NameTable", "NameOffset", "LoadHeader",
                      "FixedLoad", "DisjointAfter", "InstructionEnd", "ReadOnly", "Carrier"));
-    return Host._compare_assembly(call, CheckLookup, expected, Host.image);
+    return Compare(call, CheckLookup, expected, Host.image);
 }
 
 // Compare the entire lookup tables, including unused entries and error transitions.
@@ -974,4 +1023,253 @@ public Host.Results CompareTables(Map<Text, Host.dialect.Dialect> tables,
                              slot_cases: sweep, elf_sha256: images);
     }
     return results;
+}
+
+public Host.dialect.Dialect Load(Text name, Bytes data)
+{
+    if (Host._digest(data) != Host.TABLES[name])
+    {
+        Host._fail("{} dialect differs from the reviewed table".format(name));
+    }
+    return Host._parse_table(data);
+}
+
+public bool BoundFailure(Text message)
+{
+    return Host._contains(message, "compilation of EncodingProofs.v failed")
+        && Host._contains(message, "No applicable tactic");
+}
+
+public Unit Controls(Host.Path root, Host.dialect.Dialect reference,
+                     Host.dialect.Dialect pure, Map<Text, Bytes> inputs)
+{
+    // The changed source must elaborate and reject the legal lower bound.
+    let changed = Change(inputs["encoding.hf"], "magnitude <= span / 2".encode(),
+                         "magnitude < span / 2".encode());
+    let (candidate, gallina) = Host.hf._prepare_pure(reference, root, changed);
+    if (candidate.call("Fit", 4096, 1, true, true, 2048) != 4096)
+    {
+        Host._fail("changed signed bound was not exercised");
+    }
+    if (!Host._proof_rejected(gallina, changed, inputs["proofs/encoding.hf"], Host._only("fit_spec")))
+    {
+        Host._fail("proof accepted the changed signed bound");
+    }
+
+    // Require a successful build and the changed word before comparing images.
+    let bounded = Change(inputs["bounded.hf"], "field.SaturatingMul(wordUnit)".encode(),
+                         "field.SaturatingMul(1u64)".encode());
+    let (native, _) = Host.hf._compile_native(reference, root, bounded);
+    if (native.encode("addi", list((14, 0, 8)), Host.PC) != 19 + 14 + 8)
+    {
+        Host._fail("changed native field placement was not exercised");
+    }
+    if (!Host._elf_rejected(reference, pure, native, "addi x14, x0, 8"))
+    {
+        Host._fail("ELF comparison missed the changed native placement");
+    }
+}
+
+// Keep proof inputs, theorem selection and the report tied to the same plan.
+public Map<Text, Host.Theorems> ProofPlan(Host.Theorems encoding)
+{
+    return dict(
+        Encoding: encoding,
+        Elf: ("load_extent", "instruction_end", "carrier_spec", "carrier_bounds",
+              "word_fields", "program_fields"),
+        Layout: ("advance_spec", "padding_spec", "padding_minimal", "header_spec", "slot_start_spec"),
+        Expression: ("precedence_spec", "decode_spec", "signed_spec", "sum_spec", "prefix_spec",
+                     "division_spec", "displacement_spec", "read_spec", "permit_spec"),
+        Directives: ("section_spec", "symbol_spec", "data_spec", "placement_spec", "spelling_spec"),
+        Assembly: ("definition_spec", "assignment_spec", "round_spec", "fill_spec", "truncation_spec"),
+        Operands: ("arity_spec", "shape_spec", "composite_spec", "mask_spec", "register_spec",
+                   "address_spec")
+    );
+}
+
+// Read each input once for the run. Check the same inventory before releasing the report.
+public Map<Text, Host.Path> Paths(Host.Path root, Map<Text, Host.Path> consumers)
+{
+    let Map<Text, Host.Path> paths = dict();
+    foreach (let pair in consumers.items())
+    {
+        let (name, base) = pair;
+        paths[name] = base.joinpath("tools/generated/dialect-table.json");
+    }
+    foreach (let name in Host.ELF_DIGESTS) { paths[name] = Host.hf.EXAMPLES.joinpath(name); }
+    foreach (let path in Host._runtime_paths()) { paths[path.name] = path; }
+    foreach (let name in Host.generate.OUTPUTS) { paths[name] = Host.generate.output_path(name); }
+    foreach (let name in ("__init__.py", "parser.py", "pure_host.py", "surface_host.py",
+                          "sync_lowering.py", "hosted.py", "runtime_primitives.py",
+                          "rocq_cache.py", "solver_ledger.py"))
+    {
+        paths["toolchain/" + name] = root.joinpath("tools/toolchain", name);
+    }
+    foreach (let name in Host.generate.SOURCES + Host._only("bounded.hf"))
+    {
+        paths[name] = Host.hf.HOLDFAST.joinpath(name);
+    }
+    foreach (let unit in Host.THEOREMS)
+    {
+        let name = unit.lower() + ".hf";
+        paths["proofs/" + name] = Host.hf.PROOFS.joinpath(name);
+    }
+    foreach (let script in Host.generate.SCRIPT_HOSTS.values())
+    {
+        let name = script + ".py";
+        paths[name] = Host.hf.SCRIPTS.joinpath(name);
+    }
+    foreach (let name in ("holdfast-revision", "generate_holdfast.py", "bindings.hf",
+                          "assemble_holdfast.py"))
+    {
+        paths[name] = Host.hf.SCRIPTS.joinpath(name);
+    }
+    return paths;
+}
+
+public Map<Text, Text> VerifyInputs(Map<Text, Host.Path> paths, Map<Text, Bytes> data)
+{
+    let Map<Text, Text> digests = dict();
+    foreach (let pair in paths.items())
+    {
+        let (name, path) = pair;
+        if (path.read_bytes() != data[name])
+        {
+            Host._fail("{} changed during qualification".format(name));
+        }
+        digests[name] = Host._digest(data[name]);
+    }
+    return digests;
+}
+
+private Unit Prove(Map<Text, Text> proofs, Map<Text, Bytes> data, Text unit, Text translation)
+{
+    let name = unit.lower() + ".hf";
+    proofs.update(Host.hf._prove(translation, data[name], data["proofs/" + name], unit,
+                                 Host.THEOREMS[unit]));
+}
+
+// The mandatory checks use the same snapshots for proofs, evaluation and native code.
+public Host.Summary Qualify(Host.Path root, Host.Path freehold)
+{
+    let consumers = dict(FreeHold: freehold, HoldFast: root);
+    let paths = Paths(root, consumers);
+    let Map<Text, Bytes> data = dict();
+    foreach (let pair in paths.items())
+    {
+        let (name, path) = pair;
+        data[name] = path.read_bytes();
+    }
+    let revision = Host.hf._checked_revision(root, data["holdfast-revision"]);
+    let Map<Text, Host.dialect.Dialect> tables = dict();
+    foreach (let name in consumers) { tables[name] = Load(name, data[name]); }
+    Host.generate.check(root, data);
+
+    let first = tables["FreeHold"];
+    let (pure, gallina) = Host.hf._prepare_pure(first, root, data["encoding.hf"],
+                                                immediate: data["immediate.hf"]);
+    let plans = CheckImmediates(pure.plan);
+    let (templates, _) = Host.hf._evaluator(root, data["pseudo.hf"]);
+    let pseudos = CheckPseudos(templates);
+    let (policy, elfText) = Host.hf._evaluator(root, data["elf.hf"]);
+    let writers = CompareElf(policy, true);
+    let readers = CompareElf(policy, false);
+    let Map<Text, Text> proofs = dict();
+    Prove(proofs, data, "Elf", elfText);
+    Prove(proofs, data, "Encoding", gallina);
+    let (native, artifacts) = Host.hf._compile_native(first, root, data["bounded.hf"]);
+    let vectors = CheckNativeVector(native);
+
+    let (layout, layoutText) = Host.hf._evaluator(root, data["layout.hf"]);
+    let slices = (layout, set(("FieldSpan", "StartSlot", "ReserveSlice", "MatchFixed")));
+    let fields = Host._compare_modules(CheckFields, slices,
+        (layout, set(("FenceFixed", "FenceWidth", "FenceLow"))), target: Host.dialect);
+    let (expression, expressionText) = Host.hf._evaluator(root, data["expression.hf"]);
+    let guards = Host._compare_modules(CheckGuards, (pure.call, set(("Fit", "Insert"))), slices,
+        (layout, set(("PowerOfTwo", "SliceRadix", "ValidGuard"))),
+        (expression, set(("ReadOperand", "SignedValue", "Permit", "OperandLimits", "Displacement"))),
+        target: Host.dialect);
+    let (scanner, scanText) = Host.hf._evaluator(root, data["scanner.hf"]);
+    CheckScannerRoles(scanner);
+    let (assembly, assemblyText) = Host.hf._evaluator(root, data["assembly.hf"]);
+    let symbols = (assembly, set(Host._only("SymbolSource")));
+    let arithmetic = (expression, set(("ExprStep", "ExprUnary", "ExprBinary")));
+    let unescape = (scanner, set(Host._only("Unescape")));
+    // Every corpus constructing an Assembler validates both base addresses.
+    let widths = (pure.call, set(Host._only("FitsUnsigned")));
+    let expressions = Host._compare_modules(Host._check_expressions, widths, arithmetic,
+                                            unescape, symbols);
+    Prove(proofs, data, "Expression", expressionText);
+
+    let (registers, registerText) = Host.hf._evaluator(root, data["registers.hf"]);
+    let aliases = CheckRegisters(registers);
+    let (operands, operandText) = Host.hf._evaluator(root, data["operands.hf"]);
+    CheckSlotKinds(operands);
+    let parsed = Host._compare_modules(CheckOperands, widths,
+        (operands, set(("OperandArity", "ScalarOperand", "MemoryOperand"))), arithmetic, symbols);
+    Prove(proofs, data, "Operands", operandText);
+
+    let (directive, directiveText) = Host.hf._evaluator(root, data["directives.hf"]);
+    let actions = (directive, set(("Directive", "NameCount")));
+    let scan = (scanner, set(("ScanStep", "ScanEnd")));
+    let placement = (layout, set(("Place", "PlaceAligned")));
+    let directives = Host._compare_modules(CheckDirectives, widths, actions, scan,
+                                           (scanner, set(Host._only("LiteralBounds"))));
+    let positions = Host._compare_modules(CheckLayout, widths, actions, placement,
+                                          (expression, set(("ExprStep", "ExprUnary"))));
+    Prove(proofs, data, "Layout", layoutText);
+    Prove(proofs, data, "Directives", directiveText);
+    let units = Host._compare_modules(CheckAssembly, widths, actions, arithmetic, symbols, placement,
+        (assembly, set(("Definition", "AssignmentIndex", "NextPass", "DataSpan",
+                        "DataBits", "PaddingWords"))));
+    Prove(proofs, data, "Assembly", assemblyText);
+
+    let scanning = Host._compare_modules(Host._check_scanner, scan);
+    let literals = Host._compare_modules(Host._check_literals, widths,
+                                         (scanner, set(("LiteralBounds", "LiteralEscape"))));
+    if (native._scanner == None || native._literal == None)
+    {
+        Host._fail("native scanner or string decoder unavailable");
+    }
+    let nativeLiterals = CheckLiterals(native);
+    let nativeScanning = CheckScanner(native._scanner);
+    if (native._lexer == None) { Host._fail("native expression lexer unavailable"); }
+    let (lexer, lexerText) = Host.hf._evaluator(root, data["lexer.hf"]);
+    CheckTransitions(lexer);
+    let lexing = CheckLexer(Host.asm._lex);
+    let nativeLexing = CheckLexer(native._lexer);
+    let nativeExpressions = CheckExpressions(native);
+    let results = CompareTables(tables, pure, native, data);
+    Controls(root, first, pure, data);
+    Host.hf._checked_revision(root, data["holdfast-revision"]);
+    let inputs = VerifyInputs(paths, data);
+
+    let translations = dict(pure: gallina, elf: elfText, layout: layoutText, assembly: assemblyText,
+                            registers: registerText, operands: operandText, directives: directiveText,
+                            expression: expressionText, scanner: scanText, lexer: lexerText);
+    let Map<Text, Text> outputs = dict();
+    foreach (let pair in translations.items())
+    {
+        let (name, text) = pair;
+        outputs[name + "_gallina"] = Host._digest(text.encode());
+    }
+    outputs.update(proofs);
+    outputs.update(artifacts);
+    return dict(
+        schema: "cheriasm-packing/11", holdfast_revision: revision,
+        fields: fields, guards: guards, expressions: expressions,
+        expression_theorems: Host.EXPRESSION_THEOREMS, layout: positions,
+        assembly: units, assembly_theorems: Host.ASSEMBLY_THEOREMS,
+        registers: aliases, operands: parsed, operand_theorems: Host.OPERAND_THEOREMS,
+        directives: directives, directive_theorems: Host.DIRECTIVE_THEOREMS,
+        layout_theorems: Host.LAYOUT_THEOREMS, scanner: scanning, native_scanner: nativeScanning,
+        lexer: lexing, native_lexer: nativeLexing, native_expressions: nativeExpressions,
+        literals: literals, native_literals: nativeLiterals, native_vectors: vectors,
+        elf_readers: readers, elf_writer: writers, immediate_plans: plans,
+        fixed_pseudoinstructions: pseudos, accepted: true,
+        python: Host._python_version(), machine: Host._machine(),
+        inputs_sha256: inputs, artifacts_sha256: outputs, pure_theorems: Host.hf.THEOREMS,
+        elf_theorems: Host.ELF_THEOREMS, native_evidence: "differential", tables: results,
+        controls: list(("changed_lower_bound_rejected_by_proof", "changed_native_field_detected_in_elf"))
+    );
 }

@@ -75,6 +75,53 @@ public Unit TestCheckedInBindingsAndImmediateSequences(Host.Case t)
     qualification._check_immediates();
 }
 
+public Unit TestQualificationPinsAllBindingsAndRejectsChangedInputs(Host.Case t)
+{
+    let checks = qualification._qualification;
+    let consumers = dict(FreeHold: t.root.joinpath("free"), HoldFast: t.root);
+    let paths = checks.Paths(t.root, consumers);
+    foreach (let name in consumers)
+    {
+        t.equal(paths[name], consumers[name].joinpath("tools/generated/dialect-table.json"));
+    }
+    foreach (let name in generate.SOURCES) { t.equal(paths[name], generate.HOLDFAST.joinpath(name)); }
+    foreach (let name in generate.OUTPUTS) { t.equal(paths[name], generate.output_path(name)); }
+    foreach (let script in generate.SCRIPT_HOSTS.values())
+    {
+        t.equal(paths[script + ".py"], generate.SCRIPTS.joinpath(script + ".py"));
+    }
+    let path = t.root.joinpath("input");
+    let snapshot = dict(input: "original".encode());
+    let files = dict(input: path);
+    path.write_bytes(snapshot["input"]);
+    t.equal(checks.VerifyInputs(files, snapshot), dict(input: qualification._digest(snapshot["input"])));
+    path.write_bytes("changed".encode());
+    t.raises(Host.ValueError, "input changed during qualification", checks.VerifyInputs,
+             (files, snapshot));
+}
+
+public Unit TestQualificationReplaysProofsAgainstTheirOriginalInputs(Host.Case t)
+{
+    let checks = qualification._qualification;
+    let paths = checks.Paths(t.root, dict());
+    let replay = t.enter(Host.patch.object(hf, "_prove"));
+    let proofs = dict();
+    foreach (let unit in qualification.THEOREMS)
+    {
+        let name = unit.lower() + ".hf";
+        let source = paths[name].read_bytes();
+        let properties = paths["proofs/" + name].read_bytes();
+        let data = dict();
+        data[name] = source;
+        data["proofs/" + name] = properties;
+        replay.return_value = dict(Host.single((unit, "digest")));
+        checks.Prove(proofs, data, unit, "translation");
+        replay.assert_called_with("translation", source, properties, unit, qualification.THEOREMS[unit]);
+    }
+    t.equal(set(proofs), set(("Encoding", "Elf", "Layout", "Expression", "Directives",
+                              "Assembly", "Operands")));
+}
+
 public Unit TestFieldCorpusDetectsMissingValidation(Host.Case t)
 {
     let report = qualification._check_fields();
@@ -161,6 +208,9 @@ public Unit TestWidthChecksCompareExactBooleanResults(Host.Case t)
     let names = set(Host.single("FitsUnsigned"));
     let report = qualification._compare_modules(WidthChecks, (Host.Mock(return_value: true), names));
     t.equal(report["distinct_calls"], 3);
+    let extra = set(("FitsUnsigned", "Unused"));
+    t.raises(Host.ValueError, "incomplete assembly coverage", qualification._compare_modules,
+             (WidthChecks, (Host.Mock(return_value: true), extra)));
     foreach (let wrong in (1, false))
     {
         t.raises(Host.RuntimeError, "assembly evaluator mismatch for FitsUnsigned",
@@ -399,4 +449,21 @@ public Unit TestNegativeControlRejectsAnUnrelatedFailureOrSurvival(Host.Case t)
     t.raises(Host.RuntimeError, "compiler unavailable", qualification._controls, args);
     replay.side_effect = None;
     t.raises(Host.ValueError, "proof accepted", qualification._controls, args);
+    let failure = "compilation of EncodingProofs.v failed";
+    replay.side_effect = Host.RuntimeError(failure);
+    t.raises(Host.RuntimeError, failure, qualification._controls, args);
+    replay.side_effect = Host.RuntimeError(failure + " No applicable tactic");
+    inputs["bounded.hf"] = hf.HOLDFAST.joinpath("bounded.hf").read_bytes();
+    let native = Host.Mock();
+    t.enter(Host.patch.object(hf, "_compile_native", return_value: (native, dict())));
+    native.encode.return_value = 19;
+    t.raises(Host.ValueError, "placement was not exercised", qualification._controls, args);
+    native.encode.return_value = 19 + 14 + 8;
+    let check = t.enter(Host.patch.object(qualification, "_check_elf"));
+    t.raises(Host.ValueError, "comparison missed", qualification._controls, args);
+    check.side_effect = Host.ValueError("unrelated failure");
+    t.raises(Host.ValueError, "unrelated failure", qualification._controls, args);
+    check.side_effect = qualification.ELFMismatch("wrong bytes");
+    qualification._controls(Host.Path.cwd(), isa, isa, inputs);
+    check.assert_called_with(isa, isa, native, "addi x14, x0, 8");
 }
