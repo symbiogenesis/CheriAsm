@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+module SpanTest;
+import Host;
+
+// Lower the branch reader independently of both the original and the mutated encoder.
+public Text Prepare(Host.Path root, Host.Path output, Host.Any compiled)
+{
+    let hosted = Host.import_module("toolchain.hosted");
+    let cases = Host.import_module("toolchain.package_cases");
+    let ledger = Host.import_module("toolchain.solver_ledger");
+    let source = Host.NATIVE.joinpath("spans.hf").read_bytes();
+    output.joinpath("spans.py").write_text(Host.generate.emit_hosted(root, source), encoding: "utf-8");
+    let branch = cases.CheckedCase.from_source(compiled, Host.NATIVE.joinpath("branch.hf").read_bytes());
+    let checked = Host._one(branch.outputs.values());
+    if (ledger.ledger(checked.gallina))
+    {
+        Host._invalid("branch reader has unresolved solver obligations");
+    }
+    let reader = hosted.span_export("ReadBranch", Host._single("u64"),
+                                    spans: 0, result: "u64");
+    output.joinpath("branch.c").write_text(branch.lower().c_source + reader, encoding: "utf-8");
+    let byteArg = Host._single("u8");
+    let escaped = hosted.span_export("CheckEscapedByte", byteArg, writable: true, result: "bool");
+    let token = hosted.span_export("CheckTokenByte", byteArg, writable: true, spans: 2, result: "bool");
+    let exports = Host.hf._span_exports() + escaped + token;
+    if (!isinstance(exports, str) || !exports) { Host._invalid("missing span test exports"); }
+    return exports;
+}
+
+// A crash, timeout, unexpected output or reordered trace never counts as a detected mutant.
+private List<Text> Failures(Host.Path client, Host.Path library, Text opt, List<Text> expected)
+{
+    let run = Host.subprocess.run((Host.sys.executable, "-B", Host._CLIENT, client, library),
+                                  capture_output: true, timeout: 10, check: false);
+    if (run.returncode)
+    {
+        Host._runtime("span client failed at {} ({}): {}".format(opt, run.returncode, run.stderr.decode()));
+    }
+    let events = Host.json.loads(run.stderr);
+    var List<Text> labels = list();
+    var List<Text> failed = list();
+    foreach (let event in events)
+    {
+        let (label, passed) = event;
+        labels.append(label);
+        if (!passed) { failed.append(label); }
+    }
+    if (run.stdout || labels != expected)
+    {
+        Host._invalid("unexpected span output at {}: {!r}, {!r}".format(opt, run.stdout, events));
+    }
+    return failed;
+}
+
+public Maybe<Text> Observe(Host.Path output, Host.CheckedCase candidate, Text exports,
+                           List<Text> expected)
+{
+    let encoder = output.joinpath("bounded.c");
+    encoder.write_text(candidate.lower().c_source + exports, encoding: "utf-8");
+    let client = output.joinpath("spans.py");
+    let reader = output.joinpath("branch.c");
+    let library = client.with_suffix(".so");
+    let cc = Host.hf._native_compiler();
+    var List<List<Text>> results = list();
+    foreach (let opt in ("-O0", "-O2"))
+    {
+        Host.subprocess.run((cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
+                             opt, encoder, reader, "-o", library), check: true, timeout: 60);
+        results.append(Failures(client, library, opt, expected));
+    }
+    if (results[0] != results[1])
+    {
+        Host._invalid("span failures differ between -O0 and -O2: {}".format(results));
+    }
+    return ", ".join(results[0]) || None;
+}
+
+public Unit CheckMutation(Map<Text, Host.Any> report)
+{
+    let mutant = Host._one(report["mutants"]);
+    if (!report["passed"] || mutant.get("detection") != "runtime" || mutant["detail"] != "unaligned")
+    {
+        Host._failed("misaligned-displacement: {} ({})".format(report["detail"], mutant["detail"]));
+    }
+    Host.sys.stdout.write("native-spans passed at -O0 and -O2, detected misaligned-displacement\n");
+}

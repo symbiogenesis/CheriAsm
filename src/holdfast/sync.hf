@@ -2,6 +2,13 @@
 module Snapshot;
 import Host;
 
+public Unit AddOptions(Host.argparse.ArgumentParser parser)
+{
+    parser.add_argument("--revision", required: true);
+    parser.add_argument("--check", action: "store_true", help: "compare without writing");
+    parser.add_argument("--pin-only", action: "store_true", help: "write or check only cheriasm-pin.json");
+}
+
 // Resolve only regular package blobs. Older revisions kept the package at the root.
 private Map<Text, Bytes> Blobs(Text revision)
 {
