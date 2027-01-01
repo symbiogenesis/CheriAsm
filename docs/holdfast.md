@@ -15,7 +15,7 @@ Use these checks when you change the bindings or their inputs.
 | Check the generated code and the bundled table | [Compare the bindings](#regenerate-or-compare-the-bindings) |
 | Try another encoder on your own file | [Assemble with the evaluator or native encoder](#assemble-with-the-evaluator-or-native-encoder) |
 | Check the operand packing theorems | [Replay the proofs](#replay-the-operand-proofs) |
-| Compare the C11 encoder with the Python bindings and evaluator | [Compare native packing](#compare-native-packing) |
+| Compare the compiled HoldFast encoder with the Python bindings and evaluator | [Compare native packing](#compare-native-packing) |
 | Test both downstream tables and produce a report | [Qualify the FreeHold and HoldFast tables](qualification.md) |
 
 ## Prerequisites
@@ -47,8 +47,8 @@ From CheriAsm, run the binding comparison and both suites together.
 uv run --locked --python 3.15.3 python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
 ```
 
-Without `--all` the launcher runs only the [hosted cases](../tests/hosted).
-Add `--suite image` to run a single module. Write a case as a
+By default the launcher runs the [hosted cases](../tests/hosted).
+Use `--suite image` to run a single module. Write a case as a
 `public Unit TestName(Host.Case t)` function. The launcher compiles
 the trusted sources to temporary modules with the same surface emitter
 as the assembler and gives each case a scratch directory and cleanup
@@ -56,9 +56,20 @@ stack. These checks exercise the shipped Python interfaces, CLI, offline
 exports, license metadata and qualification controls. They run with
 Python semantics and make no proof claims.
 
-The [native manifest](../holdfast.tests.toml) exercises the bounded encoder
-at two C optimization levels. Run these commands from CheriAsm on
-Linux or in WSL to select native checks. The HoldFast launcher resolves
+To run just the [span client](../tests/native/spans.hf) and its alignment
+mutation, replace `--all` with `--suite spans`. The hosted HoldFast client
+calls the compiled encoder and a separately compiled [branch reader](../tests/native/branch.hf)
+through HoldFast's generated exports. It checks all 4,096 aligned branch
+displacements, scanner and literal boundaries, every escape byte and
+lexer class, and malformed fields and lexer tables. The [launcher](../scripts/test_spans.py)
+checks the [expected trace](../tests/native/spans.toml) at `-O0` and `-O2`.
+It also checks that ignoring alignment in `Pack` fails the `unaligned` observation.
+This suite requires the [native compiler](#compare-native-packing) and proof
+tools. On Windows the launcher runs it in WSL.
+
+The [native manifest](../holdfast.tests.toml) covers the remaining native
+checks. Run these commands from CheriAsm on Linux or in WSL to select
+manifest cases. The HoldFast launcher resolves
 paths relative to the caller on Linux. On Windows it forwards arguments
 to WSL from the HoldFast root, so use the combined command above or
 run these examples inside WSL.
@@ -74,23 +85,23 @@ python3 -B ../HoldFast/tools/run.py holdfast test --property --seed 23 --format 
 - Unit cases check typed results. Properties enumerate both signs through
   magnitude 4098 and every escape byte, and sample destination register
   insertion with a fixed seed. Failures include reduced inputs for replay.
-- A linked [reader](../tests/native/branch.hf) checks all 4,096 aligned
-  B-format displacements. Its specification uses `Vec<u64, 4>` and
+- The branch reader's specification uses `Vec<u64, 4>` and
   `Fin<4>` for four fields. A lemma proves the field permutations are
-  inverses. The native trace also checks scanner, lexer and literal spans.
+  inverses.
 - The rejection fixtures require diagnostics for an out-of-range field
   selector and overlapping lexer storage. Proof cases pin statement
   digests for the reader and [bounded contracts](../src/holdfast/bounded.hf).
   They cover fitting, invalid geometry and span boundaries, and escape
   mappings. Review each statement before updating its hash.
 - Targeted and automatic mutations check the signed bounds, field
-  placement, escapes and alignment. Use `--mutation` to run just the campaigns.
+  placement and escapes. Use `--mutation` to run just the manifest campaigns.
   The default run omits mutations. Use `--format json` for evidence.
 
 For local iteration, create `out/` and run the default suite with
 `--save-baseline out/tests.json`. Then use `--affected out/tests.json --list`
 to preview affected cases or omit `--list` to execute them. Run the full
-suite for integration. The [pure proofs](#replay-the-operand-proofs)
+suite with `scripts/test_hosted.py --holdfast-root ../HoldFast --all`
+for integration. The [pure proofs](#replay-the-operand-proofs)
 and [downstream comparisons](qualification.md) are separate checks.
 
 ## Which source to edit

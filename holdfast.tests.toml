@@ -38,18 +38,8 @@ source = "src/holdfast/bounded.hf"
 function = "PropertyEscape"
 examples = 256
 
-[[case]]
-name = "native-spans"
-kind = "integration"
-source = "src/holdfast/bounded.hf"
-harness = "tests/native/spans.c"
-providers = [{ source = "tests/native/branch.hf", adapter = "tests/native/branch.c" }]
-expected_trace = [
-    "branch-round-trip", "unaligned", "short-vector", "comment", "comma", "decoded",
-    "escaped-bytes", "tokenized", "token-classes", "bad-tag", "bad-state",
-]
-expected_stdout = ""
-timeout_seconds = 10
+# The hosted span client and its Pack mutation run via scripts/test_hosted.py
+# --suite spans or --all. See tests/native/spans.toml.
 
 [[case]]
 name = "native-laws"
@@ -122,11 +112,3 @@ source = "src/holdfast/bounded.hf"
 function = "Unescape"
 tests = ["escape-alphabet"]
 limit = 3
-
-[[case]]
-name = "misaligned-displacement"
-kind = "mutation"
-source = "src/holdfast/bounded.hf"
-function = "Pack"
-tests = ["native-spans"]
-edits = [{ before = "alignment", after = "1u64", occurrence = 3 }]
