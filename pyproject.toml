@@ -67,6 +67,8 @@ select = [
 ]
 "src/cheriasm/_dialect.py" = ["C408", "E501", "PERF401", "PLC0206", "SIM110", "UP032", "UP034"]
 "src/cheriasm/_image.py" = ["C408", "E501", "PERF401", "PIE808", "UP018", "UP034"]
+"src/cheriasm/_pin.py" = ["C408", "PERF401", "UP032", "UP034"]
+"scripts/_sync.py" = ["C408", "E501", "PIE808", "UP012", "UP032", "UP034"]
 # These commands use argument lists with known executables and no shell.
 "scripts/sync.py" = ["S603"]
 "scripts/check_holdfast.py" = ["S603"]
