@@ -27,7 +27,8 @@ type Tokens = tuple[Token, ...]
 type Template = tuple[str, int, tuple[tuple[int, int], ...]]
 type AssemblyResult = tuple[list[image.Section], dict[str, tuple[str, int]], int]
 type _Select = Callable[[dialect.Dialect], dialect.Dialect]
-type _Externals = Mapping[str, int]
+type _Pattern = re.Pattern[str]
+type _FormTable = tuple[tuple[int, int], ...]
 
 
 _slice = slice
@@ -63,18 +64,8 @@ MASK64 = _U64 - 1
 
 
 _LEX_ROWS: Final = _asm.LexerTable()
-
-
-_NAME_TAIL: Final = _asm.NameClass(5)
-_NAME: Final = _asm.NameClass(0) + _NAME_TAIL + "*"
-_SYMBOL: Final = re.compile(_NAME)
-LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
-_INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(.+?)\s*)?\]")
-_BANKS: Final = frozendict(
-    reg=dialect.REGISTERS, vreg=dialect.VREGISTERS, csr=dialect.CSRS, scr=dialect.SCRS
-)
-_MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
-
+_SYMBOL, LABEL_RE, _INDEX, _MEMORY = _asm.NamePatterns()
+_BANKS: Final = frozendict(_asm.RegisterBanks())
 _DIRECTIVES: Final = _encoding.DIRECTIVES
 
 
@@ -182,11 +173,11 @@ class Assembler:
 
 
 # The lexer has already checked the complete spelling of each operator.
-_EXPR_CODES: Final = bytes(_encoding.Operator(code) for code in range(128))
+_EXPR_CODES: Final = _asm.AsciiTable(_encoding.Operator)
 _BIT_OPS: Final = (operator.or_, operator.xor, operator.and_, operator.lshift, operator.rshift)
 
 
-_TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
+_TOKEN_NAMES: Final = _asm.TokenNames()
 
 
 _lex_codes = _asm.LexCodes
@@ -222,14 +213,11 @@ def _bits(plan: int, left: int, right: int) -> int | str:
         return str(error)
 
 
-_ROLES: Final = bytes(_encoding.ScanRole(code) for code in range(128))
-_SYNTAX: Final = "".join(chr(_ROLES.index(role)) for role in range(1, 9))
+_ROLES: Final = _asm.AsciiTable(_encoding.ScanRole)
+_SYNTAX, _EVENTS, _LITERAL = _asm.ScanPatterns(_ROLES)
 _SINGLE, _DOUBLE, _HASH, _ESCAPE, _COMMA, _CLOSE, _SLASH, _OPEN = _SYNTAX
 _PAIRED_COMMENT: Final = _SLASH * 2
-_SPECIAL: Final = re.escape(_SYNTAX)
-_EVENTS: Final = re.compile(f"[{_SPECIAL}]|[^{_SPECIAL}]++")
-_LITERAL: Final = re.compile(f"{re.escape(_DOUBLE)}|{re.escape(_ESCAPE)}(.)?", re.DOTALL)
-_SCAN_ERRORS: Final = {6: "unbalanced parenthesis", 7: "unterminated quoted literal"}
+_SCAN_ERRORS: Final = _asm.ScanErrors()
 
 
 def _groups(text: str, comments: bool) -> Iterator[str]:
@@ -255,10 +243,13 @@ type PseudoInstructionExpander = Callable[[Assembler, AssemblyItem, int], list[I
 
 
 # Decode the fixed-size instruction records from the HoldFast planner.
-_FORMS: Final = frozendict((code, name) for name, code in _encoding.FORMS.items())
-_IMMEDIATE_FORMS: Final = tuple(divmod(_encoding.ImmediateForm(tag), 4) for tag in range(8))
+_FORMS: Final = frozendict(_asm.Spellings(_encoding.FORMS))
+_IMMEDIATE_FORMS: Final = _asm.ImmediateForms()
+_OPCODES: Final = frozendict(_asm.Spellings(_encoding.OPCODES))
+PSEUDO_INSTRUCTIONS: Final = _asm.Pseudos()
 
 
+_fixed = _asm.FixedExpander
 _instructions = _asm.Instructions
 _assembly_parser = _asm.AssemblyParser
 _command = _asm.Command
@@ -274,21 +265,6 @@ def _typed_argument(
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
     out.extend(_asm.Materialize(rd, value))
-
-
-_OPCODES: Final = frozendict((code, name) for name, code in _encoding.OPCODES.items())
-
-
-def _fixed(plan: int) -> PseudoInstructionExpander:
-    return partial(_asm.Fixed, _asm.DecodeTemplate(plan))
-
-
-PSEUDO_INSTRUCTIONS: Final[dict[str, PseudoInstructionExpander]] = {
-    **{name: _fixed(plan) for name, plan in _encoding.TEMPLATES.items()},
-    "li": _asm.LoadImmediate,
-    "la": _asm.LoadAddress,
-    "fence": _asm.Fence,
-}
 
 
 def assemble_file(
