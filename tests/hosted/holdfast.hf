@@ -6,10 +6,38 @@ import dialect;
 import image;
 import assemble_holdfast;
 import support;
+import sys;
 
 public Unit TestExplicitCheckoutRequired(Host.Case t)
 {
     t.raises(Host.ValueError, "missing HoldFast", hf.with_holdfast, (dialect.Dialect(dict()), t.root));
+}
+
+public Unit TestEvaluatorPreservesNatAndBooleanBoundaries(Host.Case t)
+{
+    let pure = Host.Mock(MAX_STATIC_NAT: 42, MAX_STATIC_WORK: 99);
+    let engine = pure._Elaborator.return_value;
+    let fn = Host.Mock(parameters: ((Host.Mock(text: "n"), "Nat"), (Host.Mock(text: "flag"), "bool")),
+                       result: "Nat");
+    engine.functions = dict(Example: (None, fn));
+    pure._translate.return_value.gallina = "test";
+    t.enter(Host.patch.object(hf, "_toolchain", return_value: pure));
+    let (call, translation) = hf._evaluator(t.root, bytes());
+    t.equal(translation, "test");
+    foreach (let bad in ((false, false), (-1, false), (43, false), (42, 1)))
+    {
+        t.raises(Host.ValueError, "invalid input for Example", call, ("Example", bad[0], bad[1]));
+    }
+    engine._evaluate_block.assert_not_called();
+    let result = engine._evaluate_block.return_value;
+    result.value = 42;
+    t.equal(call("Example", 42, true), 42);
+    t.equal(engine.static_work, 99);
+    result.value = true;
+    t.raises(Host.ValueError, "expected a Nat", call, ("Example", 0, false));
+    fn.result = "bool";
+    result.value = 1;
+    t.raises(Host.ValueError, "expected a bool", call, ("Example", 0, false));
 }
 
 public Unit TestNativeArgumentConversionRejectsWrapping(Host.Case t)
@@ -24,6 +52,28 @@ public Unit TestNativeArgumentConversionRejectsWrapping(Host.Case t)
         }
     }
     t.raises(Host.ValueError, "Boolean", hf._check_abi, Host.single((0, 32, 1, 1, false, 0)));
+}
+
+public Unit TestNativeAdapterRejectsInvalidSpansAndStatuses(Host.Case t)
+{
+    let native = Host.Mock();
+    let adapter = hf._comparison;
+    let data = "ab,c".encode();
+    native.hf_Scan.return_value = 2;
+    t.equal(adapter.ScanGroup(native, data, 0, false), ("ab", 3));
+    t.equal(adapter.ScanGroup(native, data, 0, true), ("ab", None));
+    let scan = (native, data, 3, false);
+    t.raises(Host.RuntimeError, "scanner boundary", adapter.ScanGroup, scan);
+    native.hf_Scan.return_value = len(data) + 1;
+    t.raises(Host.ValueError, "unbalanced parenthesis", adapter.ScanGroup, scan);
+    native.hf_DecodeLiteral.return_value = 3;
+    t.raises(Host.RuntimeError, "string length", adapter.Literal, (native, "\"ab\""));
+    native.hf_Tokenize.return_value = 2;
+    t.raises(Host.RuntimeError, "lexing status", adapter.Lex, (native, bytes(), "a"));
+    native.hf_Pack.return_value = true;
+    let args = (0, 32, 1, false, false, 1);
+    t.raises(Host.ValueError, "u64 from Pack", adapter.Pack, (native, bytes(), args));
+    t.raises(Host.ValueError, "immutable vector", adapter.Pack, (native, bytearray(), args));
 }
 
 public Unit TestNativeOperandIsOneVectorAndOneCall(Host.Case t)
@@ -115,4 +165,26 @@ public Unit TestInvalidRequestsPreserveInputsAndOutput(Host.Case t)
                  (list(), "missing HoldFast toolchain"));
     support.CheckInvalidRequests(t, assemble_holdfast.main,
                                  list(("--holdfast-root", str(t.root))), extra);
+}
+
+public Unit TestComparisonRequiresFixedInputsForQualification(Host.Case t)
+{
+    let command = ("check_holdfast.py", "--holdfast-root", str(t.root));
+    let consumer = ("--freehold-root", str(t.root));
+    let qualify = Host.single("--qualify");
+    let invalid = (
+        (qualify, "requires --freehold-root"),
+        (consumer, "requires --qualify"),
+        (qualify + consumer + ("--source", "other.s"), "fixed assembly sources")
+    );
+    foreach (let pair in invalid)
+    {
+        let (args, reason) = pair;
+        let mocks = t.enter(Host.ExitStack());
+        mocks.enter_context(Host.patch.object(sys, "argv", list(command + args)));
+        let output = mocks.enter_context(Host.redirect_stderr(Host.StringIO()));
+        t.raises(Host.SystemExit, "2", hf.main);
+        t.check(Host.contains(output.getvalue(), reason), output.getvalue());
+        mocks.close();
+    }
 }
