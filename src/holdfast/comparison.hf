@@ -2,6 +2,137 @@
 module Comparison;
 import Host;
 
+// Require a clean, trusted checkout at the reviewed revision before and after qualification.
+public Text CheckedRevision(Host.Path root, Bytes pin)
+{
+    if (!Host.re.fullmatch("[0-9a-f]{40}\n".encode(), pin))
+    {
+        Host._invalid("invalid HoldFast revision pin");
+    }
+    let head = Host._git(root, "rev-parse", "--show-prefix", "HEAD");
+    let revision = pin[Host._slice(None, -1)].decode("ascii");
+    if (head != "\n".encode() + pin)
+    {
+        Host._invalid("expected a HoldFast checkout root at " + revision);
+    }
+    if (Host._git(root, "status", "--porcelain=v1", "--untracked-files=normal", "--", "tools"))
+    {
+        Host._invalid("HoldFast tools contain uncommitted changes");
+    }
+    return revision;
+}
+
+// Append only predicates for this module. Require the original declarations and
+// their translation to agree with the evaluator before replaying any proof.
+public Map<Text, Text> Prove(Text gallina, Bytes source, Bytes properties,
+                              Text name, Host._Theorems theorems)
+{
+    let header = "module {};".format(name).encode();
+    if (properties.count(header) != 1)
+    {
+        Host._invalid("missing or duplicate {} proof module".format(name));
+    }
+    let compiler = Host.import_module("toolchain");
+    let hosted = Host.import_module("toolchain.hosted");
+    let ledger = Host.import_module("toolchain.solver_ledger");
+    let production = compiler.check_source(source);
+    let checked = compiler.check_source(source + "\n".encode() + properties.replace(header, bytes()));
+    let original = Host._declarations(production);
+    let size = len(original);
+    let declarations = Host._declarations(checked);
+    if (production.translation.gallina != gallina ||
+        declarations[Host._slice(None, size)] != original)
+    {
+        Host._invalid(name + " proof inputs disagree with the evaluator");
+    }
+    var Set<Text> predicates = set();
+    foreach (let item in declarations[Host._slice(size, None)]) { predicates.add(item.name.text); }
+    if (!predicates.issuperset(theorems)) { Host._invalid("missing {} proof predicate".format(name)); }
+
+    // Split operand counts into zero, one, two and an unbounded tail.
+    var Map<Text, Host._Cases> cases = dict();
+    var List<Text> refs = list();
+    let proofName = name + "Proof";
+    foreach (let predicate in theorems)
+    {
+        if (name == "Directives" && predicate != "spelling_spec") { cases[predicate] = (3, 0, 0); }
+        refs.append(proofName + "." + predicate);
+    }
+    let proofs = hosted.predicate_proofs(checked, theorems, source_unit: name + "Source",
+                                         proof_module: proofName, cases: cases);
+    var List<Host._ProofUnit> units = list();
+    var Map<Text, Text> digests = dict();
+    foreach (let pair in ((name + "Source.v", checked.translation.gallina), (name + "Proofs.v", proofs)))
+    {
+        let (filename, text) = pair;
+        if (ledger.ledger(text)) { Host._invalid("unexpected trusted obligations in encoder proofs"); }
+        let data = text.encode();
+        units.append((filename, data));
+        digests[filename] = Host.digest(data);
+    }
+    let axioms = Host._verify_rocq(units, name + "Proofs", refs, proofName);
+    if (axioms) { Host._invalid("unexpected encoder assumptions: {}".format(axioms)); }
+    return digests;
+}
+
+public (Host._Evaluator, Text) Evaluator(Host.Path root, Bytes source)
+{
+    let call = Host._Evaluator(root);
+    let pure = call.pure;
+    let translation = pure._translate(source, pure.parse_module(source), elaborator: call.engine);
+    let gallina = translation.gallina;
+    if (!isinstance(gallina, str) || !gallina) { Host._invalid("missing HoldFast translation"); }
+    return (call, gallina);
+}
+
+public Int Evaluate(Host._Evaluator call, Text name, Host._Arguments arguments)
+{
+    let engine = call.engine;
+    let pure = call.pure;
+    let (_, function) = engine.functions[name];
+    var inputs = dict();
+    foreach (let pair in zip(function.parameters, arguments, strict: true))
+    {
+        let ((param, kind), value) = pair;
+        if (!Host._is(Host._type(value), if (kind == "bool") bool else int) ||
+            !(0 <= value <= pure.MAX_STATIC_NAT))
+        {
+            Host._invalid("invalid input for {}.{}".format(name, param.text));
+        }
+        inputs[param.text] = pure._StaticValue(kind, value);
+    }
+    engine.static_work = pure.MAX_STATIC_WORK;
+    let result = engine._evaluate_block(function.body, inputs, 0).value;
+    if (!isinstance(result, int) || !Host._is(Host._type(result), if (function.result == "bool") bool else int))
+    {
+        Host._invalid("expected a {} from {}".format(function.result, name));
+    }
+    return result;
+}
+
+public (Host._EvaluatedDialect, Text) PreparePure(Host.dialect.Dialect isa, Host.Path root,
+                                                Bytes source, Maybe<Bytes> immediate)
+{
+    let (call, gallina) = Evaluator(root, source);
+    let code = if (immediate == None) Host.HOLDFAST.joinpath("immediate.hf").read_bytes() else immediate;
+    let (plan, _) = Evaluator(root, code);
+    return (Host._EvaluatedDialect(isa.table, call, plan), gallina);
+}
+
+public Host.dialect.Dialect WithHoldFast(Host.dialect.Dialect isa, Host.Path root, bool prove)
+{
+    let source = Host.HOLDFAST.joinpath("encoding.hf").read_bytes();
+    let (candidate, gallina) = PreparePure(isa, root, source, None);
+    if (prove) { Host._prove(gallina, source, Host.PROOFS.joinpath("encoding.hf").read_bytes()); }
+    return candidate;
+}
+
+// Magnitudes at least 2^32 cannot fit either side of the signed window.
+public Int AddressPlan(Host._EvaluatedDialect isa, Int delta, bool strict)
+{
+    return isa.plan("Address", delta < 0, min(abs(delta), 4_294_967_296), strict);
+}
+
 // Keep oversized integers away from both the static evaluator and ctypes.
 public Unit CheckAbi(Host._Arguments values)
 {
@@ -57,6 +188,13 @@ public Int InsertEvaluated(Host._HoldFastDialect isa, Int initial,
         if (word < 0 || word >= 4_294_967_296) { Host._invalid("HoldFast rejected a bit slice"); }
     }
     return word;
+}
+
+public Bytes Assemble(Host.dialect.Dialect isa, Text source)
+{
+    let unit = Host.asm.Assembler(source, isa: isa, section_limit: Host.DEFAULT_SECTION_LIMIT);
+    let (sections, symbols, entry) = unit.assemble(record_sites: false);
+    return Host._elf_bytes(sections, symbols, entry);
 }
 
 public Maybe<Bytes> MatchingElf(Host._Encoders encoders, Text source)

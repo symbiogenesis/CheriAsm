@@ -12,6 +12,33 @@ public Unit TestExplicitCheckoutRequired(Host.Case t)
     t.raises(Host.ValueError, "missing HoldFast", hf.with_holdfast, (dialect.Dialect(dict()), t.root));
 }
 
+public Unit TestEvaluatorPreservesNatAndBooleanBoundaries(Host.Case t)
+{
+    let pure = Host.Mock(MAX_STATIC_NAT: 42, MAX_STATIC_WORK: 99);
+    let engine = pure._Elaborator.return_value;
+    let fn = Host.Mock(parameters: ((Host.Mock(text: "n"), "Nat"), (Host.Mock(text: "flag"), "bool")),
+                       result: "Nat");
+    engine.functions = dict(Example: (None, fn));
+    pure._translate.return_value.gallina = "test";
+    t.enter(Host.patch.object(hf, "_toolchain", return_value: pure));
+    let (call, translation) = hf._evaluator(t.root, bytes());
+    t.equal(translation, "test");
+    foreach (let bad in ((false, false), (-1, false), (43, false), (42, 1)))
+    {
+        t.raises(Host.ValueError, "invalid input for Example", call, ("Example", bad[0], bad[1]));
+    }
+    engine._evaluate_block.assert_not_called();
+    let result = engine._evaluate_block.return_value;
+    result.value = 42;
+    t.equal(call("Example", 42, true), 42);
+    t.equal(engine.static_work, 99);
+    result.value = true;
+    t.raises(Host.ValueError, "expected a Nat", call, ("Example", 0, false));
+    fn.result = "bool";
+    result.value = 1;
+    t.raises(Host.ValueError, "expected a bool", call, ("Example", 0, false));
+}
+
 public Unit TestNativeArgumentConversionRejectsWrapping(Host.Case t)
 {
     let span = Host.shl(1, 64);

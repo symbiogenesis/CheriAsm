@@ -21,8 +21,8 @@ if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(root / "src"), str(root)]
 
+from cheriasm import __main__ as cli
 from cheriasm import asm, dialect, image
-from cheriasm.__main__ import DEFAULT_SECTION_LIMIT
 from scripts import _comparison
 from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
 from scripts.generate_holdfast import toolchain as _toolchain
@@ -31,6 +31,15 @@ lazy from scripts import qualify_holdfast
 type _Encoders = tuple[dialect.Dialect, ...]
 type _Arguments = tuple[int | bool, ...]
 type _Outcome = int | str
+type _Theorems = tuple[str, ...]
+type _Cases = tuple[int, int, int]
+type _ProofUnit = tuple[str, bytes]
+_elf_bytes = image.elf_bytes
+DEFAULT_SECTION_LIMIT = cli.DEFAULT_SECTION_LIMIT
+_slice = slice
+_is = operator.is_
+_type = type
+_declarations = operator.attrgetter("module.declarations")
 _shl = operator.lshift
 _shr = operator.rshift
 
@@ -65,81 +74,45 @@ class _EvaluatedDialect(_HoldFastDialect):
 
     @override
     def _address_plan(self, delta: int, strict: bool) -> int:
-        # Magnitudes at least 2^32 cannot fit either side of the signed window.
-        return self.plan("Address", delta < 0, min(abs(delta), 1 << 32), strict)
+        return _comparison.AddressPlan(self, delta, strict)
 
 
-def _checked_revision(root: Path, pin: bytes) -> str:
-    """Require a trusted checkout at the reviewed revision, before and after qualification."""
-    if not re.fullmatch(rb"[0-9a-f]{40}\n", pin):
-        raise ValueError("invalid HoldFast revision pin")
-    git = which("git")
-    if git is None:
+def _git(root: Path, *args: str) -> bytes:
+    executable = which("git")
+    if executable is None:
         raise FileNotFoundError("Git is required for HoldFast qualification")
-    command = [git, "--no-replace-objects", "--no-optional-locks"]
-    head = subprocess.check_output([*command, "rev-parse", "--show-prefix", "HEAD"], cwd=root)
-    revision = pin[:-1].decode("ascii")
-    if head != b"\n" + pin:
-        raise ValueError(f"expected a HoldFast checkout root at {revision}")
-    if subprocess.check_output(
-        [*command, "status", "--porcelain=v1", "--untracked-files=normal", "--", "tools"],
-        cwd=root,
-    ):
-        raise ValueError("HoldFast tools contain uncommitted changes")
-    return revision
+    return subprocess.check_output(
+        [executable, "--no-replace-objects", "--no-optional-locks", *args], cwd=root
+    )
+
+
+_checked_revision = _comparison.CheckedRevision
 
 
 def _prove(
     gallina: str,
     source: bytes,
     properties: bytes,
-    *,
     module: str = "Encoding",
-    theorems: tuple[str, ...] = THEOREMS,
+    theorems: _Theorems = THEOREMS,
 ) -> dict[str, str]:
     """Recheck the evaluator's definitions before replaying the universal properties."""
-    header = f"module {module};".encode()
-    if properties.count(header) != 1:
-        raise ValueError(f"missing or duplicate {module} proof module")
-    compiler = import_module("toolchain")
-    hosted = import_module("toolchain.hosted")
-    ledger = import_module("toolchain.solver_ledger")
+    return _comparison.Prove(gallina, source, properties, module, theorems)
+
+
+def _verify_rocq(units: list[_ProofUnit], audit: str, refs: list[str], name: str) -> object:
     rocq = import_module("toolchain.rocq_cache")
-    production = compiler.check_source(source)
-    checked = compiler.check_source(source + b"\n" + properties.replace(header, b""))
-    size = len(production.module.declarations)
-    if (
-        production.translation.gallina != gallina
-        or checked.module.declarations[:size] != production.module.declarations
-    ):
-        raise ValueError(f"{module} proof inputs disagree with the evaluator")
-    names = {item.name.text for item in checked.module.declarations[size:]}
-    if not names.issuperset(theorems):
-        raise ValueError(f"missing {module} proof predicate")
-    # Split operand counts into zero, one, two and an unbounded tail.
-    cases = {}
-    if module == "Directives":
-        cases = {name: (3, 0, 0) for name in theorems if name != "spelling_spec"}
-    proofs = hosted.predicate_proofs(
-        checked, theorems, source_unit=f"{module}Source", proof_module=f"{module}Proof", cases=cases
-    )
-    units = [(f"{module}Source.v", checked.translation.gallina), (f"{module}Proofs.v", proofs)]
-    for _, text in units:
-        if ledger.ledger(text):
-            raise ValueError("unexpected trusted obligations in encoder proofs")
     try:
         axioms, _, _ = rocq.verify_gallina_units(
-            [(name, text.encode()) for name, text in units],
-            audit_imports=(f"{module}Proofs",),
-            theorem_refs=[f"{module}Proof.{name}" for name in theorems],
-            module_name=f"{module}Proof",
+            units,
+            audit_imports=(audit,),
+            theorem_refs=refs,
+            module_name=name,
             use_cache=False,
         )
     except subprocess.CalledProcessError as error:
         raise ValueError(f"Rocq replay failed: {error.stderr or error.stdout or error}") from error
-    if axioms:
-        raise ValueError(f"unexpected encoder assumptions: {axioms}")
-    return {name: digest(text.encode()) for name, text in units}
+    return axioms
 
 
 _check_abi = _comparison.CheckAbi
@@ -341,55 +314,28 @@ def _compile_native(
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:
     """Use a trusted HoldFast checkout. Parse and elaborate once per encoder."""
-    source = (HOLDFAST / "encoding.hf").read_bytes()
-    candidate, gallina = _prepare_pure(isa, root, source)
-    if prove:
-        _prove(gallina, source, (PROOFS / "encoding.hf").read_bytes())
-    return candidate
+    return _comparison.WithHoldFast(isa, root, prove)
 
 
 def _prepare_pure(
     isa: dialect.Dialect, root: Path, source: bytes, *, immediate: bytes | None = None
 ) -> tuple[_EvaluatedDialect, str]:
-    call, gallina = _evaluator(root, source)
-    if immediate is None:
-        immediate = (HOLDFAST / "immediate.hf").read_bytes()
-    plan, _ = _evaluator(root, immediate)
-    return _EvaluatedDialect(isa.table, call, plan), gallina
+    return _comparison.PreparePure(isa, root, source, immediate)
 
 
-def _evaluator(root: Path, source: bytes) -> tuple[Callable[..., int], str]:
-    pure = _toolchain(root)
-    engine = pure._Elaborator()
-    translation = pure._translate(source, pure.parse_module(source), elaborator=engine)
+class _Evaluator:
+    """Keep one elaborator and its definitions alive across variadic calls."""
 
-    def call(name: str, *arguments: int | bool) -> int:
-        _, function = engine.functions[name]
-        inputs = {}
-        for (param, kind), value in zip(function.parameters, arguments, strict=True):
-            if (
-                type(value) is not (bool if kind == "bool" else int)
-                or not 0 <= value <= pure.MAX_STATIC_NAT
-            ):
-                raise ValueError(f"invalid input for {name}.{param.text}")
-            inputs[param.text] = pure._StaticValue(kind, value)
-        engine.static_work = pure.MAX_STATIC_WORK
-        result = engine._evaluate_block(function.body, inputs, 0).value
-        if not isinstance(result, int) or type(result) is not (
-            bool if function.result == "bool" else int
-        ):
-            raise ValueError(f"expected a {function.result} from {name}")
-        return result
+    def __init__(self, root: Path) -> None:
+        self.pure = _toolchain(root)
+        self.engine = self.pure._Elaborator()
 
-    gallina = translation.gallina
-    if not isinstance(gallina, str) or not gallina:
-        raise ValueError("missing HoldFast translation")
-    return call, gallina
+    def __call__(self, name: str, *arguments: int | bool) -> int:
+        return _comparison.Evaluate(self, name, arguments)
 
 
-def assemble(isa: dialect.Dialect, source: str) -> bytes:
-    unit = asm.Assembler(source, isa=isa, section_limit=DEFAULT_SECTION_LIMIT)
-    return image.elf_bytes(*unit.assemble(record_sites=False))
+_evaluator = _comparison.Evaluator
+assemble = _comparison.Assemble
 
 
 def _outcome(isa: dialect.Dialect, name: str, operands: list[int]) -> _Outcome:
