@@ -277,9 +277,13 @@ def _compare_assembly(
     def check(name: str, *args: int) -> int:
         generated = getattr(_encoding, name)(*args)
         evaluated = call(name, *args)
-        # ELF and table policy also return Booleans. True and 1 must never compare as equivalent.
-        valid = isinstance(generated, int) if target in (image, dialect) else type(generated) is int
-        if not valid or type(generated) is not type(evaluated) or generated != evaluated:
+        # The evaluator checks each declared Nat/bool result. Preserve that distinction
+        # for assembly width checks too, since Python considers True and 1 equal.
+        if (
+            type(generated) not in (int, bool)
+            or type(generated) is not type(evaluated)
+            or generated != evaluated
+        ):
             raise RuntimeError(f"{domain} evaluator mismatch for {name}{args}")
         seen.add(name)
         return generated
@@ -519,7 +523,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     symbols = (assembly, {"SymbolSource"})
     arithmetic = (expression, {"ExprStep", "ExprUnary", "ExprBinary"})
     unescape = (scanner, {"Unescape"})
-    expressions = _compare_modules(_check_expressions, arithmetic, unescape, symbols)
+    # Every corpus constructing an Assembler validates its two base addresses.
+    widths = (pure.call, {"FitsUnsigned"})
+    expressions = _compare_modules(_check_expressions, widths, arithmetic, unescape, symbols)
     replay("Expression", expr_translation, EXPRESSION_THEOREMS)
 
     registers, register_translation = hf._evaluator(root, data["registers.hf"])
@@ -529,6 +535,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
 
     parsed = _compare_modules(
         _check_operands,
+        widths,
         (operands, {"OperandArity", "ScalarOperand", "MemoryOperand"}),
         arithmetic,
         symbols,
@@ -539,9 +546,12 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
 
     actions = (directive, {"Directive", "NameCount"})
     scan = (scanner, {"ScanStep", "ScanEnd"})
-    directives = _compare_modules(_check_directives, actions, scan, (scanner, {"LiteralBounds"}))
+    directives = _compare_modules(
+        _check_directives, widths, actions, scan, (scanner, {"LiteralBounds"})
+    )
     positions = _compare_modules(
         _check_layout,
+        widths,
         actions,
         (layout, {"Place", "PlaceAligned"}),
         (expression, {"ExprStep", "ExprUnary"}),
@@ -550,6 +560,7 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     replay("Directives", directive_translation, DIRECTIVE_THEOREMS)
     units = _compare_modules(
         _check_assembly,
+        widths,
         actions,
         arithmetic,
         symbols,
@@ -561,7 +572,9 @@ def qualify(root: Path, freehold: Path) -> dict[str, object]:
     )
     replay("Assembly", assembly_translation, ASSEMBLY_THEOREMS)
     scanning = _compare_modules(_check_scanner, scan)
-    literals = _compare_modules(_check_literals, (scanner, {"LiteralBounds", "LiteralEscape"}))
+    literals = _compare_modules(
+        _check_literals, widths, (scanner, {"LiteralBounds", "LiteralEscape"})
+    )
     if native._scanner is None or native._literal is None:
         raise ValueError("native scanner or string decoder unavailable")
     native_literals = _check_literals(native)
