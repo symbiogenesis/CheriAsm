@@ -56,7 +56,7 @@ public Unit TestCheckedInBindingsAndImmediateSequences(Host.Case t)
     let artifacts = dict();
     foreach (let name in generate.OUTPUTS)
     {
-        artifacts[name] = generate.PACKAGE.joinpath(name).read_bytes();
+        artifacts[name] = generate.output_path(name).read_bytes();
     }
     foreach (let name in generate.SOURCES)
     {
@@ -73,6 +73,35 @@ public Unit TestCheckedInBindingsAndImmediateSequences(Host.Case t)
         t.raises(Host.ValueError, "stale HoldFast", generate.check, (Host.Path.cwd(), stale));
     }
     qualification._check_immediates();
+}
+
+public Unit TestFieldCorpusDetectsMissingValidation(Host.Case t)
+{
+    let report = qualification._check_fields();
+    t.equal((report["accepted"], report["refused"]), (2047, 6451));
+    t.enter(Host.patch.object(dialect, "_validate", return_value: None));
+    t.raises(Host.ValueError, "field validation changed", qualification._check_fields);
+}
+
+private Int TableEntry(Host.Any args)
+{
+    let lookup = Host.getattr(encoding, args[0]);
+    return if (len(args) == 2) lookup(args[1]) else lookup(args[1], args[2]);
+}
+
+public Unit TestLookupChecksDetectAlteredTransitions(Host.Case t)
+{
+    let checks = qualification._qualification;
+    let baseline = Host.packed(TableEntry);
+    let wrong = Host.Mock(return_value: -1);
+    checks.CheckScannerRoles(baseline);
+    checks.CheckSlotKinds(baseline);
+    checks.CheckTransitions(baseline);
+    t.raises(Host.ValueError, "scanner alphabet mismatch", checks.CheckScannerRoles, Host.single(wrong));
+    t.raises(Host.ValueError, "slot kind evaluator mismatch", checks.CheckSlotKinds, Host.single(wrong));
+    t.raises(Host.ValueError, "operator mismatch", checks.CheckTransitions, Host.single(wrong));
+    t.enter(Host.patch.object(encoding, "LexStep", return_value: -1));
+    t.raises(Host.ValueError, "lexer transition mismatch", checks.CheckTransitions, Host.single(baseline));
 }
 
 public Unit TestSignedGuardOracleRejectsChangedMatching(Host.Case t)

@@ -1,0 +1,977 @@
+// SPDX-License-Identifier: Apache-2.0
+// Frozen qualification corpora and independent oracles for the three encoders.
+module Qualification;
+import Host;
+
+// Include carry transitions, long runs of zeroes and dense nonzero chunks.
+public List<Int> Immediates()
+{
+    let Set<Int> values = set();
+    foreach (let bit in 0..65)
+    {
+        foreach (let sign in (-1, 1))
+        {
+            foreach (let delta in (-2049, -2048, -1, 0, 1, 2047, 2048))
+            {
+                values.add(sign * Host._shl(1, bit) + delta);
+            }
+        }
+    }
+    values.update((Host._shl(1, 256), -Host._shl(1, 201) + 2048));
+    foreach (let i in 0..512)
+    {
+        let digest = Host.hashlib.sha256(str(i).encode()).digest();
+        values.add(int.from_bytes(digest[Host._slice(0, 8)]));
+    }
+    return sorted(values);
+}
+
+// Interpret register arithmetic independently of the immediate splitting algorithm.
+public Int Replay(List<Host.asm.Instr> steps)
+{
+    var Maybe<Int> reg = None;
+    foreach (let step in steps)
+    {
+        let (opcode, args) = step;
+        if (opcode == "lui" && len(args) == 2 && args[0] == 7 && -524288 <= args[1] < 524288)
+        {
+            reg = args[1] * 4096;
+            continue;
+        }
+        if (len(args) == 3 && args[0] == 7)
+        {
+            let src = args[1];
+            let n = args[2];
+            let signed = -2048 <= n < 2048;
+            if (opcode == "addiw" && (src == 0 || src == 7) && signed)
+            {
+                let base = if (src == 0) 0 else reg;
+                if (base == None) { Host._fail("uninitialized addiw source"); }
+                reg = (base + n + 0x80000000) % 0x100000000 - 0x80000000;
+                continue;
+            }
+            if (reg != None && src == 7)
+            {
+                if (opcode == "slli" && 12 <= n < 64)
+                {
+                    reg = Host._shl(reg, n);
+                    continue;
+                }
+                if (opcode == "addi" && signed)
+                {
+                    reg += n;
+                    continue;
+                }
+            }
+        }
+        Host._fail("invalid instruction in li plan: {} {}".format(opcode, args));
+    }
+    if (reg == None) { Host._fail("empty li plan"); }
+    return reg % 0x10000000000000000;
+}
+
+private bool AddressPlan(Int delta, List<Host.asm.Instr> steps)
+{
+    if (len(steps) != 2) { return false; }
+    let (upper, high) = steps[0];
+    let (lower, low) = steps[1];
+    return upper == "auipcc" && len(high) == 2 && high[0] == 7
+        && lower == "cincoffsetimm" && len(low) == 3 && low[0] == 7 && low[1] == 7
+        && -2048 <= low[2] < 2048 && high[1] * 4096 + low[2] == delta;
+}
+
+public Host.Report CheckImmediates(Maybe<Host.Evaluator> call)
+{
+    let List<List<Host.asm.Instr>> plans = list();
+    foreach (let value in Immediates())
+    {
+        let List<Host.asm.Instr> steps = list();
+        Host.asm.materialize_immediate(7, value, steps);
+        let bits = value % 0x10000000000000000;
+        if (Replay(steps) != bits) { Host._fail("li does not materialize {}".format(value)); }
+        if (call != None && steps != Host.asm._instructions(7, call("Load", bits)))
+        {
+            Host._fail("li evaluator mismatch for {}".format(value));
+        }
+        plans.append(steps);
+    }
+    let digest = Host._digest(Host._compact_json(plans).encode());
+    if (digest != Host.PLAN_DIGEST) { Host._fail("li instruction sequences changed"); }
+    if (call != None)
+    {
+        foreach (let tag in 1..8)
+        {
+            if (call("ImmediateForm", tag) != Host._encoding.ImmediateForm(tag))
+            {
+                Host._fail("immediate form evaluator mismatch for {}".format(tag));
+            }
+        }
+    }
+    let lower = -0x80000000 - 2048;
+    let stop = 0x80000000 - 2048;
+    let deltas = (lower - 1, lower, -2049, -2048, -1, 0, 2047, 2048, stop - 1, stop);
+    foreach (let delta in deltas)
+    {
+        let negative = delta < 0;
+        let magnitude = abs(delta);
+        let plan = Host._encoding.Address(negative, magnitude, true);
+        let provisional = Host._encoding.Address(negative, magnitude, false);
+        if (call != None && (plan != call("Address", negative, magnitude, true)
+                             || provisional != call("Address", negative, magnitude, false)))
+        {
+            Host._fail("la evaluator mismatch for {}".format(delta));
+        }
+        let expected = if (plan != 0) plan else Host._encoding.Address(false, 0, true);
+        if (provisional != expected)
+        {
+            Host._fail("unexpected provisional la plan for {}".format(delta));
+        }
+        if ((plan != 0) != (lower <= delta < stop))
+        {
+            Host._fail("unexpected la decision for {}".format(delta));
+        }
+        if (plan != 0 && !AddressPlan(delta, Host.asm._instructions(7, plan)))
+        {
+            Host._fail("invalid la plan for {}".format(delta));
+        }
+    }
+    return dict(li: len(plans), la: len(deltas), li_sha256: digest);
+}
+
+// Isolate each encoded source bit and straddle both bounds.
+public Map<Int, bool> Boundaries(Host.dialect.Slot slot)
+{
+    let sign = Host._shl(1, slot.width - 1);
+    let (low, stop) = if (slot.signed) (-sign, sign) else (0, 2 * sign);
+    let values = set((0, low, stop - slot.align, low - slot.align, stop));
+    if (slot.align > 1) { values.update((-1, 1)); }
+    foreach (let bit in range(slot.align.bit_length() - 1, slot.width))
+    {
+        let mask = Host._shl(1, bit);
+        values.add(if (slot.signed && mask == sign) -mask else mask);
+    }
+    let Map<Int, bool> cases = dict();
+    foreach (let n in sorted(values)) { cases[n] = low <= n < stop && n % slot.align == 0; }
+    return cases;
+}
+
+// Match the authored guard sets directly, independently of packed guard lookups.
+private bool Permitted(Host.dialect.Row row, Text operand, Int value)
+{
+    foreach (let guard in row._guards)
+    {
+        if (guard.operand == operand && Host._contains(guard.values, value) != (guard.kind == "in"))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+public Map<Text, Int> Sweep(Host.dialect.Dialect reference, Host.dialect.Dialect pure,
+                            Host.dialect.Dialect native)
+{
+    var accepted = 0;
+    var refused = 0;
+    let encoders = (reference, pure, native);
+    foreach (let name in reference.table)
+    {
+        let row = reference.table[name];
+        let baseline = Host.hf._sample_operands(row, upper: false);
+        foreach (let index in 0..len(row.slots))
+        {
+            let slot = row.slots[index];
+            let cases = Boundaries(slot);
+            foreach (let guard in row._guards)
+            {
+                if (guard.operand == slot.name) { cases.update(dict.fromkeys(guard.values, true)); }
+            }
+            foreach (let value in cases)
+            {
+                let permitted = cases[value] && Permitted(row, slot.name, value);
+                let operands = baseline.copy();
+                operands[index] = if (slot.kind == "sym") value + Host.PC else value;
+                let words = Host.hf._encoding_mismatch(encoders, name, operands, permitted: permitted);
+                if (words != None)
+                {
+                    Host._fail("{} {}: permitted={}, got {}".format(name, operands, permitted, words));
+                }
+                if (permitted) { accepted += 1; }
+                else { refused += 1; }
+            }
+        }
+    }
+    if (accepted == 0 || refused == 0) { Host._fail("empty acceptance or refusal coverage"); }
+    return dict(accepted: accepted, refused: refused);
+}
+
+public Text CheckElf(Host.dialect.Dialect reference, Host.dialect.Dialect pure,
+                     Host.dialect.Dialect native, Text text)
+{
+    let elf = Host.hf._matching_elf((reference, pure, native), text);
+    if (elf == None) { Host._elf_mismatch(); }
+    let loads = Host.image.read_fixed_loads(elf);
+    if (loads.executable_image().word(loads.entry) == None)
+    {
+        Host._fail("expected an executable entry");
+    }
+    return Host._digest(elf);
+}
+
+public Bytes Change(Bytes source, Bytes old, Bytes replacement)
+{
+    if (source.count(old) != 1 || old == replacement)
+    {
+        Host._fail("control no longer identifies one expression: {!r}".format(old));
+    }
+    return source.replace(old, replacement);
+}
+
+// Exercise the largest field vector and malformed shapes at the native boundary.
+public Int CheckNativeVector(Host.hf._NativeDialect native)
+{
+    let full = bytes((0, 0, 32));
+    let fields = bytearray();
+    foreach (let i in 0..32) { fields.extend((31 - i, i, 1)); }
+    let reversedBits = bytes(fields);
+    let span = 0x100000000;
+    let invalid = span + 1;
+    let cases = (
+        (full, 0, 0xFFFFFFFF, 0xFFFFFFFF),
+        (reversedBits, 0, 0x80000003, 0xC0000001),
+        (full, 0, 0x100000000, span),
+        (full, 1, 1, invalid),
+        (bytes(), 0, 0, invalid),
+        (full[Host._slice(0, 2)], 0, 0, invalid),
+        (full + reversedBits, 0, 0, invalid),
+        (bytes((0, 0, 0)), 0, 0, invalid),
+        (bytes((32, 0, 1)), 0, 0, invalid),
+        (bytes((0, 32, 1)), 0, 0, invalid),
+        (bytes((0, 0, 33)), 0, 0, invalid),
+        (bytes((31, 0, 2)), 0, 0, invalid),
+        (bytes((0, 31, 2)), 0, 0, invalid)
+    );
+    foreach (let sample in cases)
+    {
+        let (vector, word, magnitude, expected) = sample;
+        let actual = native.pack(vector, word, span, 1, false, false, magnitude);
+        if (actual != expected)
+        {
+            Host._fail("native field vector {!r} returned {}, expected {}".format(vector, actual, expected));
+        }
+    }
+    return len(cases);
+}
+
+// Keep generation order stable for every frozen digest. Each input corpus is bounded.
+private List<Text> Strings(Text alphabet, Int stop)
+{
+    let List<Text> inputs = list();
+    foreach (let length in 0..stop)
+    {
+        foreach (let codes in Host._product(alphabet, repeat: length))
+        {
+            inputs.append("".join(codes));
+        }
+    }
+    return inputs;
+}
+
+public Host.Report CheckScanner(Maybe<Host.dialect.Scanner> scan)
+{
+    let inputs = Strings("x,#/()'\"\\ ", 5);
+    inputs.extend((
+        "a, (b,(c,d)), e, f",
+        "λ, '雪', \"π#//\", x // '",
+        "'\\'', \"\\\\\", # '",
+        "x \0 // '",
+        "(((a, b), (c, d)))",
+        "(" * 256 + "'//', y" + ")" * 256 + ", x",
+        "\"x\\" + "λ" * 1024 + "\", a",
+        "a, b, 'x\\"
+    ));
+    let cases = Host._Cases();
+    foreach (let text in inputs)
+    {
+        cases.tagged(Host._invalid, Host.asm.without_comment, text, scan: scan);
+        cases.tagged(Host._invalid, Host.asm.split_operands, text, scan: scan);
+    }
+    return cases.check("scanner result", Host.SCANNER_DIGEST);
+}
+
+// Mix escapes with delimiters, UTF-8, NUL and malformed closing quotes.
+private Text Literal(Text text, Host.asm.Assembler unit)
+{
+    return Host.asm._string(text, 7, unit).hex();
+}
+
+public Host.Report CheckLiterals(Maybe<Host.dialect.Dialect> isa)
+{
+    Host.asm._literal_escape.cache_clear();
+    let cases = Host._Cases();
+    let unit = Host.asm.Assembler("", isa: if (isa == None) Host.dialect.Dialect(dict()) else isa);
+    let List<Text> inputs = list();
+    foreach (let text in Strings("a\\\"\n\0雪n0", 5)) { inputs.append("\"" + text + "\""); }
+    foreach (let code in tuple(range(128)) + (0xFF, 0x3B1, 0x1F331, 0x10FFFF, 0xD800, 0xDFFF))
+    {
+        inputs.append("\"\\" + chr(code) + "\"");
+    }
+    inputs.extend(("", "\"", "a", "\"foo", "foo\"", "\"a\" \"b\"", "\"\\n" + "\\" * 4096 + "\""));
+    foreach (let text in inputs)
+    {
+        cases.tagged((Host.dialect.AsmError, Host._unicode_error), Literal, text, unit);
+    }
+    return cases.check("quoted string result", Host.LITERAL_DIGEST);
+}
+
+// Exercise every operator pair, all signed quadrants and first-error order.
+private List<Text> Expressions()
+{
+    let List<Text> inputs = list();
+    let operators = ("|", "^", "&", "<<", ">>", "+", "-", "*", "/", "%");
+    foreach (let pair in Host._product(operators, repeat: 2))
+    {
+        let (first, second) = pair;
+        inputs.append("13 {} 3 {} 2".format(first, second));
+        inputs.append("(13 {} 3) {} 2".format(first, second));
+        inputs.append("13 {} (3 {} 2)".format(first, second));
+    }
+    foreach (let sample in Host._product(range(-8, 9), operators, range(-5, 6)))
+    {
+        let (left, op, right) = sample;
+        inputs.append("{} {} {}".format(left, op, right));
+    }
+    foreach (let length in 0..4)
+    {
+        let tokens = ("1", "+", "-", "~", "/", "(", ")", "unknown");
+        foreach (let items in Host._product(tokens, repeat: length)) { inputs.append(" ".join(items)); }
+    }
+    foreach (let count in (0, 1, 63, 64, 127, 128, 129, 255))
+    {
+        foreach (let op in ("<<", ">>"))
+        {
+            inputs.append("-1 {} {}".format(op, count));
+            inputs.append("0 {} {}".format(op, count));
+        }
+        foreach (let offset in (-1, 0, 1))
+        {
+            let value = str(Host._shl(1, count) + offset);
+            inputs.extend((value, "~" + value, "~~" + value, "~(" + value + ")",
+                           "-" + value + " * -" + value, "-" + value + " / 7", value + " % -7"));
+        }
+    }
+    inputs.extend((
+        ".", "known", "known + . * 2", "1 / unknown + 3", "1 % 0 - 4", "'雪' + '\\n' + ٠٢",
+        "0b1_1 + 0x_ff + 004", "0x_", "1__2", "2 >> -1", "1 / 0 2", "1 / 0 ?",
+        "1 << 129 + 1", "1 << 128 - 1", "1 << 127 << 1 >> 1", "1 << 127 * 2",
+        "0 << -129", "-1 >> (1 << 100)", "1" + " + 2" * 512, "3 * (" * 120 + "4" + ")" * 120,
+        "-" * 2000 + "1", "(" * 1100 + "1" + ")" * 1100
+    ));
+    return inputs;
+}
+
+public Host.Report CheckLexer(Host.dialect.Lexer lex)
+{
+    let inputs = Strings("0x1bA_.$+'\\\n<>? " + chr(0x660) + chr(0x3000), 4);
+    foreach (let code in tuple(range(128)) + (0xA0, 0xB2, 0x3BB, 0x660, 0x2028, 0xD800, 0x1F331))
+    {
+        foreach (let pattern in ("{}", "0x{}", "0b{}", "A{}", "2{}", "'{}'", "'\\{}'"))
+        {
+            inputs.append(pattern.format(chr(code)));
+        }
+    }
+    inputs.extend(Expressions());
+    inputs.extend(("0x" + "F" * 16384, "X" * 4096 + " + 1", "1" * 256, "0xF" * 1024));
+    let cases = Host._Cases();
+    foreach (let text in inputs) { cases.tagged(Host._invalid, lex, text); }
+    return cases.check("lexer result", Host.LEXER_DIGEST);
+}
+
+public Host.Report CheckExpressions(Maybe<Host.dialect.Dialect> isa)
+{
+    let cases = Host._Cases();
+    let item = Host.asm.AssemblyItem("data", 7, ".data");
+    let inputs = Expressions();
+    foreach (let strict in (false, true))
+    {
+        foreach (let limit in (None, 16))
+        {
+            let table = if (isa == None) Host.dialect.Dialect(dict()) else isa;
+            let unit = Host.asm.Assembler("", isa: table, externals: dict(known: -23), section_limit: limit);
+            unit.strict = strict;
+            foreach (let text in inputs) { cases.tagged(Host.dialect.AsmError, unit._eval, text, item, 37); }
+        }
+    }
+    return cases.check("expression result", Host.EXPRESSION_DIGEST);
+}
+
+// Exercise every alignment and permission pair, empty sections and both symbol groups.
+public Host.Report CheckWriter()
+{
+    let digest = Host.hashlib.sha256();
+    var count = 0;
+    let last = 0xFFFFFFFFFFFFFFFF;
+    let both = (false, true);
+    let alpha = chr(0x3B1);
+    let groups = (None, set(), set(alpha), set((alpha, "end", "begin")));
+    foreach (let inputs in Host._product(range(16), both, both, groups))
+    {
+        let (low, writable, executable, exports) = inputs;
+        let sections = (
+            Host.image.FixedSection(".tail", last, bytes(Host._only(33)), executable: true),
+            Host.image.FixedSection(".empty", 0, bytes()),
+            Host.image.FixedSection(".bytes", 0x1000 + low, bytes(range(low + 1)), writable, executable),
+            Host.image.FixedSection(".unused", 1, bytes())
+        );
+        let symbols = dict(end: (".tail", last));
+        symbols[alpha] = (".bytes", 0x1000 + low);
+        symbols["begin"] = (".empty", 0);
+        foreach (let group in (list(sections), list(reversed(sections))))
+        {
+            let raw = Host.image.elf_bytes(group, symbols, last - low, global_symbols: exports);
+            digest.update(Host.hashlib.sha256(raw).digest());
+            count += 1;
+        }
+    }
+    digest.update(Host.hashlib.sha256(Host.image.elf_bytes(list(), dict(), 0)).digest());
+    if (digest.hexdigest() != Host.WRITER_DIGEST)
+    {
+        Host._fail("ELF writer result changed: {}".format(digest.hexdigest()));
+    }
+    return dict(images: count + 1, sha256: digest.hexdigest());
+}
+
+private Unit CheckFence(Host.asm.Assembler unit, Int mask, Maybe<Host.Evaluator> call)
+{
+    var order = "";
+    foreach (let i in 0..4)
+    {
+        if ((mask & Host._shl(1, 3 - i)) != 0) { order += "iorw"[i]; }
+    }
+    let List<Text> args = if (len(order) != 0) list((order.upper() * 2, order)) else list();
+    let item = Host.asm.AssemblyItem("insn", 7, ".text", text: "fence", args: args, address: Host.PC);
+    let expected = if (mask == 0) 15 else mask;
+    if (unit._expand(item, Host.PC) != list(Host._only(("fence", list((expected, expected))))))
+    {
+        Host._fail("fence expansion changed for {}".format(mask));
+    }
+    if (call != None)
+    {
+        var code = 0;
+        foreach (let letter in order * 2) { code = call("FenceStep", code, ord(letter)); }
+        if (call("FenceDefault", code) != expected || call("FenceStep", code, 48) != 16)
+        {
+            Host._fail("fence evaluator mismatch for {}".format(mask));
+        }
+    }
+}
+
+public Host.Report CheckPseudos(Maybe<Host.Evaluator> call)
+{
+    let List<Host.Expansion> plans = list();
+    var refused = 0;
+    let unit = Host.asm.Assembler("", isa: Host.dialect.Dialect(dict()));
+    unit.strict = true;
+    foreach (let name in sorted(Host.asm.PSEUDO_INSTRUCTIONS))
+    {
+        if (name == "li" || name == "la" || name == "fence") { continue; }
+        if (call != None)
+        {
+            let plan = call("Expand" + name.capitalize());
+            if (plan != Host._encoding.TEMPLATES[name]
+                || call("TemplateArity", plan) != Host._encoding.TemplateArity(plan))
+            {
+                Host._fail("pseudoinstruction evaluator mismatch for {}".format(name));
+            }
+        }
+        let inputs = (tuple(), Host._only("cra"), Host._only(". + 18"), ("t1", "x13"),
+                      ("x9", "mstatus"), ("0x340", "ca2"), ("x31", ". - 4"),
+                      ("x7", "c17", ". + 12"), ("missing", "unknown", ". - 24"),
+                      ("x0", "x0", "x0", "x0"));
+        foreach (let sample in inputs)
+        {
+            let args = list(sample);
+            let item = Host.asm.AssemblyItem("insn", 7, ".text", text: name, args: args, address: Host.PC);
+            let result = Host._expand(unit, item);
+            if (isinstance(result, str)) { refused += 1; }
+            plans.append((name, args, result));
+        }
+    }
+    let digest = Host._digest(Host._compact_json(plans).encode());
+    if (digest != Host.PSEUDO_DIGEST)
+    {
+        Host._fail("pseudoinstruction expansion changed: {}".format(digest));
+    }
+    foreach (let mask in 0..16) { CheckFence(unit, mask, call); }
+    return dict(accepted: len(plans) - refused, refused: refused, sha256: digest, fences: 16);
+}
+
+// Check register spellings and values in declaration order, including the bank terminators.
+private Unit RegisterBank(Host.Evaluator call, Text symbol, Map<Text, Int> bank)
+{
+    foreach (let entry in enumerate(bank))
+    {
+        let (index, key) = entry;
+        let (spelling, number) = divmod(call(symbol, index), 4096);
+        if (spelling != int.from_bytes(key.encode("ascii"), "big") || number != bank[key])
+        {
+            Host._fail("register evaluator mismatch for {}".format(key));
+        }
+    }
+    if (call(symbol, len(bank)) != 0 || call(symbol, Host._shl(1, 128)) != 0)
+    {
+        Host._fail("missing end marker for {}".format(symbol));
+    }
+}
+
+public Host.Report CheckRegisters(Maybe<Host.Evaluator> call)
+{
+    let banks = dict(IntegerRegister: Host.dialect.REGISTERS, VectorRegister: Host.dialect.VREGISTERS,
+                     ControlRegister: Host.dialect.CSRS, SpecialRegister: Host.dialect.SCRS);
+    let names = (Host.dialect.ABI_NAMES, list(Host.dialect.REGISTERS.items()),
+                 list(Host.dialect.VREGISTERS.items()), list(Host.dialect.CSRS.items()),
+                 list(Host.dialect.SCRS.items()));
+    if (Host._digest(Host.json.dumps(names).encode()) != Host.REGISTER_DIGEST)
+    {
+        Host._fail("register tables changed");
+    }
+    var count = 0;
+    foreach (let symbol in banks)
+    {
+        count += len(banks[symbol]);
+        if (call != None) { RegisterBank(call, symbol, banks[symbol]); }
+    }
+    if (call != None)
+    {
+        let Map<Text, Int> abi = dict();
+        foreach (let index in 0..len(Host.dialect.ABI_NAMES))
+        {
+            abi[Host.dialect.ABI_NAMES[index]] = index;
+        }
+        RegisterBank(call, "AbiRegister", abi);
+    }
+    return dict(names: count, sha256: Host.REGISTER_DIGEST);
+}
+
+private Unit Operand(Host._Cases cases, Host.asm.Assembler unit, Host.Kinds kinds, List<Text> args)
+{
+    unit.isa.table["test"] = Host.dialect.Row("T", "test", 0, 0, "", kinds, tuple(), tuple());
+    let item = Host.asm.AssemblyItem("insn", 9, ".text", text: "test", args: args);
+    let (result, refused) = Host._operand(unit, item);
+    cases.add(Host.json.dumps((kinds, args, result)), refused: refused);
+}
+
+private Unit Scalar(Host._Cases cases, Host.asm.Assembler unit, Text kind, Text text)
+{
+    Operand(cases, unit, Host._only(kind), list(Host._only(text)));
+}
+
+// Include all named registers, case folding, masks, offsets and error precedence.
+public Host.Report CheckOperands()
+{
+    let cases = Host._Cases();
+    let unit = Host.asm.Assembler("", "operand.s", isa: Host.dialect.Dialect(dict()));
+    unit.strict = true;
+    let banks = dict(reg: Host.dialect.REGISTERS, vreg: Host.dialect.VREGISTERS,
+                     csr: Host.dialect.CSRS, scr: Host.dialect.SCRS);
+    foreach (let kind in banks)
+    {
+        foreach (let name in banks[kind])
+        {
+            Scalar(cases, unit, kind, name);
+            Scalar(cases, unit, kind, name.upper());
+        }
+    }
+    let common = ("", ".", "0", "123", "bad", " x20 ", "V0", "V0.T", "MSTATUS", "foo(unknown)");
+    foreach (let kind in Host.dialect.KINDS)
+    {
+        foreach (let text in common) { Scalar(cases, unit, kind, text); }
+    }
+    let groups = (tuple(), Host._only("x5"), ("x5", ""), ("x5", "v0.t"), ("x5", "v0.t", "v0"));
+    let signatures = (tuple(), Host._only("reg"), ("reg", "vm"), ("vm", "reg"), ("reg", "v0"));
+    foreach (let group in groups)
+    {
+        foreach (let kinds in signatures) { Operand(cases, unit, kinds, list(group)); }
+    }
+    let offsets = ("", "0", "-7", "4 + .", "unknown");
+    foreach (let sample in Host._product(("mem", "mem0", "index"), ("cfp", "unknown"), offsets))
+    {
+        let (kind, base, offset) = sample;
+        let shift = if (offset == "") "" else " << " + offset;
+        Scalar(cases, unit, kind, "{} ({})".format(offset, base));
+        Scalar(cases, unit, kind, "{}[cx31{}]".format(base, shift));
+        Scalar(cases, unit, kind, "{}[unknown << {}]".format(base, offset));
+    }
+    return cases.check("operand result", Host.OPERAND_DIGEST);
+}
+
+private Text Directive(Text source)
+{
+    let unit = Host.asm.Assembler(source, isa: Host.dialect.Dialect(dict()));
+    return Host._repr((unit.section, sorted(unit.global_symbols), unit.constant_lines, unit.items));
+}
+
+// Freeze section switches, symbol effects, item payloads and first diagnostics.
+public Host.Report CheckDirectives()
+{
+    let cases = Host._Cases();
+    let names = tuple(Host.asm._DIRECTIVES) + Host._only(".other");
+    let fields = ("", ".data", ".text, flags", ".unknown", "x", "x, y", "x, 1", "x, .",
+                  "1", ".", "1, 2, 3", "\"π\"", "\"x\", \"y\"", "\"x\", 1", "x, y, z", "x, 1, z");
+    foreach (let name in names)
+    {
+        foreach (let args in fields)
+        {
+            cases.observe(Host.dialect.AsmError, str, Directive, name + " " + args);
+        }
+    }
+    return cases.check("directive result", Host.DIRECTIVE_DIGEST);
+}
+
+private Text Layout(Host.asm.Assembler unit)
+{
+    let ends = unit._layout();
+    let List<Host.Placement> items = list();
+    foreach (let item in unit.items) { items.append((item.address, item.size)); }
+    return Host._compact_json((ends, unit.symbols, items));
+}
+
+// Compare complete placements and diagnostics without allocating section bytes.
+public Host.Report CheckLayout()
+{
+    let cases = Host._Cases();
+    let isa = Host.dialect.Dialect(dict());
+    let bound = 0x10000000000000000;
+    let limit = Host._MAX_SIZE;
+    let values = (-5, -1, 0, 1, 2, 3, 4, 5, 6, 16, 31, 32, 62, 63, 64, 65,
+                  limit - 1, limit, limit + 1, bound - 1, bound, Host._shl(1, 128));
+    let bases = (0, 3, 32, bound - 3, bound - 1);
+    let budgets = (None, 1, 31, 32, bound, Host._shl(1, 100));
+    let names = (".space", ".zero", ".align", ".p2align", ".balign");
+    foreach (let sample in Host._product(bases, budgets, names, values))
+    {
+        let (base, budget, directive, value) = sample;
+        let source = ".data\n.byte 0\n.text\n{} {}\nend:\n.data\n.balign 3".format(directive, value);
+        let unit = Host.asm.Assembler(source, isa: isa, text_base: base,
+                                      data_base: 0, section_limit: budget);
+        cases.observe(Host.dialect.AsmError, Host._compact_json, Layout, unit);
+    }
+    return cases.check("layout result", Host.LAYOUT_DIGEST);
+}
+
+private Text AssembleData(Host.asm.Assembler unit)
+{
+    let ((_, data), symbols, _) = unit.assemble();
+    return Host._compact_json((data.data.hex(), symbols, unit.constants));
+}
+
+private Text SectionSizes(Host.asm.Assembler unit)
+{
+    let (sections, _, _) = unit.assemble();
+    let List<Int> sizes = list();
+    foreach (let section in sections) { sizes.append(len(section.data)); }
+    return Host._compact_json(sizes);
+}
+
+// Compare definition order, final addresses, data bytes and first errors.
+public Host.Report CheckAssembly()
+{
+    let cases = Host._Cases();
+    let isa = Host.dialect.Dialect(dict());
+    let expressions = ("n", "n + .", "end - .", "-n", "other", "imported", "missing");
+    let definitions = ("n:", ".set n, 0", ".equ n, .", ".set n, n + 1", ".equ n, other",
+                       ".equ n, -256", ".set n, 18446744073709551617", ".equ imported, 2");
+    let directives = ("byte", "half", "word", "dword");
+    let changes = ("", "n:", ".set n, n + 3");
+    foreach (let sample in Host._product(directives, expressions, definitions, changes))
+    {
+        let (directive, expression, first, second) = sample;
+        let line = ".{} {}".format(directive, expression);
+        let source = ".data\n{0}\n{1}\n{0}\n{2}\n{0}\n.equ other, 3\nend:".format(line, first, second);
+        let unit = Host.asm.Assembler(source, isa: isa, externals: dict(imported: -17));
+        cases.observe(Host.dialect.AsmError, str, AssembleData, unit);
+    }
+    foreach (let sample in Host._product((".text", ".data"), range(8), range(9)))
+    {
+        let (section, base, size) = sample;
+        let source = "{}\n.space {}\n.balign 8".format(section, size);
+        let unit = Host.asm.Assembler(source, isa: isa, text_base: base, data_base: base);
+        cases.observe(Host.dialect.AsmError, str, SectionSizes, unit);
+    }
+    return cases.check("assembly result", Host.ASSEMBLY_DIGEST);
+}
+
+private Text Validate(Host.dialect.Row row)
+{
+    Host.dialect._validate(row);
+    return "accepted";
+}
+
+private Unit Field(Host._Cases cases, Int width, Int align, Int mask, Host.Pieces pieces)
+{
+    let slot = Host.dialect.Slot("imm", "x", width, false, align, pieces);
+    let row = Host.dialect.Row("X", "test", 0, mask, "", Host._only("imm"), Host._only(slot), tuple());
+    cases.observe(Host._invalid, str, Validate, row);
+}
+
+// Vary every field width and alignment, both overlap axes and index limits.
+public Host.Report CheckFields()
+{
+    Host.dialect._validate(Host.dialect._fence());
+    let cases = Host._Cases();
+    let full = 0xFFFFFFFF;
+    foreach (let width in 1..33)
+    {
+        foreach (let low in 0..width)
+        {
+            let bits = width - low;
+            let align = Host._shl(1, low);
+            foreach (let start in sorted(set((0, 32 - bits))))
+            {
+                let mask = full ^ Host._shl(Host._shl(1, bits) - 1, start);
+                let run = (start + bits - 1, start, width - 1, low);
+                let first = (start, start, low, low);
+                Field(cases, width, align, mask, Host._only(run));
+                Field(cases, width, align, mask | Host._shl(1, start), Host._only(run));
+                Field(cases, width, align, mask, (run, first));
+                if (bits > 1)
+                {
+                    let rest = (start + bits - 1, start + 1, width - 1, low + 1);
+                    Field(cases, width, align, mask, (rest, first));
+                    Field(cases, width, align, mask, Host._only(rest));
+                    Field(cases, width, align, mask, (rest, (start, start, low + 1, low + 1)));
+                    Field(cases, width, align, mask, (rest, (start + 1, start + 1, low, low)));
+                }
+            }
+        }
+    }
+    foreach (let width in (-1, 0, 1, 3, 31, 32, 33, 64))
+    {
+        foreach (let align in (-1, 0, 1, 2, 3, 4, 6, 0x80000000, 0x100000000))
+        {
+            Field(cases, width, align, full, tuple());
+        }
+    }
+    foreach (let sample in Host._product((-1, 0, 1, 2, 31, 32), repeat: 4))
+    {
+        let (hi, lo, top, bottom) = sample;
+        Field(cases, 3, 2, full - 3, Host._only((hi, lo, top, bottom)));
+    }
+    Field(cases, 1, 1, 0, Host._only((0, 0, 0, 0)));
+    return cases.check("field validation", Host.FIELD_DIGEST);
+}
+
+// Check guard ordering, encoded values and reverse matching at every 4-bit word.
+public Host.Report CheckGuards()
+{
+    let cases = Host._Cases();
+    var matched = 0;
+    let huge = Host._shl(1, 80);
+    let address = Host._shl(1, 100);
+    let choices = (Host._only(-2), Host._only(0), (12, 24), (0, -2, 2), (-8, 4, 2, -2, -8, 14),
+                   (huge, -huge, 0), (-16, 16, 32));
+    foreach (let sample in Host._product((false, true), (1, 2, 4), ("in", "ne"), choices))
+    {
+        let (signed, align, kind, values) = sample;
+        let bottom = align.bit_length() - 1;
+        let pieces = Host._only((3 - bottom, 0, 3, bottom));
+        let slot = Host.dialect.Slot("sym", "target", 4, signed, align, pieces);
+        let guard = Host.dialect.Require(kind, "target", values, "test");
+        let row = Host.dialect.Row("B", "test", 0, 0x100000000 - (16 / align), "",
+                                   Host._only("sym"), Host._only(slot), Host._only(guard));
+        Host.dialect._validate(row);
+        let isa = Host.dialect.Dialect(dict(b: row));
+        foreach (let word in 0..16)
+        {
+            let allowed = Host.dialect.matches_encoding(row, word);
+            matched += int(allowed);
+            cases.digest.update(bytes(Host._only(allowed)));
+        }
+        foreach (let pc in (-address, -5, 0, 3, address))
+        {
+            foreach (let delta in tuple(range(-17, 18)) + (huge, -huge))
+            {
+                let result = Host._branch(isa, pc + delta, pc);
+                if (isinstance(result, str)) { cases.add(result, refused: true); }
+                else
+                {
+                    if (!Host.dialect.matches_encoding(row, result))
+                    {
+                        Host._fail("encoded word violates its guard");
+                    }
+                    cases.add(str(result));
+                }
+            }
+        }
+    }
+    return cases.check("guard validation", Host.GUARD_DIGEST, matched: matched);
+}
+
+private Text Read(Bytes raw, Int mode)
+{
+    if (mode == 2)
+    {
+        let section = Host.image.read_only_section(raw, ".ro");
+        return Host._compact_json((section.name, section.addr, section.data.hex()));
+    }
+    let loads = Host.image.read_fixed_loads(raw, allow_empty_loads: mode != 0);
+    let List<Host.Segment> segments = list();
+    foreach (let segment in loads.segments)
+    {
+        segments.append((segment.address, segment.flags, segment.data.hex()));
+    }
+    return Host._compact_json((loads.entry, segments));
+}
+
+private Unit CompareReaders(Host._Cases cases, Bytes raw)
+{
+    foreach (let mode in 0..3)
+    {
+        cases.observe(Host._invalid, Host._compact_json, Read, raw, mode);
+    }
+}
+
+// Compare complete read results and first diagnostics for both physical load policies
+// and the named read-only section. Include every truncation and single-byte mutation.
+public Host.Report CheckReaders()
+{
+    let cases = Host._Cases();
+    let sections = (
+        Host.image.FixedSection(".text", 0x1000, "code".encode(), executable: true),
+        Host.image.FixedSection(".ro", 0x1103, "abcd".encode()),
+        Host.image.FixedSection(".data", 0xFFFFFFFFFFFFFFFF, "x".encode(), writable: true)
+    );
+    let raw = Host.image.elf_bytes(sections, dict(), 0x1000);
+    CompareReaders(cases, raw);
+    foreach (let length in 0..len(raw))
+    {
+        CompareReaders(cases, raw[Host._slice(0, length)]);
+    }
+    foreach (let index in 0..len(raw))
+    {
+        foreach (let mask in (1, 128, 255))
+        {
+            let changed = bytearray(raw);
+            changed[index] ^= mask;
+            CompareReaders(cases, bytes(changed));
+        }
+    }
+    // Independently vary the load around the named section, including empty and zero-fill
+    // extents, extra flag bits and a displaced file origin.
+    let program = Host._program;
+    let at = 64 + program.size;
+    let offset = program.unpack_from(raw, at)[2];
+    let sizes = (0, 1, 3, 4, 5, 8);
+    foreach (let sample in Host._product(range(0x10FF, 0x1108), sizes, (0, 3, 4, 8), (0, 4, 5, 6, 12)))
+    {
+        let (start, stored, memory, flags) = sample;
+        let changed = bytearray(raw);
+        let origin = offset + start - 0x1103;
+        program.pack_into(changed, at, 1, flags, origin, start, start, stored, memory, 1);
+        CompareReaders(cases, bytes(changed));
+    }
+    return cases.check("ELF reader result", Host.READER_DIGEST);
+}
+
+// Keep the frozen file-reader digest independent of instruction lookup.
+private Host.Report CheckLookup()
+{
+    let code = bytes((97, 98, 99, 19, 0, 0, 0, 255));
+    let program = Host.image.ExecutableImage(Host._only((1, code)));
+    foreach (let pc in 0..10)
+    {
+        let expected = if (pc == 4) 19 else None;
+        if (program.word(pc) != expected) { Host._fail("ELF executable lookup changed"); }
+    }
+    return CheckReaders();
+}
+
+public Host.Report CompareElf(Host.Evaluator call, bool writer)
+{
+    let expected = set(("FileRecord", "ProgramRecord", "PayloadRecord", "SymbolsRecord",
+                        "StringsRecord", "Permissions", "PhysicalExtent", "FileLayout",
+                        "TableIndex", "SectionAlignment", "AlignFile"));
+    if (writer)
+    {
+        expected.add("SymbolRecord");
+        return Host._compare_assembly(call, CheckWriter, expected, Host.image);
+    }
+    expected.update(("ProgramTable", "SectionTable", "NameTable", "NameOffset", "LoadHeader",
+                     "FixedLoad", "DisjointAfter", "InstructionEnd", "ReadOnly", "Carrier"));
+    return Host._compare_assembly(call, CheckLookup, expected, Host.image);
+}
+
+// Compare the entire lookup tables, including unused entries and error transitions.
+public Unit CheckScannerRoles(Host.Evaluator scanner)
+{
+    foreach (let code in 0..len(Host.asm._ROLES))
+    {
+        if (scanner("ScanRole", code) != Host.asm._ROLES[code])
+        {
+            Host._fail("scanner alphabet mismatch for character {}".format(code));
+        }
+    }
+}
+
+public Unit CheckSlotKinds(Host.Evaluator operands)
+{
+    foreach (let pair in Host.dialect._TAGS.items())
+    {
+        let (name, tag) = pair;
+        if (operands("SlotKinds", tag) != Host._encoding.SlotKinds(tag))
+        {
+            Host._fail("slot kind evaluator mismatch for {}".format(name));
+        }
+    }
+}
+
+public Unit CheckTransitions(Host.Evaluator lexer)
+{
+    foreach (let code in 0..len(Host.asm._EXPR_CODES))
+    {
+        if (lexer("Operator", code) != Host.asm._EXPR_CODES[code])
+        {
+            Host._fail("operator mismatch for character {}".format(code));
+        }
+    }
+    foreach (let index in 0..len(Host.asm._LEX_ROWS))
+    {
+        let row = Host.asm._LEX_ROWS[index];
+        let error = "lexer transition mismatch for state {}".format(index);
+        if (lexer("LexAccept", index) != row[0]) { Host._fail(error); }
+        foreach (let column in 1..len(row))
+        {
+            if (lexer("LexStep", index, column - 1) != row[column]) { Host._fail(error); }
+        }
+    }
+}
+
+// Use the same reviewed tables and complete ELF bytes for all three implementations.
+public Host.Results CompareTables(Map<Text, Host.dialect.Dialect> tables,
+                                  Host.hf._EvaluatedDialect pure, Host.hf._NativeDialect native,
+                                  Map<Text, Bytes> data)
+{
+    let Host.Results results = dict();
+    foreach (let pair in tables.items())
+    {
+        let (name, table) = pair;
+        let evaluated = Host._replace(pure, table: table.table);
+        let compiled = Host._replace(native, table: table.table);
+        let count = Host.hf.check(table, evaluated, data["copy.s"].decode(), native: compiled);
+        let sweep = Sweep(table, evaluated, compiled);
+        let Map<Text, Text> images = dict();
+        foreach (let sample in Host.ELF_DIGESTS.items())
+        {
+            let (program, expected) = sample;
+            let digest = CheckElf(table, evaluated, compiled, data[program].decode());
+            if (digest != expected)
+            {
+                Host._fail("{} {} changed from the reviewed ELF".format(name, program));
+            }
+            images[program] = digest;
+        }
+        results[name] = dict(rows: len(table.table), comparison_cases: count,
+                             slot_cases: sweep, elf_sha256: images);
+    }
+    return results;
+}
