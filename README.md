@@ -52,7 +52,7 @@ It does not support relocation or dynamic linking.
 - [Encode instructions and build ELF files in Python](docs/usage.md#python-api)
 - [Pin CheriAsm in another project](docs/consumers.md)
 - [See how the assembler works](docs/internals.md)
-- [Regenerate and test the HoldFast bindings](docs/holdfast.md)
+- [Run the HoldFast suites and regenerate the bindings](docs/holdfast.md#run-the-tests)
 
 ## GitFanout
 

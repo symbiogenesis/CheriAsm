@@ -43,13 +43,14 @@ path, and commit each logical change separately.
 
 ### Integrate from main
 
+Prepare the [HoldFast test prerequisites](holdfast.md#prerequisites) for the integration check.
 Stop using the worker checkout. Back on clean `main`, choose a fresh batch
 name. `complete` merges the commits, runs the project tests in a separate
 environment and retires the worker and branch on success. Use
 `--host-worktree` for a locked checkout or one its owner will keep.
 
 ```console
-uv run --locked --isolated --python 3.15 --only-group fanout gitfanout complete docs-update --worktree "<worker-path>" --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout complete docs-update --worktree "<worker-path>" --check uv run --locked --isolated --python 3.15.3 python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
 uv run --locked --isolated --python 3.15 --only-group fanout gitfanout status docs-update --json
 uv run --locked --isolated --python 3.15 --only-group fanout gitfanout worktree list --json
 ```
@@ -63,7 +64,7 @@ On earlier supported versions, use `git add -- <paths>`. Resume with the
 same batch name and check.
 
 ```console
-uv run --locked --isolated --python 3.15 --only-group fanout gitfanout finish docs-update --check uv run --locked --isolated --python 3.15 python -X dev -W error -m unittest discover -s tests
+uv run --locked --isolated --python 3.15 --only-group fanout gitfanout finish docs-update --check uv run --locked --isolated --python 3.15.3 python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
 ```
 
 Check `status` and `worktree list` again to confirm validation and cleanup.
@@ -92,23 +93,30 @@ files together.
 
 ## Development checks
 
-Run these commands from the repository root. The development tools are locked
-in [`uv.lock`](../uv.lock) and add no runtime dependencies.
+Use the [pinned HoldFast checkout and native tools](holdfast.md#prerequisites)
+to run the tests. Run these commands from CheriAsm with HoldFast next
+to it. From a worker in `.worktrees/`, use `../../../HoldFast`.
+The development tools in [`uv.lock`](../uv.lock) add no runtime dependencies.
 
 ```console
 uv lock --check
 uv run --locked ruff format --check
 uv run --locked ruff check
 uv run --locked ty check
-uv run --locked python -X dev -W error -m unittest discover -s tests -v
+uv run --locked --python 3.15.3 python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
 ```
 
 Ruff checks annotations, imports, API usage and common correctness issues.
 Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
 Both tools use the minimum Python version from [`pyproject.toml`](../pyproject.toml).
 
-For changes to HoldFast sources, see how to
-[regenerate and check the bindings](holdfast.md#regenerate-or-compare-the-bindings).
+The last command checks the generated bindings, runs the hosted API and
+tooling tests, then runs the native manifest with proof replay and mutation
+testing. See [testing with HoldFast](holdfast.md#run-the-tests) for smaller
+checks and [binding generation](holdfast.md#regenerate-or-compare-the-bindings)
+to update generated files. Run the [pure proof and native comparison](holdfast.md#compare-native-packing)
+when changing the encoder, and [qualify both downstream tables](qualification.md)
+when updating HoldFast.
 
 ## License checks
 

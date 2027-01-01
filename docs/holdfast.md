@@ -2,7 +2,8 @@
 
 Edit the [HoldFast sources](../src/holdfast) to change how CheriAsm
 assembles code. The wheel and [pinned Git snapshots](consumers.md)
-include all four generated Python modules. Ordinary assembly needs only
+include the five generated runtime modules. The three generated
+development modules stay in the source distribution. Ordinary assembly needs only
 Python. See [how the assembler works](internals.md) for the role of each
 module.
 
@@ -10,6 +11,7 @@ Use these checks when you change the bindings or their inputs.
 
 | Goal | Check |
 | --- | --- |
+| Check the hosted API, native code and proof statements | [Run the tests](#run-the-tests) |
 | Check the generated code and the bundled table | [Compare the bindings](#regenerate-or-compare-the-bindings) |
 | Try another encoder on your own file | [Assemble with the evaluator or native encoder](#assemble-with-the-evaluator-or-native-encoder) |
 | Check the operand packing theorems | [Replay the proofs](#replay-the-operand-proofs) |
@@ -26,6 +28,67 @@ automatically. On Linux or inside WSL, use HoldFast's locked Python
 environment. Run the commands from the CheriAsm root with HoldFast in a
 sibling directory.
 
+Check out the commit in [`scripts/holdfast-revision`](../scripts/holdfast-revision)
+and keep HoldFast's `tools/` clean. For an unpublished revision use a local
+clone containing that commit. The test launcher checks the pin before
+loading the compiler. Use uv 0.14.0 for the pinned HoldFast tools. Run
+`python3 tools/run.py holdfast-parser support` from HoldFast in Linux or WSL
+after installing the two locked opam switches.
+
+## Run the tests
+
+From CheriAsm, run the binding comparison and both suites together.
+
+```console
+uv run --locked --python 3.15.3 python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
+```
+
+Without `--all` the launcher runs only the [hosted cases](../tests/hosted).
+Add `--suite image` to run a single module. Write a case as a
+`public Unit TestName(Host.Case t)` function. The launcher compiles
+the trusted sources to temporary modules with the same surface emitter
+as the assembler and gives each case a scratch directory and cleanup
+stack. These checks exercise the shipped Python interfaces, CLI, offline
+exports, license metadata and qualification controls. They run with
+Python semantics and make no proof claims.
+
+The [native manifest](../holdfast.tests.toml) exercises the bounded encoder
+at two C optimization levels. Run these commands from CheriAsm on
+Linux or in WSL to select native checks. The HoldFast launcher resolves
+paths relative to the caller on Linux. On Windows it forwards arguments
+to WSL from the HoldFast root, so use the combined command above or
+run these examples inside WSL.
+
+```console
+python3 -B ../HoldFast/tools/run.py holdfast test --list
+python3 -B ../HoldFast/tools/run.py holdfast test --all
+python3 -B ../HoldFast/tools/run.py holdfast verify
+python3 -B ../HoldFast/tools/run.py holdfast test --case branch-range --replay '[true,4096]'
+python3 -B ../HoldFast/tools/run.py holdfast test --property --seed 23 --format junit
+```
+
+- Unit cases check typed results. Properties enumerate both signs through
+  magnitude 4098 and every escape byte, and sample destination register
+  insertion with a fixed seed. Failures include reduced inputs for replay.
+- A linked [reader](../tests/native/branch.hf) checks all 4,096 aligned
+  B-format displacements. Its specification uses `Vec<u64, 4>` and
+  `Fin<4>` for four fields. A lemma proves the field permutations are
+  inverses. The native trace also checks scanner, lexer and literal spans.
+- The rejection fixtures require diagnostics for an out-of-range field
+  selector and overlapping lexer storage. Proof cases pin statement
+  digests for the reader and [bounded contracts](../src/holdfast/bounded.hf).
+  They cover fitting, invalid geometry and span boundaries, and escape
+  mappings. Review each statement before updating its hash.
+- Targeted and automatic mutations check the signed bounds, field
+  placement, escapes and alignment. Use `--mutation` to run just the campaigns.
+  The default run omits mutations. Use `--format json` for evidence.
+
+For local iteration, create `out/` and run the default suite with
+`--save-baseline out/tests.json`. Then use `--affected out/tests.json --list`
+to preview affected cases or omit `--list` to execute them. Run the full
+suite for integration. The [pure proofs](#replay-the-operand-proofs)
+and [downstream comparisons](qualification.md) are separate checks.
+
 ## Which source to edit
 
 | Task | HoldFast input | Generated Python |
@@ -33,12 +96,16 @@ sibling directory.
 | Scan source, evaluate expressions, expand instructions, settle layout and emit sections | [asm.hf](../src/holdfast/asm.hf) | [_asm.py](../src/cheriasm/_asm.py) |
 | Decode and validate table rows, check guards, encode and match words | [dialect.hf](../src/holdfast/dialect.hf) | [_dialect.py](../src/cheriasm/_dialect.py) |
 | Write ELF files, read physical loads and verify section bytes | [image.hf](../src/holdfast/image.hf) | [_image.py](../src/cheriasm/_image.py) |
+| Verify the offline manifest and package inventory | [pin.hf](../src/holdfast/pin.hf) | [_pin.py](../src/cheriasm/_pin.py) |
+| Export or check a Git snapshot | [sync.hf](../src/holdfast/sync.hf) | [_sync.py](../scripts/_sync.py) |
+| Compare encoders and read back bits | [comparison.hf](../src/holdfast/comparison.hf) | [_comparison.py](../scripts/_comparison.py) |
+| Generate qualification inputs and check frozen results | [qualification.hf](../src/holdfast/qualification.hf) | [_qualification.py](../scripts/_qualification.py) |
 | Change a pure rule such as field insertion or alignment | Modules listed in `PURE` in the [generator](../scripts/generate_holdfast.py) | [_encoding.py](../src/cheriasm/_encoding.py) |
 
-The first three modules use HoldFast's experimental hosted functions.
+The first seven modules use HoldFast's experimental hosted functions.
 The development parser reads their syntax. `toolchain.surface_host.emit`
 checks names, scope and assignment syntax and emits Python. The generator
-binds `Host` to the matching [Python API module](../src/cheriasm). These
+binds `Host` to the matching [Python API module](../src/cheriasm) or [script](../scripts). These
 functions use Python semantics for integers, collections and method calls.
 Run `uv run --locked ty check` to check the generated types alongside the
 API. This syntax-only path skips HoldFast elaboration, ownership checks,
@@ -54,11 +121,11 @@ The `Form` prefix in `immediate.hf` identifies opcodes used by `li` and `la`.
 
 [bounded.hf](../src/holdfast/bounded.hf) supplies the optional
 [native comparison](#compare-native-packing). It compiles to C11 during
-that check and contributes no code to the four Python modules.
+that check and in the native suite. The bindings omit it.
 
 ## Regenerate or compare the bindings
 
-The first command compares all four files byte for byte. Remove `--check`
+The first command compares all eight generated files byte for byte. Remove `--check`
 to regenerate them. Each file records the SHA-256 of its HoldFast inputs.
 Commit changed outputs with their sources so consumers can verify them
 through the [package inventory](consumers.md#update-and-check-the-pin).
@@ -150,6 +217,8 @@ assumptions fail the command.
   Accepted magnitudes obey alignment and signed or unsigned bounds.
   Negative values encode as the span minus the magnitude. Refusal returns
   the span, outside the field.
+* `unsigned_width` proves the range check used for instruction sites and
+  section bases for every span, including 2³² and 2⁶⁴.
 * `insert_spec` gives the arithmetic result for nonzero units and radix
   with an empty destination field. Other inputs return the sentinel 2³².
 * `insert_fields` proves the inserted field reads back as the selected
@@ -193,7 +262,8 @@ complete ELF bytes across all three paths.
 
 To use the compiled encoder directly, import `with_native` from
 `scripts.check_holdfast` and substitute `with_native(table, Path("../HoldFast"))`
-in the assembly example above. This is a host build. The native checks
-supply differential evidence only. `--prove` still covers the pure
-translation, leaving the bounded specialization, lowering, C compiler and
-calling convention outside the proofs.
+in the assembly example above. This is a host build. The comparison supplies
+differential evidence. `--prove` covers the pure translation.
+The native manifest checks selected bounded contracts
+separately. Neither proof establishes correctness of lowering, the C
+compiler, the calling convention or the complete assembler.
