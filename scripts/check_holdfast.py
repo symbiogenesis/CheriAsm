@@ -10,7 +10,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from importlib import import_module
 from pathlib import Path
 from shutil import which
@@ -24,8 +24,7 @@ if __name__ == "__main__":
 from cheriasm import __main__ as cli
 from cheriasm import asm, dialect, image
 from scripts import _comparison
-from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
-from scripts.generate_holdfast import toolchain as _toolchain
+from scripts import generate_holdfast as generate
 lazy from scripts import qualify_holdfast
 
 type _Encoders = tuple[dialect.Dialect, ...]
@@ -34,7 +33,11 @@ type _Outcome = int | str
 type _Theorems = tuple[str, ...]
 type _Cases = tuple[int, int, int]
 type _ProofUnit = tuple[str, bytes]
+_toolchain = generate.toolchain
+HOLDFAST = generate.HOLDFAST
+SCRIPTS = generate.SCRIPTS
 _elf_bytes = image.elf_bytes
+_marks = re.compile(rb"[\x01-\x07]\x00*+")
 DEFAULT_SECTION_LIMIT = cli.DEFAULT_SECTION_LIMIT
 _slice = slice
 _is = operator.is_
@@ -46,6 +49,10 @@ _shr = operator.rshift
 
 def _invalid(message: str) -> Never:
     raise ValueError(message)
+
+
+def _runtime_error(message: str) -> Never:
+    raise RuntimeError(message)
 
 
 PROOFS = SCRIPTS.parent / "tests/proofs"
@@ -134,47 +141,23 @@ def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
     return native
 
 
-def _span_exports() -> str:
-    hosted = import_module("toolchain.hosted")
-    exports = (
-        hosted.span_export("Pack", ("u64", "u64", "u64", "bool", "bool", "u64"), result="u64")
-        + hosted.span_export("Scan", ("usize", "bool"))
-        + hosted.span_export("DecodeLiteral", writable=True)
-        + hosted.span_export("Tokenize", writable=True, spans=2)
-    )
-    if not isinstance(exports, str) or not exports:
-        raise ValueError("missing HoldFast span exports")
-    return exports
+_span_exports = _comparison.SpanExports
+_bind_spans = _comparison.BindSpans
+_native_compiler = _comparison.NativeCompiler
 
 
-def _bind_spans(loaded: ctypes.CDLL) -> None:
-    word = ctypes.c_ulong
-    loaded.hf_Pack.argtypes = [
-        ctypes.c_char_p,
-        word,
-        word,
-        word,
-        word,
-        ctypes.c_int,
-        ctypes.c_int,
-        word,
-    ]
-    loaded.hf_Pack.restype = word
-    loaded.hf_Scan.argtypes = [ctypes.c_char_p, word, word, ctypes.c_int]
-    loaded.hf_Scan.restype = word
-    loaded.hf_DecodeLiteral.argtypes = [ctypes.POINTER(ctypes.c_char), word]
-    loaded.hf_DecodeLiteral.restype = word
-    loaded.hf_Tokenize.argtypes = [ctypes.POINTER(ctypes.c_char), word, word]
-    loaded.hf_Tokenize.restype = word
+def _build_library(cc: str, source: Path, library: Path) -> ctypes.CDLL:
+    command = [cc, "-std=c11", "-fPIC", "-shared", "-O2", str(source), "-o", str(library)]
+    subprocess.run(command, check=True, timeout=60)
+    return ctypes.CDLL(str(library))
 
 
-def _native_compiler() -> str:
-    if sys.platform != "linux" or ctypes.sizeof(ctypes.c_ulong) != 8:
-        raise ValueError("run --native on LP64 Linux or in WSL")
-    cc = which("cc")
-    if cc is None:
-        raise ValueError("--native requires a C11 compiler named cc")
-    return cc
+def _literal_bytes(text: str) -> tuple[bytes, bool]:
+    # Let the decoder validate quotes before reporting any encoding failure in the payload.
+    try:
+        return text.encode(), True
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "surrogatepass"), False
 
 
 def _compile_native(
@@ -182,134 +165,29 @@ def _compile_native(
 ) -> tuple[_NativeDialect, dict[str, str]]:
     cc = _native_compiler()
     _toolchain(root)
-    lowering = import_module("toolchain.sync_lowering")
     with TemporaryDirectory(prefix="cheriasm-native-") as tmp:
-        source = Path(tmp) / "bounded.c"
-        library = Path(tmp) / "encoder.so"
-        module = Path(tmp) / "bounded.hf"
-        module.write_bytes(bounded)
-        receipt = lowering.lower_file(root.resolve(), module, output_c=source)
-        lowered = source.read_bytes()
-        lowered_digest = digest(lowered)
-        if (
-            receipt["source_sha256"] != digest(bounded)
-            or receipt["lowered_c_sha256"] != lowered_digest
-        ):
-            raise ValueError("HoldFast lowering differs from its receipt")
-        exports = _span_exports().encode()
-        source.write_bytes(lowered + exports)
-        command = [
-            cc,
-            "-std=c11",
-            "-fPIC",
-            "-shared",
-            "-O2",
-            str(source),
-            "-o",
-            str(library),
-        ]
-        subprocess.run(command, check=True, timeout=60)
-        loaded = ctypes.CDLL(str(library))
-        artifacts = {
-            "lowered_c": lowered_digest,
-            "exports": digest(exports),
-            "library": digest(library.read_bytes()),
-        }
+        loaded, artifacts = _comparison.BuildNative(root, bounded, cc, Path(tmp))
 
-    _bind_spans(loaded)
-    refused = (1 << 64) - 1
-    if (
-        loaded.hf_Pack(None, 0, 0, 2, 1, 0, 0, 0) != refused
-        or loaded.hf_DecodeLiteral(None, 0) != refused
-        or loaded.hf_Scan(None, 0, 0, 0) != refused
-        or loaded.hf_Scan(b"", 0, 1, 0) != refused
-        or loaded.hf_Scan(b"", 0, 0, 2) != refused
-        or loaded.hf_Scan(b",", 1, 1, 0) != 1
-    ):
-        raise ValueError("invalid HoldFast byte span boundary")
+    table = _comparison.CheckSpans(loaded)
 
     def pack(fields: bytes, *args: int | bool) -> int:
-        if type(fields) is not bytes:
-            raise ValueError("expected an immutable vector of field coordinates")
-        _check_abi(args)
-        result = loaded.hf_Pack(fields, len(fields), *args)
-        if type(result) is not int:
-            raise ValueError("expected a u64 from Pack")
-        return result
+        return _comparison.Pack(loaded, fields, args)
 
     def scan(text: str, comments: bool) -> Iterator[str]:
         data = str.encode(text, "utf-8", "surrogatepass")
-        length = len(data)
-        start = 0
-        while True:
-            stop = loaded.hf_Scan(data, length, start, comments)
-            if stop in (length + 1, length + 2):
-                raise ValueError(asm._SCAN_ERRORS[stop - length + 5])
-            if not start <= stop <= length:
-                raise RuntimeError("invalid HoldFast scanner boundary")
-            yield data[start:stop].decode("utf-8", "surrogatepass")
-            if stop == length or comments:
-                return
-            start = stop + 1
+        start: int | None = 0
+        while start is not None:
+            group, start = _comparison.ScanGroup(loaded, data, start, comments)
+            yield group
 
-    def literal(text: str) -> bytes | None:
-        # Validate the quotes before reporting any encoding failure in the payload.
-        try:
-            data = text.encode()
-            strict = True
-        except UnicodeEncodeError:
-            data = text.encode("utf-8", "surrogatepass")
-            strict = False
-        scratch = ctypes.create_string_buffer(data, len(data))
-        count = loaded.hf_DecodeLiteral(scratch, len(data))
-        if count == len(data):
-            return None
-        if not 0 <= count <= len(data) - 2:
-            raise RuntimeError("invalid HoldFast string length")
-        result = ctypes.string_at(scratch, count)
-        return result if strict else result.decode("utf-8", "surrogatepass").encode()
-
-    table = b"".join(asm._LEX_ROWS)
-    prefix = len(table)
-    if (
-        loaded.hf_Tokenize(None, 0, 0) != refused
-        or loaded.hf_Tokenize(ctypes.create_string_buffer(1), 0, 1) != refused
-    ):
-        raise ValueError("invalid HoldFast token table boundary")
-
-    # A bad character class, state or acceptance tag must never index
-    # outside the transition table or the host's token-name sequence.
-    for offset, value in ((prefix, 131), (ord("A") + 1, 17), (5 * 132, 8)):
-        probe = ctypes.create_string_buffer(table + b"A")
-        probe[offset] = value
-        if loaded.hf_Tokenize(probe, prefix, 1) != refused:
-            raise ValueError("invalid HoldFast token table entry was accepted")
-
-    marks = re.compile(rb"[\x01-\x07]\x00*+")
-
-    def lex(text: str) -> tuple[asm.Token, ...]:
-        length = len(text)
-        source = table + asm._lex_codes(text)
-        scratch = ctypes.create_string_buffer(source, len(source))
-        stop = loaded.hf_Tokenize(scratch, prefix, length)
-        if stop < length:
-            raise ValueError(f"cannot read {text[stop:]!r}")
-        if stop != length:
-            raise RuntimeError("invalid HoldFast lexing status")
-        tags = scratch.raw[prefix:]
-        tokens: list[asm.Token] = []
-        start = 0
-        while start < length:
-            if not (token := marks.prefixmatch(tags, start)):
-                raise RuntimeError("invalid HoldFast token kind")
-            if tags[start] != 7:
-                tokens.append((asm._TOKEN_NAMES[tags[start]], text[start : token.end()]))
-            start = token.end()
-        return tuple(tokens)
-
-    return _NativeDialect(
-        isa.table, pack, _scanner=scan, _literal=literal, _lexer=asm._cached_lexer(lex)
-    ), artifacts
+    native = _NativeDialect(
+        isa.table,
+        pack,
+        _scanner=scan,
+        _literal=partial(_comparison.Literal, loaded),
+        _lexer=asm._cached_lexer(partial(_comparison.Lex, loaded, table)),
+    )
+    return native, artifacts
 
 
 def with_holdfast(isa: dialect.Dialect, root: Path, *, prove: bool = False) -> dialect.Dialect:
@@ -371,7 +249,7 @@ def check_proof_support(parser: argparse.ArgumentParser, *, prove: bool) -> None
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    add_holdfast_root(parser)
+    generate.add_holdfast_root(parser)
     parser.add_argument("--source", type=Path, help="comparison assembly input (default copy.s)")
     parser.add_argument("--freehold-root", type=Path, help="FreeHold checkout for qualification")
     parser.add_argument(

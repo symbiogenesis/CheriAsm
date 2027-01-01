@@ -68,7 +68,7 @@ public Map<Text, Text> Prove(Text gallina, Bytes source, Bytes properties,
         if (ledger.ledger(text)) { Host._invalid("unexpected trusted obligations in encoder proofs"); }
         let data = text.encode();
         units.append((filename, data));
-        digests[filename] = Host.digest(data);
+        digests[filename] = Host.generate.digest(data);
     }
     let axioms = Host._verify_rocq(units, name + "Proofs", refs, proofName);
     if (axioms) { Host._invalid("unexpected encoder assumptions: {}".format(axioms)); }
@@ -149,6 +149,171 @@ public Unit CheckAbi(Host._Arguments values)
             Host.dialect._fail(Host.dialect.AsmError("Pack argument {} is outside u64".format(i)));
         }
     }
+}
+
+public Text NativeCompiler()
+{
+    if (Host.sys.platform != "linux" || Host.ctypes.sizeof(Host.ctypes.c_ulong) != 8)
+    {
+        Host._invalid("run --native on LP64 Linux or in WSL");
+    }
+    let cc = Host.which("cc");
+    if (cc == None) { Host._invalid("--native requires a C11 compiler named cc"); }
+    return cc;
+}
+
+public Text SpanExports()
+{
+    let hosted = Host.import_module("toolchain.hosted");
+    let exports = hosted.span_export("Pack", ("u64", "u64", "u64", "bool", "bool", "u64"), result: "u64")
+                + hosted.span_export("Scan", ("usize", "bool"))
+                + hosted.span_export("DecodeLiteral", writable: true)
+                + hosted.span_export("Tokenize", writable: true, spans: 2);
+    if (!isinstance(exports, str) || !exports) { Host._invalid("missing HoldFast span exports"); }
+    return exports;
+}
+
+public Unit BindSpans(Host.ctypes.CDLL loaded)
+{
+    let word = Host.ctypes.c_ulong;
+    let flag = Host.ctypes.c_int;
+    let immutable = Host.ctypes.c_char_p;
+    let writable = Host.ctypes.POINTER(Host.ctypes.c_char);
+    loaded.hf_Pack.argtypes = list((immutable, word, word, word, word, flag, flag, word));
+    loaded.hf_Pack.restype = word;
+    loaded.hf_Scan.argtypes = list((immutable, word, word, flag));
+    loaded.hf_Scan.restype = word;
+    loaded.hf_DecodeLiteral.argtypes = list((writable, word));
+    loaded.hf_DecodeLiteral.restype = word;
+    loaded.hf_Tokenize.argtypes = list((writable, word, word));
+    loaded.hf_Tokenize.restype = word;
+}
+
+// Verify the source and lowering receipt before appending any span exports.
+public (Host.ctypes.CDLL, Map<Text, Text>) BuildNative(Host.Path root, Bytes bounded, Text cc,
+                                                      Host.Path directory)
+{
+    let lowering = Host.import_module("toolchain.sync_lowering");
+    let source = directory.joinpath("bounded.c");
+    let library = directory.joinpath("encoder.so");
+    let program = directory.joinpath("bounded.hf");
+    program.write_bytes(bounded);
+    let receipt = lowering.lower_file(root.resolve(), program, output_c: source);
+    let lowered = source.read_bytes();
+    let digest = Host.generate.digest(lowered);
+    if (receipt["source_sha256"] != Host.generate.digest(bounded) || receipt["lowered_c_sha256"] != digest)
+    {
+        Host._invalid("HoldFast lowering differs from its receipt");
+    }
+    let exports = SpanExports().encode();
+    source.write_bytes(lowered + exports);
+    let loaded = Host._build_library(cc, source, library);
+    let artifacts = dict(lowered_c: digest, exports: Host.generate.digest(exports),
+                         library: Host.generate.digest(library.read_bytes()));
+    return (loaded, artifacts);
+}
+
+public Bytes CheckSpans(Host.ctypes.CDLL loaded)
+{
+    BindSpans(loaded);
+    let refused = 18_446_744_073_709_551_615;
+    if (loaded.hf_Pack(None, 0, 0, 2, 1, 0, 0, 0) != refused ||
+        loaded.hf_DecodeLiteral(None, 0) != refused ||
+        loaded.hf_Scan(None, 0, 0, 0) != refused ||
+        loaded.hf_Scan(bytes(), 0, 1, 0) != refused ||
+        loaded.hf_Scan(bytes(), 0, 0, 2) != refused ||
+        loaded.hf_Scan(",".encode(), 1, 1, 0) != 1)
+    {
+        Host._invalid("invalid HoldFast byte span boundary");
+    }
+    let table = bytes().join(Host.asm._LEX_ROWS);
+    let prefix = len(table);
+    if (loaded.hf_Tokenize(None, 0, 0) != refused ||
+        loaded.hf_Tokenize(Host.ctypes.create_string_buffer(1), 0, 1) != refused)
+    {
+        Host._invalid("invalid HoldFast token table boundary");
+    }
+    // Bad character classes, states and acceptance tags must never index
+    // outside the transition table or the host's token-name sequence.
+    foreach (let pair in ((prefix, 131), ('A' + 1, 17), (5 * 132, 8)))
+    {
+        let (offset, value) = pair;
+        let probe = Host.ctypes.create_string_buffer(table + "A".encode());
+        probe[offset] = value;
+        if (loaded.hf_Tokenize(probe, prefix, 1) != refused)
+        {
+            Host._invalid("invalid HoldFast token table entry was accepted");
+        }
+    }
+    return table;
+}
+
+public Int Pack(Host.ctypes.CDLL loaded, Bytes fields, Host._Arguments args)
+{
+    if (!Host._is(Host._type(fields), bytes))
+    {
+        Host._invalid("expected an immutable vector of field coordinates");
+    }
+    CheckAbi(args);
+    let (word, span, align, signed, negative, magnitude) = args;
+    let result = loaded.hf_Pack(fields, len(fields), word, span, align, signed, negative, magnitude);
+    if (!isinstance(result, int) || !Host.dialect._integer(result))
+    {
+        Host._invalid("expected a u64 from Pack");
+    }
+    return result;
+}
+
+// Return one group at a time to preserve lazy scanner diagnostics.
+public (Text, Maybe<Int>) ScanGroup(Host.ctypes.CDLL loaded, Bytes data, Int start, bool comments)
+{
+    let length = len(data);
+    let stop = loaded.hf_Scan(data, length, start, comments);
+    if (stop == length + 1 || stop == length + 2)
+    {
+        Host._invalid(Host.asm._SCAN_ERRORS[stop - length + 5]);
+    }
+    if (!isinstance(stop, int) || !(start <= stop <= length))
+    {
+        Host._runtime_error("invalid HoldFast scanner boundary");
+    }
+    let group = data[Host._slice(start, stop)].decode("utf-8", "surrogatepass");
+    return (group, if (stop == length || comments) None else stop + 1);
+}
+
+public Maybe<Bytes> Literal(Host.ctypes.CDLL loaded, Text text)
+{
+    let (data, strict) = Host._literal_bytes(text);
+    let scratch = Host.ctypes.create_string_buffer(data, len(data));
+    let count = loaded.hf_DecodeLiteral(scratch, len(data));
+    if (count == len(data)) { return None; }
+    if (!(0 <= count <= len(data) - 2)) { Host._runtime_error("invalid HoldFast string length"); }
+    let result = Host.ctypes.string_at(scratch, count);
+    return if (strict) result else result.decode("utf-8", "surrogatepass").encode();
+}
+
+public Host.asm.Tokens Lex(Host.ctypes.CDLL loaded, Bytes table, Text text)
+{
+    let length = len(text);
+    let source = table + Host.asm._lex_codes(text);
+    let scratch = Host.ctypes.create_string_buffer(source, len(source));
+    let stop = loaded.hf_Tokenize(scratch, len(table), length);
+    if (stop < length) { Host._invalid("cannot read {!r}".format(text[Host._slice(stop, None)])); }
+    if (stop != length) { Host._runtime_error("invalid HoldFast lexing status"); }
+    let tags = scratch.raw[Host._slice(len(table), None)];
+    var List<Host.asm.Token> tokens = list();
+    var start = 0;
+    while (start < length)
+    {
+        let token = Host._marks.prefixmatch(tags, start);
+        if (token == None) { Host._runtime_error("invalid HoldFast token kind"); }
+        if (tags[start] != 7)
+        {
+            tokens.append((Host.asm._TOKEN_NAMES[tags[start]], text[Host._slice(start, token.end())]));
+        }
+        start = token.end();
+    }
+    return tuple(tokens);
 }
 
 public Bytes Geometry(Host.dialect.Slot slot)

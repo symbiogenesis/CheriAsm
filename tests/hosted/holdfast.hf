@@ -53,6 +53,28 @@ public Unit TestNativeArgumentConversionRejectsWrapping(Host.Case t)
     t.raises(Host.ValueError, "Boolean", hf._check_abi, Host.single((0, 32, 1, 1, false, 0)));
 }
 
+public Unit TestNativeAdapterRejectsInvalidSpansAndStatuses(Host.Case t)
+{
+    let native = Host.Mock();
+    let adapter = hf._comparison;
+    let data = "ab,c".encode();
+    native.hf_Scan.return_value = 2;
+    t.equal(adapter.ScanGroup(native, data, 0, false), ("ab", 3));
+    t.equal(adapter.ScanGroup(native, data, 0, true), ("ab", None));
+    let scan = (native, data, 3, false);
+    t.raises(Host.RuntimeError, "scanner boundary", adapter.ScanGroup, scan);
+    native.hf_Scan.return_value = len(data) + 1;
+    t.raises(Host.ValueError, "unbalanced parenthesis", adapter.ScanGroup, scan);
+    native.hf_DecodeLiteral.return_value = 3;
+    t.raises(Host.RuntimeError, "string length", adapter.Literal, (native, "\"ab\""));
+    native.hf_Tokenize.return_value = 2;
+    t.raises(Host.RuntimeError, "lexing status", adapter.Lex, (native, bytes(), "a"));
+    native.hf_Pack.return_value = true;
+    let args = (0, 32, 1, false, false, 1);
+    t.raises(Host.ValueError, "u64 from Pack", adapter.Pack, (native, bytes(), args));
+    t.raises(Host.ValueError, "immutable vector", adapter.Pack, (native, bytearray(), args));
+}
+
 public Unit TestNativeOperandIsOneVectorAndOneCall(Host.Case t)
 {
     let (_, slot) = t.isa.table["cjal"].slots;
