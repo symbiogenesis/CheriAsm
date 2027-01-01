@@ -6,6 +6,7 @@ import dialect;
 import image;
 import assemble_holdfast;
 import support;
+import sys;
 
 public Unit TestExplicitCheckoutRequired(Host.Case t)
 {
@@ -164,4 +165,26 @@ public Unit TestInvalidRequestsPreserveInputsAndOutput(Host.Case t)
                  (list(), "missing HoldFast toolchain"));
     support.CheckInvalidRequests(t, assemble_holdfast.main,
                                  list(("--holdfast-root", str(t.root))), extra);
+}
+
+public Unit TestComparisonRequiresFixedInputsForQualification(Host.Case t)
+{
+    let command = ("check_holdfast.py", "--holdfast-root", str(t.root));
+    let consumer = ("--freehold-root", str(t.root));
+    let qualify = Host.single("--qualify");
+    let invalid = (
+        (qualify, "requires --freehold-root"),
+        (consumer, "requires --qualify"),
+        (qualify + consumer + ("--source", "other.s"), "fixed assembly sources")
+    );
+    foreach (let pair in invalid)
+    {
+        let (args, reason) = pair;
+        let mocks = t.enter(Host.ExitStack());
+        mocks.enter_context(Host.patch.object(sys, "argv", list(command + args)));
+        let output = mocks.enter_context(Host.redirect_stderr(Host.StringIO()));
+        t.raises(Host.SystemExit, "2", hf.main);
+        t.check(Host.contains(output.getvalue(), reason), output.getvalue());
+        mocks.close();
+    }
 }

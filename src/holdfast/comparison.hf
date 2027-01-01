@@ -491,3 +491,62 @@ public Int Check(Host._Encoders encoders, Text source)
     }
     return count;
 }
+
+// The assembly command selects a single encoder. Comparisons can request both
+// the native encoder and proof replay in one run.
+public Unit AddModes(Host.argparse.ArgumentParser parser)
+{
+    let modes = parser.add_mutually_exclusive_group();
+    modes.add_argument("--native", action: "store_true", help: "use the compiled u64 encoder");
+    modes.add_argument("--prove", action: "store_true", help: "check the pure encoder with Rocq first");
+}
+
+public Unit CheckProofSupport(Host.argparse.ArgumentParser parser, bool prove)
+{
+    if (prove && Host.sys.platform == "win32")
+    {
+        parser.error("run --prove in WSL with HoldFast's Linux toolchain");
+    }
+}
+
+public Host.argparse.Namespace Arguments(Host.argparse.ArgumentParser parser)
+{
+    Host.generate.add_holdfast_root(parser);
+    Host._path_option(parser, "--source", "comparison assembly input (default copy.s)");
+    Host._path_option(parser, "--freehold-root", "FreeHold checkout for qualification");
+    parser.add_argument("--qualify", action: "store_true",
+                        help: "require proofs, native packing, consumer tables and negative controls");
+    parser.add_argument("--prove", action: "store_true",
+                        help: "replay the Rocq proofs on Linux or in WSL");
+    parser.add_argument("--native", action: "store_true",
+                        help: "also compile and compare the u64 version on Linux or in WSL");
+    let args = parser.parse_args();
+    if (args.qualify)
+    {
+        if (args.freehold_root == None || args.source != None)
+        {
+            parser.error("--qualify requires --freehold-root and uses fixed assembly sources");
+        }
+        if (Host.sys.platform != "linux") { parser.error("run --qualify on Linux or in WSL"); }
+    }
+    else if (args.freehold_root != None) { parser.error("--freehold-root requires --qualify"); }
+    CheckProofSupport(parser, args.prove);
+    if (args.native && Host.sys.platform != "linux") { parser.error("run --native on Linux or in WSL"); }
+    return args;
+}
+
+public Text Run(Host.argparse.Namespace args)
+{
+    if (args.qualify)
+    {
+        return Host._report(args.holdfast_root, args.freehold_root) + "\n";
+    }
+    let source = if (args.source != None) args.source else Host.EXAMPLES.joinpath("copy.s");
+    let isa = Host.dialect.load(Host.EXAMPLES.joinpath("dialect-table.json"));
+    let candidate = Host.with_holdfast(isa, args.holdfast_root, prove: args.prove);
+    let native = if (args.native) Host.with_native(isa, args.holdfast_root) else None;
+    let count = Host.check(isa, candidate, source.read_text(encoding: "utf-8"), native: native);
+    let message = if (args.prove) "Rocq checked the pure HoldFast translation with no assumptions.\n" else "";
+    let modes = if (args.native) "Evaluated and native HoldFast" else "Evaluated HoldFast";
+    return message + "{} matched {} cases and {} ELF bytes.\n".format(modes, count, source);
+}

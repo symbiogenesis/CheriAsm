@@ -243,55 +243,24 @@ def check(
 
 
 def check_proof_support(parser: argparse.ArgumentParser, *, prove: bool) -> None:
-    if prove and sys.platform == "win32":
-        parser.error("run --prove in WSL with HoldFast's Linux toolchain")
+    _comparison.CheckProofSupport(parser, prove)
+
+
+def _path_option(parser: argparse.ArgumentParser, option: str, description: str) -> None:
+    parser.add_argument(option, type=Path, help=description)
+
+
+def _report(root: Path, freehold: Path) -> str:
+    return json.dumps(qualify_holdfast.qualify(root, freehold), sort_keys=True, indent=2)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    generate.add_holdfast_root(parser)
-    parser.add_argument("--source", type=Path, help="comparison assembly input (default copy.s)")
-    parser.add_argument("--freehold-root", type=Path, help="FreeHold checkout for qualification")
-    parser.add_argument(
-        "--qualify",
-        action="store_true",
-        help="require proofs, native packing, consumer tables and negative controls",
-    )
-    parser.add_argument(
-        "--prove", action="store_true", help="replay the Rocq proofs on Linux or in WSL"
-    )
-    parser.add_argument(
-        "--native",
-        action="store_true",
-        help="also compile and compare the u64 version on Linux or in WSL",
-    )
-    args = parser.parse_args()
-    if args.qualify:
-        if args.freehold_root is None or args.source is not None:
-            parser.error("--qualify requires --freehold-root and uses fixed assembly sources")
-        if sys.platform != "linux":
-            parser.error("run --qualify on Linux or in WSL")
-    elif args.freehold_root is not None:
-        parser.error("--freehold-root requires --qualify")
-    check_proof_support(parser, prove=args.prove)
-    if args.native and sys.platform != "linux":
-        parser.error("run --native on Linux or in WSL")
+    args = _comparison.Arguments(parser)
     try:
-        if args.qualify:
-            report = qualify_holdfast.qualify(args.holdfast_root, args.freehold_root)
-            sys.stdout.write(json.dumps(report, sort_keys=True, indent=2) + "\n")
-            return
-        source = args.source if args.source is not None else EXAMPLES / "copy.s"
-        isa = dialect.load(EXAMPLES / "dialect-table.json")
-        candidate = with_holdfast(isa, args.holdfast_root, prove=args.prove)
-        native = with_native(isa, args.holdfast_root) if args.native else None
-        count = check(isa, candidate, source.read_text(encoding="utf-8"), native=native)
+        sys.stdout.write(_comparison.Run(args))
     except COMMAND_ERRORS as error:
         parser.error(str(error))
-    if args.prove:
-        sys.stdout.write("Rocq checked the pure HoldFast translation with no assumptions.\n")
-    modes = "Evaluated and native HoldFast" if args.native else "Evaluated HoldFast"
-    sys.stdout.write(f"{modes} matched {count} cases and {source} ELF bytes.\n")
 
 
 if __name__ == "__main__":
