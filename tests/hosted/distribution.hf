@@ -60,6 +60,9 @@ public Unit TestDialectsAreIndependent(Host.Case t)
 public Unit TestBadTables(Host.Case t)
 {
     let path = t.root.joinpath("bad.json");
+    // A duplicate must be reported before the nested value can be validated or replaced.
+    path.write_text("{\"rows\":{\"add\":{\"mask\":null,\"mask\":0}}}", encoding: "utf-8");
+    t.raises(Host.ValueError, "^duplicate key 'mask'$", dialect.load, Host.single(path));
     let row = json.loads(Host.TABLE.read_bytes())["rows"]["add"];
     let slots = list(row["slots"]);
     slots[0] = dict(slots[0], align: 3);
@@ -140,7 +143,7 @@ public Unit TestOfflinePinRequiresCompleteUnambiguousInventory(Host.Case t)
         let label = "\"" + key + "\":";
         let duplicate = text.replace(label, label + " \"other\", " + label);
         manifest.write_text(duplicate, encoding: "utf-8");
-        t.raises(Host.ValueError, "duplicate key", pin.verify, Host.single(t.root));
+        t.raises(Host.ValueError, "^duplicate key in CheriAsm pin$", pin.verify, Host.single(t.root));
     }
 
     package.joinpath("asm.py").unlink();

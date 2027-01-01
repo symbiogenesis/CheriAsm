@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+module Objects;
+import Host;
+
+// The JSON decoder calls this for each object, including nested rows and file inventories.
+public Map<Text, Host.Value> Unique(Maybe<Text> duplicateError, List<Host.Pair> pairs)
+{
+    var Map<Text, Host.Value> result = dict();
+    foreach (let pair in pairs)
+    {
+        let (key, value) = pair;
+        if (Host._contains(result, key))
+        {
+            Host._invalid(duplicateError || "duplicate key {!r}".format(key));
+        }
+        result[key] = value;
+    }
+    return result;
+}
