@@ -36,6 +36,11 @@ public Nat Fit(Nat span, Nat alignment, bool isSigned, bool negative, Nat magnit
     }
 }
 
+// A recorded instruction and a section base are unsigned fields. Reject
+// negative inputs even when their magnitude would fit the field.
+public bool FitsUnsigned(Nat span, bool negative, Nat magnitude) =>
+    Fit(span, 1, false, negative, magnitude) < span;
+
 // Place one field of a fitted value. The units are 2^sourceLow and
 // 2^wordLow, and radix is 2^fieldWidth. A nonempty destination fails.
 public Nat Insert(Nat word, Nat value, Nat sourceUnit, Nat radix, Nat wordUnit)

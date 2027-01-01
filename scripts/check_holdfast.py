@@ -4,6 +4,7 @@
 import argparse
 import ctypes
 import json
+import operator
 import re
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from importlib import import_module
 from pathlib import Path
 from shutil import which
 from tempfile import TemporaryDirectory
-from typing import override
+from typing import Never, override
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[1]
@@ -22,13 +23,25 @@ if __name__ == "__main__":
 
 from cheriasm import asm, dialect, image
 from cheriasm.__main__ import DEFAULT_SECTION_LIMIT
+from scripts import _comparison
 from scripts.generate_holdfast import HOLDFAST, SCRIPTS, add_holdfast_root, digest
 from scripts.generate_holdfast import toolchain as _toolchain
 lazy from scripts import qualify_holdfast
 
+type _Encoders = tuple[dialect.Dialect, ...]
+type _Arguments = tuple[int | bool, ...]
+type _Outcome = int | str
+_shl = operator.lshift
+_shr = operator.rshift
+
+
+def _invalid(message: str) -> Never:
+    raise ValueError(message)
+
+
 PROOFS = SCRIPTS.parent / "tests/proofs"
 EXAMPLES = SCRIPTS.parent / "examples"
-THEOREMS = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
+THEOREMS = ("fit_spec", "unsigned_width", "insert_spec", "insert_fields", "insert_bound")
 PC = 0x8000_18E0
 COMMAND_ERRORS = (OSError, RuntimeError, ValueError, dialect.AsmError, subprocess.SubprocessError)
 
@@ -39,21 +52,7 @@ class _HoldFastDialect(dialect.Dialect):
 
     @override
     def _insert_operand(self, word: int, slot: dialect.Slot, operand: int) -> int:
-        span = 1 << slot.width
-        # A slot admits at most 32 bits. Preserve detailed diagnostics even for
-        # inputs beyond the native ABI or the evaluator's static limit.
-        if operand.bit_length() > 64:
-            raise dialect._refusal(slot, operand)
-        value = self.call("Fit", span, slot.align, slot.signed, operand < 0, abs(operand))
-        if value == span:
-            raise dialect._refusal(slot, operand)
-        if not 0 <= value < span:
-            raise ValueError("invalid HoldFast bit pattern")
-        for source, radix, destination in slot._fields:
-            word = self.call("Insert", word, value, source, radix, destination)
-            if not 0 <= word < 1 << 32:
-                raise ValueError("HoldFast rejected a bit slice")
-        return word
+        return _comparison.InsertEvaluated(self, word, slot, operand)
 
 
 @dataclass(frozen=True)
@@ -143,24 +142,8 @@ def _prove(
     return {name: digest(text.encode()) for name, text in units}
 
 
-def _check_abi(values: tuple[int | bool, ...]) -> None:
-    """Reject narrowing before ctypes can wrap a magnitude into a legal operand."""
-    if len(values) != 6:
-        raise ValueError("unknown native encoder signature")
-    for index, value in enumerate(values):
-        if index in (3, 4):
-            if type(value) is not bool:
-                raise ValueError("expected a Boolean flag")
-        elif type(value) is not int or not 0 <= value < 1 << 64:
-            raise dialect.AsmError(f"Pack argument {index} is outside u64")
-
-
-@lru_cache(maxsize=512)
-def _geometry(slot: dialect.Slot) -> bytes:
-    """Reuse immutable field coordinates across instructions with the same layout."""
-    return bytes(
-        index for _, low, top, bottom in slot.pieces for index in (low, bottom, top - bottom + 1)
-    )
+_check_abi = _comparison.CheckAbi
+_geometry = lru_cache(maxsize=512)(_comparison.Geometry)
 
 
 @dataclass(frozen=True)
@@ -169,16 +152,7 @@ class _NativeDialect(dialect.Dialect):
 
     @override
     def _insert_operand(self, word: int, slot: dialect.Slot, operand: int) -> int:
-        if operand.bit_length() > 64:
-            raise dialect._refusal(slot, operand)
-        fields = _geometry(slot)
-        args = (word, 1 << slot.width, slot.align, slot.signed, operand < 0, abs(operand))
-        result = self.pack(fields, *args)
-        if result == 1 << 32:
-            raise dialect._refusal(slot, operand)
-        if not 0 <= result < 1 << 32:
-            raise ValueError("HoldFast rejected a bit slice")
-        return result
+        return _comparison.InsertNative(self, word, slot, operand)
 
 
 def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
@@ -403,59 +377,18 @@ def assemble(isa: dialect.Dialect, source: str) -> bytes:
     return image.elf_bytes(*unit.assemble(record_sites=False))
 
 
-def _matching_elf(encoders: tuple[dialect.Dialect, ...], source: str) -> bytes | None:
-    """Return the complete reference image only when all encoders agree."""
-    expected = assemble(encoders[0], source)
-    for encoder in encoders[1:]:
-        if assemble(encoder, source) != expected:
-            return None
-    return expected
+def _outcome(isa: dialect.Dialect, name: str, operands: list[int]) -> _Outcome:
+    """Keep assembly refusals distinct from errors in an encoder or its adapter."""
+    try:
+        return isa.encode(name, operands, PC)
+    except dialect.AsmError as error:
+        return error.detail
 
 
-def _sample_operands(row: dialect.Row, *, upper: bool) -> list[int]:
-    """Use the high end for row checks and small nonzero values for slot sweeps."""
-    operands = []
-    for slot in row.slots:
-        value = (1 << (slot.width - int(slot.signed))) - slot.align if upper else slot.align
-        for guard in row.requires:
-            if guard.operand == slot.name and guard.kind == "in":
-                value = guard.values[-1] if upper else guard.values[0]
-        operands.append(value + PC if slot.kind == "sym" else value)
-    return operands
-
-
-def _read_back(row: dialect.Row, word: int, operands: list[int]) -> None:
-    """Recover every resolved bit independently of the encoder's packing loop."""
-    if not dialect.matches_encoding(row, word):
-        raise ValueError("word violates the row mask or guard")
-    for slot, given in zip(row.slots, operands, strict=True):
-        actual = 0
-        for high, low, _, bottom in slot.pieces:
-            for offset in range(high - low + 1):
-                actual |= ((word >> (low + offset)) & 1) << (bottom + offset)
-        if slot.signed and actual >= 1 << (slot.width - 1):
-            actual -= 1 << slot.width
-        expected = given - PC if slot.kind == "sym" else given
-        if actual != expected:
-            raise ValueError(f"{slot.name} read back as {actual}, expected {expected}")
-
-
-def _encoding_mismatch(
-    encoders: tuple[dialect.Dialect, ...], name: str, operands: list[int], *, permitted: bool
-) -> list[int | str] | None:
-    """Return disagreeing results and independently check the bits of accepted words."""
-    words: list[int | str] = []
-    for isa in encoders:
-        try:
-            words.append(isa.encode(name, operands, PC))
-        except dialect.AsmError as error:
-            words.append(error.detail)
-    word = words[0]
-    if len(set(words)) != 1 or isinstance(word, int) != permitted:
-        return words
-    if isinstance(word, int):
-        _read_back(encoders[0].table[name], word, operands)
-    return None
+_matching_elf = _comparison.MatchingElf
+_sample_operands = _comparison.SampleOperands
+_read_back = _comparison.ReadBack
+_encoding_mismatch = _comparison.Mismatch
 
 
 def check(
@@ -467,38 +400,7 @@ def check(
 ) -> int:
     """Compare each bundled row, refusal boundaries and a complete executable."""
     encoders = (reference, candidate) if native is None else (reference, candidate, native)
-    count = 0
-
-    def compare(name: str, operands: list[int], *, refuse: bool = False) -> None:
-        nonlocal count
-        words = _encoding_mismatch(encoders, name, operands, permitted=not refuse)
-        if words is not None:
-            raise ValueError(f"{name} {operands}: expected refusal={refuse}, got {words}")
-        count += 1
-
-    for name, row in reference.table.items():
-        compare(name, _sample_operands(row, upper=True))
-
-    for immediate in (-2049, -2048, -1, 0, 8, 2047, 2048):
-        compare("addi", [14, 0, immediate], refuse=not -2048 <= immediate <= 2047)
-    for huge in (2**64 - 1, 2**64, 2**64 + 8, -(2**64 + 1), 2**128):
-        compare("addi", [14, 0, huge], refuse=True)
-    for register in (-1, 0, 1, 31, 32):
-        compare("cincoffset", [11, 11, register], refuse=not 0 <= register < 32)
-    for delta in (-4098, -4096, -2048, -2, -1, 0, 2, 31, 32, 2048, 4094, 4096):
-        compare("beq", [5, 7, PC + delta], refuse=delta % 2 != 0 or not -4096 <= delta <= 4094)
-
-    # Set each encoded displacement bit in isolation, including the sign bit.
-    for name, registers, sign_bit in (("beq", [5, 7], 12), ("cjal", [1], 20)):
-        for bit in range(1, sign_bit + 1):
-            delta = -(1 << bit) if bit == sign_bit else 1 << bit
-            compare(name, [*registers, PC + delta])
-    for delta in (-1_048_578, -1, 1_048_574, 1_048_576):
-        compare("cjal", [1, PC + delta], refuse=delta != 1_048_574)
-
-    if _matching_elf(encoders, source) is None:
-        raise ValueError("HoldFast ELF bytes differ from the generated bindings")
-    return count
+    return _comparison.Check(encoders, source)
 
 
 def check_proof_support(parser: argparse.ArgumentParser, *, prove: bool) -> None:

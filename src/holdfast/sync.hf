@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: Apache-2.0
+module Snapshot;
+import Host;
+
+// Resolve only regular package blobs. Older revisions kept the package at the root.
+private Map<Text, Bytes> Blobs(Text revision)
+{
+    var source = "src/cheriasm";
+    if (!Host.git("ls-tree", "--name-only", revision, "--", source)) { source = "cheriasm"; }
+    let tree = revision + ":" + source;
+    let entries = Host.git("ls-tree", "-z", tree).decode().split("\0");
+    var Map<Text, Bytes> blobs = dict();
+    foreach (let index in 0..(len(entries) - 1))
+    {
+        let (info, name) = entries[index].split("\t", 1);
+        if (!info.startswith("100644 blob ") || !Host.pin.PACKAGE_FILE.fullmatch(name))
+        {
+            Host._invalid("unexpected package entry: " + name);
+        }
+        blobs[name] = Host.git("cat-file", "blob", tree + "/" + name);
+    }
+    if (!Host.pin.REQUIRED_MODULES.issubset(blobs)) { Host._invalid("incomplete package"); }
+    return blobs;
+}
+
+private Unit CheckPin(Host.Path manifest, Bytes encoded)
+{
+    if (manifest.read_bytes() != encoded)
+    {
+        Host._invalid("pin does not match the selected Git blobs");
+    }
+}
+
+public Unit Sync(Host.Path tools, Text revision, bool check, bool pinOnly)
+{
+    if (!Host.pin.REVISION.fullmatch(revision) ||
+        Host.git("cat-file", "-t", revision).strip() != "commit".encode())
+    {
+        Host._invalid("supply a full Git commit ID");
+    }
+    let message = "expected a tools directory and plain package and pin paths";
+    if (!tools.is_dir()) { Host._invalid(message); }
+    let (package, manifest) = Host.pin._snapshot_paths(tools, redirect_error: message);
+    let blobs = Blobs(revision);
+    var Map<Text, Text> hashes = dict();
+    foreach (let name in blobs) { hashes[name] = Host._sha256(blobs[name]).hexdigest(); }
+    let Host.Snapshot snapshot = dict(repository: Host.pin.REPOSITORY,
+                                      revision: revision, files: hashes);
+    let encoded = (Host._dumps(snapshot, indent: 2) + "\n").encode();
+    if (pinOnly)
+    {
+        if (check) { CheckPin(manifest, encoded); }
+        else { Host._replace(manifest, encoded); }
+        return;
+    }
+    if (check)
+    {
+        Host.pin.verify(tools, expected: snapshot);
+        return;
+    }
+
+    // Refuse a dirty or unmanaged directory before replacing any files.
+    if (Host._exists(manifest))
+    {
+        if (Host._exists(package)) { Host.pin.verify(tools); }
+        else { CheckPin(manifest, encoded); }
+    }
+    else if (Host._exists(package) && any(package.iterdir()))
+    {
+        Host._invalid("refusing to overwrite an unmanaged package");
+    }
+    package.mkdir(exist_ok: true);
+    foreach (let path in package.iterdir())
+    {
+        if (path.name != "__pycache__" && !Host._contains(blobs, path.name))
+        {
+            Host._invalid("review obsolete module before updating: {}".format(path));
+        }
+    }
+    foreach (let name in blobs) { Host._replace(package.joinpath(name), blobs[name]); }
+    Host._replace(manifest, encoded);
+    Host.pin.verify(tools, expected: snapshot);
+}

@@ -25,9 +25,11 @@ type LexRows = tuple[bytes, ...]
 type Tokens = tuple[Token, ...]
 type Template = tuple[str, int, tuple[tuple[int, int], ...]]
 type AssemblyResult = tuple[list[image.Section], dict[str, tuple[str, int]], int]
+type _Select = Callable[[dialect.Dialect], dialect.Dialect]
 
 
 _slice = slice
+_exists = Path.exists
 _next = next
 _MAX_SIZE = sys.maxsize
 
@@ -61,14 +63,8 @@ MASK64 = _U64 - 1
 _LEX_ROWS: Final = _asm.LexerTable()
 
 
-def _name_class(state: int) -> str:
-    """Compile the lexer transitions into the same ASCII class for labels and operands."""
-    codes = bytes(c for c, step in enumerate(_LEX_ROWS[state][1:]) if step == 5)
-    return "[" + re.escape(codes.decode("ascii")) + "]"
-
-
-_NAME_TAIL: Final = _name_class(5)
-_NAME: Final = _name_class(0) + _NAME_TAIL + "*"
+_NAME_TAIL: Final = _asm.NameClass(5)
+_NAME: Final = _asm.NameClass(0) + _NAME_TAIL + "*"
 _SYMBOL: Final = re.compile(_NAME)
 LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
 _INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(.+?)\s*)?\]")
@@ -96,8 +92,7 @@ class Site:
     section: str
 
     def __post_init__(self) -> None:
-        if type(self.word) is not int or not 0 <= self.word < 1 << CANONICAL_BITS:
-            raise ValueError("instruction site word must be an unsigned 32-bit integer")
+        _asm.CheckWord(self.word)
 
 
 @dataclass(slots=True)
@@ -129,11 +124,7 @@ class Assembler:
         section_limit: int | None = None,
     ) -> None:
         """Parse `source` for unit `name` with the given section bases and imported `externals`."""
-        if section_limit is not None and (type(section_limit) is not int or section_limit <= 0):
-            raise ValueError("section limit must be a positive integer")
-        for base in (text_base, data_base):
-            if type(base) is not int or not 0 <= base <= MASK64:
-                raise ValueError("section bases must be unsigned 64-bit integers")
+        _asm.CheckLayout(text_base, data_base, section_limit)
         self.isa = isa
         self.global_symbols: set[str] = set()
         self.sites: list[Site] = []
@@ -277,6 +268,7 @@ _IMMEDIATE_FORMS: Final = tuple(divmod(_encoding.ImmediateForm(tag), 4) for tag 
 
 
 _instructions = _asm.Instructions
+_command = _asm.Command
 
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
@@ -308,6 +300,4 @@ def assemble_file(
     section_limit: int | None = None,
 ) -> int:
     """Write `elf`, append any requested sites and return the section byte count."""
-    if elf.exists() and elf.samefile(source):
-        raise ValueError("output must differ from the source")
     return _asm.WriteFile(source, elf, sites, isa, section_limit)

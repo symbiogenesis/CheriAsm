@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 module Encoding;
 
+// Site words and base addresses instantiate this with spans 2^32 and 2^64.
+public bool unsigned_width(Nat span, bool negative, Nat magnitude)
+{
+    return FitsUnsigned(span, negative, magnitude) == (!negative && magnitude + 1 <= span);
+}
+
 // An accepted bit pattern is strictly below the refusal sentinel.
 // Zero has only the nonnegative spelling, even for a signed field.
 public bool fit_spec(Nat span, Nat alignment, bool isSigned, bool negative, Nat magnitude)

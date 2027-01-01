@@ -26,7 +26,7 @@ caches are allowed. The report records the commit and pin digest.
 
 Capture standard output and require exit status zero. A successful run
 writes a `cheriasm-packing/11` JSON report. The input digests include
-the pure, hosted and bounded sources, both Python emitters and all four
+the pure, hosted and bounded sources, both Python emitters and all eight
 generated modules. The report also records translation, proof, native
 artifact and ELF digests, proof names, coverage and control results.
 
@@ -48,7 +48,9 @@ the corresponding `TABLES` entry.
 
 ## Checks and limits
 
-Qualification regenerates the [four Python modules](holdfast.md#which-source-to-edit)
+The [HoldFast qualification cases](../src/holdfast/qualification.hf) drive
+the corpora and comparisons through the Python adapters. Qualification
+regenerates the [eight Python modules](holdfast.md#which-source-to-edit)
 and checks them byte for byte. All three encoding paths share the hosted
 assembler, dialect loader and ELF writer. Frozen result digests check
 their behavior. Direct evaluator comparisons cover calls to pure rules.

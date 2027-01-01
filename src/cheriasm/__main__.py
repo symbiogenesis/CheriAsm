@@ -5,8 +5,8 @@ import argparse
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-lazy from .asm import assemble_file
-lazy from .dialect import AsmError, Dialect, load
+lazy from .asm import _command
+lazy from .dialect import AsmError, Dialect
 
 DEFAULT_SECTION_LIMIT = 16 * 1024 * 1024
 
@@ -37,14 +37,7 @@ def assembly_parser(description: str | None) -> argparse.ArgumentParser:
 
 def assemble(args: AssemblyArgs, *, select: Callable[[Dialect], Dialect] | None = None) -> None:
     """Check the request before choosing an encoder for its validated dialect table."""
-    if args.section_limit <= 0:
-        raise ValueError("section limit must be positive")
-    if args.output.exists() and any(args.output.samefile(p) for p in (args.source, args.table)):
-        raise ValueError("output must differ from the source and table")
-    isa = load(args.table)
-    if select is not None:
-        isa = select(isa)
-    assemble_file(args.source, args.output, isa=isa, section_limit=args.section_limit)
+    _command(args.source, args.table, args.output, args.section_limit, select)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

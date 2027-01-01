@@ -3,6 +3,42 @@
 module Assembler;
 import Host;
 
+public Unit CheckWord(Int word)
+{
+    if (!Host.dialect._integer(word) ||
+        !Host._encoding.FitsUnsigned(4_294_967_296, word < 0, abs(word)))
+    {
+        Host._invalid("instruction site word must be an unsigned 32-bit integer");
+    }
+}
+
+public Unit CheckLayout(Int textBase, Int dataBase, Maybe<Int> limit)
+{
+    if (limit != None && (!Host.dialect._integer(limit) || limit <= 0))
+    {
+        Host._invalid("section limit must be a positive integer");
+    }
+    foreach (let address in (textBase, dataBase))
+    {
+        if (!Host.dialect._integer(address) ||
+            !Host._encoding.FitsUnsigned(Host._U64, address < 0, abs(address)))
+        {
+            Host._invalid("section bases must be unsigned 64-bit integers");
+        }
+    }
+}
+
+public Text NameClass(Int initial)
+{
+    var codes = bytearray();
+    let row = Host._LEX_ROWS[initial];
+    foreach (let index in 1..len(row))
+    {
+        if (row[index] == 5) { codes.append(index - 1); }
+    }
+    return "[" + Host.re.escape(codes.decode("ascii")) + "]";
+}
+
 // A line can define several labels before its instruction or directive.
 public Unit ParseLine(Host.Assembler unit, Text raw, Int line)
 {
@@ -869,10 +905,25 @@ public List<Host.Instr> Materialize(Int rd, Int value)
     return Instructions(rd, Host.dialect._load_plan(bits));
 }
 
+// Check both inputs before loading a table or selecting a development encoder.
+public Unit Command(Host.Path source, Host.Path table, Host.Path output, Int limit,
+                    Maybe<Host._Select> select)
+{
+    if (limit <= 0) { Host._invalid("section limit must be positive"); }
+    if (Host._exists(output) && (output.samefile(source) || output.samefile(table)))
+    {
+        Host._invalid("output must differ from the source and table");
+    }
+    let isa = Host.dialect.load(table);
+    let chosen = if (select == None) isa else select(isa);
+    WriteFile(source, output, None, chosen, limit);
+}
+
 // Do not publish sites until the output write has succeeded.
 public Int WriteFile(Host.Path source, Host.Path elf, Maybe<List<Host.Site>> sites,
                      Host.dialect.Dialect isa, Maybe<Int> limit)
 {
+    if (Host._exists(elf) && elf.samefile(source)) { Host._invalid("output must differ from the source"); }
     let unit = Host.Assembler(source.read_text(encoding: "utf-8"), source.name,
                               isa: isa, section_limit: limit);
     let (sections, symbols, entry) = unit.assemble(record_sites: sites != None);

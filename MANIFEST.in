@@ -3,7 +3,11 @@ include docs/*.md
 include examples/*.s examples/*.json
 include scripts/qualify_holdfast.py scripts/generate_holdfast.py
 include scripts/sync.py scripts/check_holdfast.py scripts/assemble_holdfast.py
+include scripts/_sync.py scripts/_comparison.py scripts/_qualification.py
+include scripts/test_hosted.py holdfast.tests.toml
 include scripts/holdfast-revision
 include src/holdfast/*.hf
 include tests/proofs/*.hf
+include tests/hosted/*.hf
+include tests/native/*.hf tests/native/*.c
 include uv.lock

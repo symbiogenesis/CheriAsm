@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+module Pin;
+import Host;
+
+private bool Redirected(Host.Path path) => path.is_symlink() || path.is_junction();
+
+public (Host.Path, Host.Path) SnapshotPaths(Host.Path tools, Text redirect_error)
+{
+    let package = tools.joinpath("cheriasm");
+    let manifest = tools.joinpath("cheriasm-pin.json");
+    if (Redirected(package) || Redirected(manifest)) { Host._invalid(redirect_error); }
+    return (package, manifest);
+}
+
+// Check identity and inventory before returning any paths to a consumer.
+// Older snapshots need not have a typing marker or generated modules.
+public (Text, Host._Paths) Verify(Host.Path tools, Maybe<Host._Expected> expected)
+{
+    let (package, manifest) = SnapshotPaths(tools, "CheriAsm source paths must not redirect");
+    if (!manifest.is_file() || !package.is_dir())
+    {
+        Host._invalid("expected a CheriAsm package directory and pin file");
+    }
+    let pin = Host._load(manifest, duplicate_error: "duplicate key in CheriAsm pin");
+    if (!isinstance(pin, dict) || pin.get("repository") != Host.REPOSITORY)
+    {
+        Host._invalid("invalid CheriAsm source identity");
+    }
+    let revision = pin.get("revision");
+    if (!isinstance(revision, str) || !Host.REVISION.fullmatch(revision))
+    {
+        Host._invalid("invalid CheriAsm revision");
+    }
+    if (expected != None && pin != expected)
+    {
+        Host._invalid("snapshot does not match the selected Git blobs");
+    }
+    var Map<Text, Text> found = dict();
+    foreach (let path in package.iterdir())
+    {
+        if (Redirected(path)) { Host._invalid("unexpected CheriAsm redirect: {}".format(path)); }
+        if (path.name == "__pycache__" && path.is_dir()) { continue; }
+        if (!Host.PACKAGE_FILE.fullmatch(path.name) || !path.is_file())
+        {
+            Host._invalid("unexpected CheriAsm entry: {}".format(path));
+        }
+        found[path.name] = Host._digest(path);
+    }
+    if (!Host.REQUIRED_MODULES.issubset(found) || found != pin.get("files"))
+    {
+        Host._invalid("CheriAsm package differs from " + revision);
+    }
+    var List<Host.Path> paths = list();
+    paths.append(manifest);
+    foreach (let name in sorted(found)) { paths.append(package.joinpath(name)); }
+    return (revision, tuple(paths));
+}
