@@ -61,7 +61,7 @@ public Host.FixedElfLoads ReadFixedLoads(Bytes raw, bool allowEmpty)
     var List<Host.LoadSegment> segments = list();
     foreach (let load in loads)
     {
-        let data = Host._slice(raw, load.offset, load.offset + load.file_size);
+        let data = raw[Host._slice(load.offset, load.offset + load.file_size)];
         segments.append(Host.LoadSegment(load.physical, load.flags, data));
     }
     return Host.FixedElfLoads(header.entry, tuple(segments));
@@ -82,13 +82,14 @@ public Host.ExecutableImage Executable(Host.FixedElfLoads loads)
 }
 
 // The index is the insertion point after all regions starting at or below pc.
-public Maybe<Int> Instruction(Host.ExecutableImage image, Int pc, Int index)
+public Maybe<Int> Instruction(Host.ExecutableImage image, Int pc)
 {
+    let index = Host._bisect_right(image.regions, pc, key: Host._REGION_ADDRESS);
     if (index == 0) { return None; }
     let (address, data) = image.regions[index - 1];
     let end = Host._encoding.InstructionEnd(pc, address, len(data));
     if (end == 0) { return None; }
-    return int.from_bytes(Host._slice(data, end - 4, end), "little");
+    return int.from_bytes(data[Host._slice(end - 4, end)], "little");
 }
 
 private Host._SectionHeader SectionAt(Bytes raw, Int shoff, Int index)
@@ -153,7 +154,7 @@ public Host.Section ReadOnlySection(Bytes raw, Text name)
     // A second load can overwrite a validated section. Inspect all headers,
     // including loads whose zero-filled tail overlaps the section.
     let window = memoryview(raw);
-    let data = Host._slice(window, section.offset, section.offset + size);
+    let data = window[Host._slice(section.offset, section.offset + size)];
     var bool loaded = false;
     foreach (let offset in header.programs)
     {
@@ -168,7 +169,7 @@ public Host.Section ReadOnlySection(Bytes raw, Text name)
             Host._fail("ELF " + name + " needs a complete read-only, non-executable load segment");
         }
         let start = carrier - 3;
-        if (start != section.offset && Host._slice(window, start, start + size) != data)
+        if (start != section.offset && window[Host._slice(start, start + size)] != data)
         {
             Host._fail("ELF load segment substitutes " + name + " bytes");
         }
@@ -187,11 +188,21 @@ private Unit CheckAddress(Int address, Text label)
     }
 }
 
+// Retain the packing error raised by the original 32-bit struct writer.
+public Int Index32(Int index)
+{
+    if (index < 0 || !Host._encoding.TableIndex(index))
+    {
+        Host._packing_error("'I' format requires 0 <= number <= 4294967295");
+    }
+    return index;
+}
+
 private Int AddName(Buffer strings, Text name)
 {
     if (Host._contains(name, chr(0))) { Host._fail("ELF name contains NUL: " + Host._repr(name)); }
     if (len(name) == 0) { return 0; }
-    let offset = Host._index32(len(strings));
+    let offset = Index32(len(strings));
     strings.extend(name.encode());
     strings.append(0);
     return offset;
@@ -205,7 +216,7 @@ private (Buffer, Buffer, Int) SymbolTables(Host._Symbols symbols, Maybe<Host._Ex
 {
     var Set<Text> localNames = set();
     if (exports != None) { localNames = symbols.keys() - exports; }
-    let firstGlobal = Host._index32(1 + len(localNames));
+    let firstGlobal = Index32(1 + len(localNames));
     let ordered = sorted(localNames) + sorted(symbols.keys() - localNames);
     let symtab = bytearray(Host.SYM_SIZE);
     let strtab = bytearray(1);
@@ -322,4 +333,10 @@ public Bytes ElfBytes(Host._Sections inputs, Host._Symbols symbols, Int entry,
     parts.append(bytes(shoff - end));
     foreach (let packed in headers) { parts.append(packed.to_bytes(Host.SHDR_SIZE, "little")); }
     return bytes().join(parts);
+}
+
+public Unit WriteElf(Host.Path path, Host._Sections sections, Host._Symbols symbols, Int entry,
+                     Maybe<Host._Exports> exports)
+{
+    path.write_bytes(ElfBytes(sections, symbols, entry, exports));
 }

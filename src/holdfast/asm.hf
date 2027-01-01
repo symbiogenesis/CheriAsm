@@ -28,7 +28,44 @@ public Unit CheckLayout(Int textBase, Int dataBase, Maybe<Int> limit)
     }
 }
 
-public Text NameClass(Int initial)
+public Unit Initialize(Host.Assembler unit, Text source, Text name, Host.dialect.Dialect isa,
+                       Int textBase, Int dataBase, Maybe<Host.Mapping<Text, Int>> externals,
+                       Maybe<Int> limit)
+{
+    CheckLayout(textBase, dataBase, limit);
+    unit.isa = isa;
+    unit.name = name;
+    unit._stem = Host.Path(name).stem;
+    unit.text_base = textBase;
+    unit.data_base = dataBase;
+    unit.section_limit = limit;
+    unit.externals = if (externals == None) dict() else dict(externals);
+    unit.items = list();
+    unit.section = ".text";
+    // Layout can use zero for unresolved forward references until final encoding.
+    unit.strict = false;
+    unit.symbols = dict();
+    unit.symbol_section = dict();
+    unit.global_symbols = set();
+    unit.constant_lines = dict();
+    unit.constant_values = dict();
+    unit.constants = dict();
+    unit.sites = list();
+    foreach (let numbered in enumerate(source.splitlines(), 1))
+    {
+        let (line, raw) = numbered;
+        unit._parse_line(raw, line);
+    }
+}
+
+public Bytes AsciiTable(Host.dialect._Entry entry)
+{
+    let codes = bytearray();
+    foreach (let code in 0..128) { codes.append(entry(code)); }
+    return bytes(codes);
+}
+
+private Text NameClass(Int initial)
 {
     var codes = bytearray();
     let row = Host._LEX_ROWS[initial];
@@ -37,6 +74,23 @@ public Text NameClass(Int initial)
         if (row[index] == 5) { codes.append(index - 1); }
     }
     return "[" + Host.re.escape(codes.decode("ascii")) + "]";
+}
+
+// Labels and register spellings use the same alphabet as expression names.
+public (Host._Pattern, Host._Pattern, Host._Pattern, Host._Pattern) NamePatterns()
+{
+    let tail = NameClass(5);
+    let name = NameClass(0) + tail + "*";
+    let label = "({})\\s*:".format(name);
+    let index = "({0}+)\\s*\\[\\s*({0}+)\\s*(?:<<\\s*(.+?)\\s*)?\\]".format(tail);
+    let memory = "(.*?)\\(\\s*({}+)\\s*\\)".format(tail);
+    return (Host.re.compile(name), Host.re.compile(label), Host.re.compile(index), Host.re.compile(memory));
+}
+
+public Map<Text, Map<Text, Int>> RegisterBanks()
+{
+    return dict(reg: Host.dialect.REGISTERS, vreg: Host.dialect.VREGISTERS,
+                csr: Host.dialect.CSRS, scr: Host.dialect.SCRS);
 }
 
 // A line can define several labels before its instruction or directive.
@@ -247,7 +301,7 @@ private List<Host.AssemblyItem> OrderedConstants(Host.Assembler unit, Map<Int, H
     {
         users.setdefault(item.line, list());
         pending[item.line] = 0;
-        foreach (let token in Host._tokenize(item.args[0], unit, item.line))
+        foreach (let token in Tokenize(item.args[0], unit, item.line))
         {
             let (kind, name) = token;
             if (kind == "name" && Host.operator.contains(unit.constant_lines, name))
@@ -559,6 +613,20 @@ public Int ValueOf(Host.Assembler unit, Text name, Host.AssemblyItem item, Int h
     return 0;
 }
 
+// Keep the scanner diagnostics and token names shared with the native adapter.
+public Map<Int, Text> ScanErrors()
+{
+    let Map<Int, Text> errors = dict();
+    errors[6] = "unbalanced parenthesis";
+    errors[7] = "unterminated quoted literal";
+    return errors;
+}
+
+public Host.dialect._Items<Text> TokenNames()
+{
+    return ("", "hex", "bin", "dec", "char", "name", "op", "space");
+}
+
 // Follow the checked lexer table until the first failed transition.
 // Save the last accepting prefix so 0x without hex digits starts with decimal 0.
 public Host.Tokens Lex(Text text)
@@ -585,6 +653,18 @@ public Host.Tokens Lex(Text text)
     return tuple(tokens);
 }
 
+// Only cache short expressions, independently for each available lexer.
+public Host.Tokens LexShort(Host.dialect.Lexer lex, Host.dialect.Lexer cached, Text text)
+{
+    return if (len(text) <= 256) cached(text) else lex(text);
+}
+
+private Host.Tokens Tokenize(Text text, Host.Assembler unit, Int line)
+{
+    let lex = unit.isa._lexer;
+    return Host._tokenize(if (lex == None) Host._default_lexer else lex, text, unit, line);
+}
+
 private Int Atom(Host.Token token, Host.Assembler unit, Host.AssemblyItem item, Int here)
 {
     let (kind, text) = token;
@@ -593,7 +673,9 @@ private Int Atom(Host.Token token, Host.Assembler unit, Host.AssemblyItem item, 
     {
         return if (len(text) == 4) Host._encoding.Unescape(ord(text[2])) else ord(text[1]);
     }
-    return Host._integer(text, if (kind == "dec") 10 else 0, unit, item.line);
+    let value = Host._integer(text, if (kind == "dec") 10 else 0);
+    if (value == None) { Fail(unit, item.line, "invalid integer literal {!r}".format(text)); }
+    return value;
 }
 
 private Int Binary(Int frame, Int left, Int right, Host.Assembler unit, Int line)
@@ -610,7 +692,10 @@ private Int Binary(Int frame, Int left, Int right, Host.Assembler unit, Int line
     {
         Fail(unit, line, errors[plan - len(Host._BIT_OPS)]);
     }
-    return Host._bits(plan, left, right, unit, line);
+    let result = Host._bits(plan, left, right);
+    if (isinstance(result, int)) { return result; }
+    if (unit.strict) { Fail(unit, line, "invalid constant expression: " + result); }
+    return 0;
 }
 
 // Use explicit stacks. Each step consumes a token, reduces a frame, or stops.
@@ -624,7 +709,7 @@ public Int Expression(Text text, Host.Assembler unit, Host.AssemblyItem item, In
         "expression nested too deeply",
         "constant exceeds the bounded expression width"
     );
-    let tokens = Host._tokenize(text, unit, item.line);
+    let tokens = Tokenize(text, unit, item.line);
     let bounded = unit.section_limit != None;
     let limit = Host.sys.getrecursionlimit();
     if (len(tokens) == 1 && tokens[0][0] != "op")
@@ -679,6 +764,18 @@ public Int Expression(Text text, Host.Assembler unit, Host.AssemblyItem item, In
     }
 }
 
+// Scan ordinary runs together and match literal delimiters and escapes separately.
+public (Text, Host._Pattern, Host._Pattern) ScanPatterns(Bytes roles)
+{
+    let syntax = bytearray();
+    foreach (let role in 1..9) { syntax.append(roles.index(role)); }
+    let chars = syntax.decode("ascii");
+    let special = Host.re.escape(chars);
+    let events = "[{0}]|[^{0}]++".format(special);
+    let literal = "{}|{}(.)?".format(Host.re.escape(chars[1]), Host.re.escape(chars[3]));
+    return (chars, Host.re.compile(events), Host.re.compile(literal, Host.re.DOTALL));
+}
+
 // One ordinary run clears at most one escape and otherwise preserves state.
 public List<Text> Groups(Text text, bool comments)
 {
@@ -704,6 +801,25 @@ public List<Text> Groups(Text text, bool comments)
     return fields;
 }
 
+
+// Reverse the generated spelling tables once for decoding instruction plans.
+public Map<Int, Text> Spellings(Host.Mapping<Text, Int> table)
+{
+    let Map<Int, Text> names = dict();
+    foreach (let pair in table.items())
+    {
+        let (name, code) = pair;
+        names[code] = name;
+    }
+    return names;
+}
+
+public Host._FormTable ImmediateForms()
+{
+    let List<type (Int, Int)> forms = list();
+    foreach (let tag in 0..8) { forms.append(divmod(Host._encoding.ImmediateForm(tag), 4)); }
+    return tuple(forms);
+}
 
 // Decode at most eight 23-bit instructions, least significant record first.
 public List<Host.Instr> Instructions(Int rd, Int plan)
@@ -743,6 +859,25 @@ public List<Host.Instr> LoadAddress(Host.Assembler unit, Host.AssemblyItem item,
     let plan = unit.isa._address_plan(Host.dialect._displacement(target, pc), unit.strict);
     if (plan == 0) { Fail(unit, item.line, "la target outside PC-relative range"); }
     return Instructions(rd, plan);
+}
+
+public Host.PseudoInstructionExpander FixedExpander(Int plan)
+{
+    return Host.partial(Fixed, DecodeTemplate(plan));
+}
+
+public Map<Text, Host.PseudoInstructionExpander> Pseudos()
+{
+    let Map<Text, Host.PseudoInstructionExpander> expanders = dict();
+    foreach (let pair in Host._encoding.TEMPLATES.items())
+    {
+        let (name, plan) = pair;
+        expanders[name] = FixedExpander(plan);
+    }
+    expanders["li"] = LoadImmediate;
+    expanders["la"] = LoadAddress;
+    expanders["fence"] = Fence;
+    return expanders;
 }
 
 // Resolve operands in output order to preserve diagnostic order for aliases
@@ -903,6 +1038,19 @@ public List<Host.Instr> Materialize(Int rd, Int value)
 {
     let bits = Host._encoding.DataBits(Host._U64, value < 0, abs(value));
     return Instructions(rd, Host.dialect._load_plan(bits));
+}
+
+// Both assembly commands share the same options and section budget.
+public Host.argparse.ArgumentParser AssemblyParser(Maybe<Text> description, Int limit)
+{
+    let parser = Host.argparse.ArgumentParser(description: description, allow_abbrev: false);
+    let path = Host._typed_argument(parser, Host.Path);
+    path("source", help: "UTF-8 assembly file");
+    path("--table", required: true, help: "generated dialect table (version 1)");
+    path("-o", "--output", required: true, help: "output ELF file");
+    Host._typed_argument(parser, int)("--section-limit", default: limit,
+                                      help: "maximum bytes per section (default %(default)s)");
+    return parser;
 }
 
 // Check both inputs before loading a table or selecting a development encoder.

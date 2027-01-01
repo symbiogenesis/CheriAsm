@@ -28,6 +28,30 @@ private Unit Reject(Host.Case t, Map<Text, Host.Any> fields, Text reason)
     t.raises(Host.ValueError, reason, Load, (t, fields));
 }
 
+public Unit TestDiagnosticLocations(Host.Case t)
+{
+    t.equal(str(dialect.AsmError("detail")), "detail");
+    t.equal(str(dialect.AsmError("detail", line: 3)), "line 3: detail");
+    t.equal(str(dialect.AsmError("detail", source: "x.s")), "x.s: detail");
+    t.equal(str(dialect.AsmError("detail", source: "x.s", line: 3)), "x.s:3: detail");
+}
+
+public Unit TestStrictJsonShapesAndScalarTypes(Host.Case t)
+{
+    let path = t.root.joinpath("table.json");
+    foreach (let header in (list(), dict(version: true, admitted: 0),
+                            dict(version: 1, admitted: false)))
+    {
+        path.write_text(json.dumps(dict(header: header, rows: dict())), encoding: "utf-8");
+        t.raises(Host.ValueError, "invalid dialect header", dialect.load, Host.single(path));
+    }
+    Reject(t, dict(ctor: 3), "expected str, got int");
+    Reject(t, dict(word: false), "expected int, got bool");
+    Reject(t, dict(slots: Host.single(dict(Target(), signed: 1))), "expected bool, got int");
+    Reject(t, dict(slots: Host.single(None)), "expected a JSON object");
+    Reject(t, dict(signature: "sym"), "expected a JSON array");
+}
+
 public Unit TestHeaderErrorPriority(Host.Case t)
 {
     let path = t.root.joinpath("table.json");

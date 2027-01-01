@@ -6,6 +6,22 @@ import dialect;
 import qualification;
 import sys;
 
+public Unit TestLexerCachesOnlyShortExpressionsPerBackend(Host.Case t)
+{
+    let first = Host.Mock(side_effect: asm._lex);
+    let second = Host.Mock(side_effect: asm._lex);
+    let lex = asm._cached_lexer(first);
+    let other = asm._cached_lexer(second);
+    foreach (let i in 0..2)
+    {
+        lex("a" * 256);
+        lex("a" * 257);
+        other("a" * 256);
+    }
+    t.equal(first.call_count, 3);
+    t.equal(second.call_count, 1);
+}
+
 public Unit TestFrozenExpressionResults(Host.Case t)
 {
     // All operator pairs, signed arithmetic, first errors and deferred faults.

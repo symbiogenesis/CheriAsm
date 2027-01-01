@@ -7,6 +7,21 @@ import image;
 import binary;
 import sys;
 
+public Unit TestAssemblerOwnsImportsAndParseState(Host.Case t)
+{
+    let symbols = dict(imported: 3);
+    let first = asm.Assembler(".data\n.global x\nx: .byte imported", isa: t.isa,
+                              externals: symbols, data_base: 0x2000);
+    symbols["imported"] = 7;
+    let second = asm.Assembler("x: .byte imported", isa: t.isa, externals: symbols);
+    let (a, labels, _) = first.assemble();
+    t.equal(a[1].data, bytes(Host.single(3)));
+    t.equal(labels["x"], (".data", 0x2000));
+    t.equal(second.assemble()[0][0].data, bytes(Host.single(7)));
+    t.equal(second.global_symbols, set());
+    t.equal(first.global_symbols, set(Host.single("x")));
+}
+
 public Unit TestForwardDependenciesAndRepeatedUsesAreIterative(Host.Case t)
 {
     let depth = sys.getrecursionlimit() + 1;

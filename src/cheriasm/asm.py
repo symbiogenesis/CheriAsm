@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Final, Literal, Never
+lazy import argparse
 
 from . import _asm, _encoding, dialect, image
 from .dialect import AsmError
@@ -26,6 +27,8 @@ type Tokens = tuple[Token, ...]
 type Template = tuple[str, int, tuple[tuple[int, int], ...]]
 type AssemblyResult = tuple[list[image.Section], dict[str, tuple[str, int]], int]
 type _Select = Callable[[dialect.Dialect], dialect.Dialect]
+type _Pattern = re.Pattern[str]
+type _FormTable = tuple[tuple[int, int], ...]
 
 
 _slice = slice
@@ -61,18 +64,8 @@ MASK64 = _U64 - 1
 
 
 _LEX_ROWS: Final = _asm.LexerTable()
-
-
-_NAME_TAIL: Final = _asm.NameClass(5)
-_NAME: Final = _asm.NameClass(0) + _NAME_TAIL + "*"
-_SYMBOL: Final = re.compile(_NAME)
-LABEL_RE: Final = re.compile(rf"({_NAME})\s*:")
-_INDEX: Final = re.compile(rf"({_NAME_TAIL}+)\s*\[\s*({_NAME_TAIL}+)\s*(?:<<\s*(.+?)\s*)?\]")
-_BANKS: Final = frozendict(
-    reg=dialect.REGISTERS, vreg=dialect.VREGISTERS, csr=dialect.CSRS, scr=dialect.SCRS
-)
-_MEMORY: Final = re.compile(rf"(.*?)\(\s*({_NAME_TAIL}+)\s*\)")
-
+_SYMBOL, LABEL_RE, _INDEX, _MEMORY = _asm.NamePatterns()
+_BANKS: Final = frozendict(_asm.RegisterBanks())
 _DIRECTIVES: Final = _encoding.DIRECTIVES
 
 
@@ -112,6 +105,24 @@ class AssemblyItem:
 class Assembler:
     """Lay out a source unit using one explicit instruction table."""
 
+    isa: dialect.Dialect
+    name: str
+    _stem: str
+    text_base: int
+    data_base: int
+    section_limit: int | None
+    externals: dict[str, int]
+    items: list[AssemblyItem]
+    section: str
+    strict: bool
+    symbols: dict[str, int]
+    symbol_section: dict[str, str]
+    global_symbols: set[str]
+    constant_lines: dict[str, list[int]]
+    constant_values: dict[int, int]
+    constants: dict[str, tuple[int, str]]
+    sites: list[Site]
+
     def __init__(
         self,
         source: str,
@@ -124,31 +135,13 @@ class Assembler:
         section_limit: int | None = None,
     ) -> None:
         """Parse `source` for unit `name` with the given section bases and imported `externals`."""
-        _asm.CheckLayout(text_base, data_base, section_limit)
-        self.isa = isa
-        self.global_symbols: set[str] = set()
-        self.sites: list[Site] = []
-        self.constants: dict[str, tuple[int, str]] = {}
-        self.name = name
-        self._stem = Path(name).stem
-        self.text_base = text_base
-        self.data_base = data_base
-        self.section_limit = section_limit
-        self.externals = dict(externals) if externals is not None else {}
-        self.items: list[AssemblyItem] = []
-        self.symbols: dict[str, int] = {}
-        self.symbol_section: dict[str, str] = {}
-        self.constant_lines: dict[str, list[int]] = {}
-        self.constant_values: dict[int, int] = {}
-        self.section = ".text"
-        # Layout can provisionally use zero for unresolved forward references.
-        # Final encoding requires every symbol to resolve.
-        self.strict = False
-        for lineno, raw in enumerate(source.splitlines(), 1):
-            try:
-                _asm.ParseLine(self, raw, lineno)
-            except ValueError as error:
-                raise self._error(lineno, str(error)) from None
+        _asm.Initialize(self, source, name, isa, text_base, data_base, externals, section_limit)
+
+    def _parse_line(self, raw: str, line: int) -> None:
+        try:
+            _asm.ParseLine(self, raw, line)
+        except ValueError as error:
+            raise self._error(line, str(error)) from None
 
     def _error(self, lineno: int, message: str) -> AsmError:
         return AsmError(message, source=self.name, line=lineno)
@@ -180,12 +173,11 @@ class Assembler:
 
 
 # The lexer has already checked the complete spelling of each operator.
-_EXPR_CODES: Final = bytes(_encoding.Operator(code) for code in range(128))
+_EXPR_CODES: Final = _asm.AsciiTable(_encoding.Operator)
 _BIT_OPS: Final = (operator.or_, operator.xor, operator.and_, operator.lshift, operator.rshift)
 
 
-_TOKEN_NAMES: Final = ("", "hex", "bin", "dec", "char", "name", "op", "space")
-_SHORT_EXPRESSION: Final = 256
+_TOKEN_NAMES: Final = _asm.TokenNames()
 
 
 _lex_codes = _asm.LexCodes
@@ -194,50 +186,38 @@ _lex = _asm.Lex
 
 def _cached_lexer(lex: dialect.Lexer) -> dialect.Lexer:
     """Reuse short token sequences across layout passes, separately for each lexer."""
-    cached = lru_cache(maxsize=512)(lex)
-
-    def tokenize(text: str) -> tuple[Token, ...]:
-        return cached(text) if len(text) <= _SHORT_EXPRESSION else lex(text)
-
-    return tokenize
+    return partial(_asm.LexShort, lex, lru_cache(maxsize=512)(lex))
 
 
 _default_lexer = _cached_lexer(_lex)
 
 
-def _tokenize(text: str, asm: Assembler, line: int) -> tuple[Token, ...]:
+def _tokenize(lex: dialect.Lexer, text: str, asm: Assembler, line: int) -> Tokens:
     try:
-        if asm.isa._lexer is not None:
-            return asm.isa._lexer(text)
-        return _default_lexer(text)
+        return lex(text)
     except ValueError as error:
         raise asm._error(line, str(error)) from None
 
 
-def _integer(text: str, base: int, asm: Assembler, line: int) -> int:
+def _integer(text: str, base: int) -> int | None:
     try:
         return int(text, base)
     except ValueError:
-        raise asm._error(line, f"invalid integer literal {text!r}") from None
+        return None
 
 
-def _bits(plan: int, left: int, right: int, asm: Assembler, line: int) -> int:
+def _bits(plan: int, left: int, right: int) -> int | str:
     try:
         return _BIT_OPS[plan](left, right)
     except (ValueError, ArithmeticError) as error:
-        if asm.strict:
-            raise asm._error(line, f"invalid constant expression: {error}") from None
-        return 0
+        return str(error)
 
 
-_ROLES: Final = bytes(_encoding.ScanRole(code) for code in range(128))
-_SYNTAX: Final = "".join(chr(_ROLES.index(role)) for role in range(1, 9))
+_ROLES: Final = _asm.AsciiTable(_encoding.ScanRole)
+_SYNTAX, _EVENTS, _LITERAL = _asm.ScanPatterns(_ROLES)
 _SINGLE, _DOUBLE, _HASH, _ESCAPE, _COMMA, _CLOSE, _SLASH, _OPEN = _SYNTAX
 _PAIRED_COMMENT: Final = _SLASH * 2
-_SPECIAL: Final = re.escape(_SYNTAX)
-_EVENTS: Final = re.compile(f"[{_SPECIAL}]|[^{_SPECIAL}]++")
-_LITERAL: Final = re.compile(f"{re.escape(_DOUBLE)}|{re.escape(_ESCAPE)}(.)?", re.DOTALL)
-_SCAN_ERRORS: Final = {6: "unbalanced parenthesis", 7: "unterminated quoted literal"}
+_SCAN_ERRORS: Final = _asm.ScanErrors()
 
 
 def _groups(text: str, comments: bool) -> Iterator[str]:
@@ -263,32 +243,28 @@ type PseudoInstructionExpander = Callable[[Assembler, AssemblyItem, int], list[I
 
 
 # Decode the fixed-size instruction records from the HoldFast planner.
-_FORMS: Final = frozendict((code, name) for name, code in _encoding.FORMS.items())
-_IMMEDIATE_FORMS: Final = tuple(divmod(_encoding.ImmediateForm(tag), 4) for tag in range(8))
+_FORMS: Final = frozendict(_asm.Spellings(_encoding.FORMS))
+_IMMEDIATE_FORMS: Final = _asm.ImmediateForms()
+_OPCODES: Final = frozendict(_asm.Spellings(_encoding.OPCODES))
+PSEUDO_INSTRUCTIONS: Final = _asm.Pseudos()
 
 
+_fixed = _asm.FixedExpander
 _instructions = _asm.Instructions
+_assembly_parser = _asm.AssemblyParser
 _command = _asm.Command
+
+
+def _typed_argument(
+    parser: argparse.ArgumentParser, convert: type[Path] | type[int]
+) -> Callable[..., argparse.Action]:
+    # HoldFast reserves the argument label `type`.
+    return partial(parser.add_argument, type=convert)
 
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:
     """Append the HoldFast plan for the low 64 bits of `value` into `rd`."""
     out.extend(_asm.Materialize(rd, value))
-
-
-_OPCODES: Final = frozendict((code, name) for name, code in _encoding.OPCODES.items())
-
-
-def _fixed(plan: int) -> PseudoInstructionExpander:
-    return partial(_asm.Fixed, _asm.DecodeTemplate(plan))
-
-
-PSEUDO_INSTRUCTIONS: Final[dict[str, PseudoInstructionExpander]] = {
-    **{name: _fixed(plan) for name, plan in _encoding.TEMPLATES.items()},
-    "li": _asm.LoadImmediate,
-    "la": _asm.LoadAddress,
-    "fence": _asm.Fence,
-}
 
 
 def assemble_file(
