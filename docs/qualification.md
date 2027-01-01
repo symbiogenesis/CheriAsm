@@ -127,7 +127,9 @@ correctly.
 
 The layout and scanner comparisons use [the previous
 assembler](https://github.com/symbiogenesis/CheriAsm/tree/53686483c3a77c04cb54fd34e4c65c72003443d1)
-as the source of frozen result digests. They compare distinct binding
+as the source of frozen result digests. The expression, operand, directive,
+layout, assembly and literal checks also compare `FitsUnsigned` with the
+direct evaluator, including the Boolean result type. The checks compare distinct binding
 calls with pure evaluation and replay the scanner cases through the
 native adapter, including quoted Unicode, embedded NUL and long escapes.
 The [layout proofs](../tests/proofs/layout.hf) characterize successful

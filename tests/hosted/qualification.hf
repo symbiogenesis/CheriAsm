@@ -149,10 +149,30 @@ public Unit TestSymbolBindingAndDataEmission(Host.Case t)
     }
 }
 
+private Host.Any WidthChecks()
+{
+    asm.Assembler("", isa: dialect.Dialect(dict()));
+    asm.Site("site", 0, "addi", 0xFFFFFFFF, 1, ".text");
+    return dict();
+}
+
+public Unit TestWidthChecksCompareExactBooleanResults(Host.Case t)
+{
+    let names = set(Host.single("FitsUnsigned"));
+    let report = qualification._compare_modules(WidthChecks, (Host.Mock(return_value: true), names));
+    t.equal(report["distinct_calls"], 3);
+    foreach (let wrong in (1, false))
+    {
+        t.raises(Host.RuntimeError, "assembly evaluator mismatch for FitsUnsigned",
+                 qualification._compare_modules, (WidthChecks, (Host.Mock(return_value: wrong), names)));
+    }
+}
+
 public Unit TestLayoutLimitsAndScannerDiagnostics(Host.Case t)
 {
-    let layout = set(("Place", "PlaceAligned", "Directive", "NameCount", "ExprStep", "ExprUnary"));
-    let directives = set(("Directive", "NameCount", "ScanStep", "ScanEnd", "LiteralBounds"));
+    let layout = set(("FitsUnsigned", "Place", "PlaceAligned", "Directive", "NameCount",
+                      "ExprStep", "ExprUnary"));
+    let directives = set(("FitsUnsigned", "Directive", "NameCount", "ScanStep", "ScanEnd", "LiteralBounds"));
     let scanner = set(("ScanStep", "ScanEnd"));
     foreach (let pair in ((qualification._check_layout, layout),
                           (qualification._check_directives, directives),
