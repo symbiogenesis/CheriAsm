@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: Apache-2.0
+module ImageTests;
+import Host;
+import binary;
+import image;
+
+// Decode ELF64 independently of the assembler's own record packing.
+private binary.Struct Header() { return binary.Struct("<16sHHIQQQIHHHHHH"); }
+private binary.Struct Program() { return binary.Struct("<IIQQQQQQ"); }
+private binary.Struct Section() { return binary.Struct("<IIQQQQIIQQ"); }
+private binary.Struct Symbol() { return binary.Struct("<IBBHQQ"); }
+
+private List<Host.Any> Sections()
+{
+    let code = bytes((0x13, 0, 0, 0, 0x67, 0x80, 0, 0));
+    let text = image.FixedSection(".text", 0x1000, code, executable: true);
+    let data = image.Section(".data", 0x3008, bytearray("abc".encode()), writable: true);
+    let ro = image.FixedSection(".rodata", 0x2000, "plan".encode());
+    return list((text, data, ro));
+}
+
+private Map<Text, type (Text, Int)> Symbols()
+{
+    return dict(start: (".text", 0x1004), tohost: (".data", 0x3008), end: (".text", 0x1008));
+}
+
+private Bytes Example()
+{
+    return image.elf_bytes(Sections(), Symbols(), 0x1004);
+}
+
+private Unit ReadersReject(Host.Case t, Bytes raw, Text reason)
+{
+    t.raises(Host.ValueError, reason, image.read_fixed_loads, Host.single(raw));
+    t.raises(Host.ValueError, reason, image.read_only_section, (raw, ".rodata"));
+}
+
+public Unit TestFileLayoutAndPhysicalLoads(Host.Case t)
+{
+    let sections = Sections();
+    let raw = Example();
+    let header = Header().unpack_from(raw);
+    let (ident, kind, machine, version, entry, phoff, shoff, flags) = header[Host.slice(0, 8)];
+    t.equal(ident, bytes((0x7F, 'E', 'L', 'F', 2, 1, 1)) + bytes(9));
+    t.equal((kind, machine, version, entry, phoff, flags), (2, 243, 1, 0x1004, 64, 0));
+    t.equal(header[Host.slice(8, None)], (64, 56, 3, 64, 7, 6));
+    t.equal(len(raw), shoff + 7 * Section().size);
+    t.equal(raw[Host.slice(shoff, shoff + Section().size)], bytes(64));
+    foreach (let i in 0..len(sections))
+    {
+        let section = sections[i];
+        let prot = (5, 6, 4)[i];
+        let align = (16, 8, 16)[i];
+        let program = Program().unpack_from(raw, phoff + i * Program().size);
+        let size = len(section.data);
+        let addr = section.addr;
+        let offset = program[2];
+        t.equal(program, (1, prot, offset, addr, addr, size, size, align));
+        t.equal(offset % 16, 0);
+        t.equal(raw[Host.slice(offset, offset + size)], section.data);
+        let sectionHeader = Section().unpack_from(raw, shoff + (i + 1) * Section().size);
+        t.equal(sectionHeader[Host.slice(1, 6)], (1, (6, 3, 2)[i], addr, offset, size));
+    }
+    let loads = image.read_fixed_loads(raw);
+    t.equal(loads.entry, entry);
+    t.equal(loads.segments, (
+        image.LoadSegment(0x1000, 5, sections[0].data),
+        image.LoadSegment(0x2000, 4, sections[2].data),
+        image.LoadSegment(0x3008, 6, "abc".encode())));
+}
+
+public Unit TestSymbolBindingOrderAndIndices(Host.Case t)
+{
+    let sections = Sections();
+    let symbols = Symbols();
+    foreach (let binding in (
+        (None, ("end", "start", "tohost"), 1),
+        (set(Host.single("start")), ("end", "tohost", "start"), 3),
+        (set(), ("end", "start", "tohost"), 4)))
+    {
+        let (exports, order, firstGlobal) = binding;
+        let raw = image.elf_bytes(sections, symbols, 0x1004, global_symbols: exports);
+        let shoff = Header().unpack_from(raw)[6];
+        let symtab = Section().unpack_from(raw, shoff + 4 * Section().size);
+        t.equal(symtab[1], 2);
+        t.equal(symtab[Host.slice(5, None)], (4 * Symbol().size, 5, firstGlobal, 8, Symbol().size));
+        let strings = Section().unpack_from(raw, shoff + symtab[6] * Section().size);
+        t.equal(strings[1], 3);
+        let names = raw[Host.slice(strings[4], strings[4] + strings[5])];
+        t.equal(Symbol().unpack_from(raw, symtab[4]), (0, 0, 0, 0, 0, 0));
+        foreach (let pair in enumerate(order, start: 1))
+        {
+            let (i, name) = pair;
+            let (offset, info, other, index, value, size) =
+                Symbol().unpack_from(raw, symtab[4] + i * Symbol().size);
+            t.equal(names[Host.slice(offset, None)].split(bytes(1), 1)[0], name.encode());
+            let expectedInfo = if (i >= firstGlobal) 0x10 else 0;
+            t.equal((info, other, size), (expectedInfo, 0, 0));
+            let expectedIndex = if (name == "tohost") 2 else 1;
+            t.equal((index, value), (expectedIndex, symbols[name][1]));
+        }
+        let path = t.root.joinpath("out.elf");
+        let reverse = dict(reversed(symbols.items()));
+        image.write_elf(path, sections, reverse, 0x1004, global_symbols: exports);
+        t.equal(path.read_bytes(), raw);
+    }
+}
+
+public Unit TestEmptySectionsSurviveOnlyForSymbols(Host.Case t)
+{
+    let sections = Sections();
+    sections.append(image.FixedSection(".empty", 0x4000, bytes()));
+    t.equal(image.elf_bytes(sections, Symbols(), 0x1004), Example());
+    let named = image.elf_bytes(sections, dict(marker: (".empty", 0x4000)), 0x1004);
+    t.equal(Header().unpack_from(named)[10], 4);
+    t.raises(Host.ValueError, "extent", image.read_fixed_loads, Host.single(named));
+    t.equal(image.read_fixed_loads(named, allow_empty_loads: true),
+        image.read_fixed_loads(Example()));
+}
+
+public Unit TestInvalidNamesAndSymbolReferences(Host.Case t)
+{
+    let text = Sections()[0];
+    foreach (let name in (".text", ".symtab", ".strtab", ".shstrtab", "a\0b"))
+    {
+        let section = image.FixedSection(name, 0x5000, "x".encode());
+        t.raises(Host.ValueError, "name", image.elf_bytes, (list((text, section)), dict(), 0x1000));
+    }
+    let sections = list(Host.single(text));
+    t.raises(Host.ValueError, "no emitted section", image.elf_bytes,
+        (sections, dict(absent: (".missing", 0x6000)), 0x1000));
+    let symbols = dict();
+    symbols["a\0b"] = (".text", 0x1000);
+    t.raises(Host.ValueError, "contains NUL", image.elf_bytes, (sections, symbols, 0x1000));
+}
+
+public Unit TestUtf8NamesUseByteOffsets(Host.Case t)
+{
+    let first = image.FixedSection(".α", 0x1000, "a".encode());
+    let second = image.FixedSection(".β", 0x2000, "b".encode());
+    let symbols = dict();
+    symbols["α"] = (first.name, first.addr);
+    symbols["β"] = (second.name, second.addr);
+    let raw = image.elf_bytes(list((first, second)), symbols, first.addr);
+    t.equal(image.read_only_section(raw, second.name).data, second.data);
+    let shoff = Header().unpack_from(raw)[6];
+    let symtab = Section().unpack_from(raw, shoff + 3 * Section().size);
+    let strings = Section().unpack_from(raw, shoff + symtab[6] * Section().size);
+    let offset = Symbol().unpack_from(raw, symtab[4] + 2 * Symbol().size)[0];
+    t.equal(offset, 1 + len("α".encode()) + 1);
+    t.check(raw.startswith("β\0".encode(), strings[4] + offset));
+}
+
+public Unit TestElfIndexLimit(Host.Case t)
+{
+    t.equal(image._index32(0xFFFFFFFF), 0xFFFFFFFF);
+    foreach (let index in (-1, Host.shl(1, 32)))
+    {
+        t.raises(binary.error, "", image._index32, Host.single(index));
+    }
+    // The four extra headers must still fit below SHN_LORESERVE.
+    let sections = list(Host.single(Sections()[0]));
+    t.raises(Host.ValueError, "too many ELF sections", image.elf_bytes,
+        (sections * (0xFF00 - 4), dict(), 0));
+    t.raises(Host.ValueError, "duplicate", image.elf_bytes, (sections * (0xFF00 - 5), dict(), 0));
+}
+
+public Unit TestElf64AddressBounds(Host.Case t)
+{
+    let sections = list(Host.single(Sections()[0]));
+    foreach (let invalid in (-1, Host.shl(1, 64), true))
+    {
+        t.raises(Host.ValueError, "entry", image.elf_bytes, (sections, dict(), invalid));
+        t.raises(Host.ValueError, "symbol", image.elf_bytes,
+            (sections, dict(start: (".text", invalid)), 0));
+        let bad = image.FixedSection(".bad", invalid, "x".encode());
+        t.raises(Host.ValueError, "section", image.elf_bytes, (list(Host.single(bad)), dict(), 0));
+    }
+    let last = Host.shl(1, 64) - 1;
+    let valid = image.FixedSection(".last", last, "x".encode());
+    let raw = image.elf_bytes(list(Host.single(valid)), dict(), last);
+    t.equal(image.read_fixed_loads(raw).segments[0].address, last);
+    t.equal(image.read_only_section(raw, ".last").data, "x".encode());
+    let overflow = image.FixedSection(".last", last, "xx".encode());
+    t.raises(Host.ValueError, "wraps", image.elf_bytes,
+        (list(Host.single(overflow)), dict(), last));
+}
+
+public Unit TestBadProgramTableRejectedByBothReaders(Host.Case t)
+{
+    let original = Example();
+    foreach (let offset in (0, Header().size - 1, len(original)))
+    {
+        let raw = bytearray(original);
+        binary.pack_into("<Q", raw, 32, offset);  // e_phoff
+        ReadersReject(t, bytes(raw), "program header table");
+    }
+}
+
+public Unit TestPackedHeaderFieldsCheckedOnlyWhenNeeded(Host.Case t)
+{
+    let original = Example();
+    let raw = bytearray(original);
+    raw[Host.slice(7, 16)] = bytes(Host.single(0xFF)) * 9;  // OS ABI, version and padding
+    binary.pack_into("<I", raw, 48, 0xFFFFFFFF);  // e_flags
+    t.equal(image.read_only_section(bytes(raw), ".rodata").data, Sections()[2].data);
+    binary.pack_into("<HHH", raw, 58, 0, 0, 0);  // no section table
+    t.equal(image.read_fixed_loads(bytes(raw)), image.read_fixed_loads(original));
+    t.raises(Host.ValueError, "section header table", image.read_only_section,
+        (bytes(raw), ".rodata"));
+    binary.pack_into("<H", raw, 56, 0xFFFF);  // unsupported extended program count
+    ReadersReject(t, bytes(raw), "program header table");
+    binary.pack_into("<H", raw, 52, 0);  // bad e_ehsize takes priority
+    ReadersReject(t, bytes(raw), "ELF64 RISC-V executable");
+}
+
+public Unit TestProgramTableWithoutLoads(Host.Case t)
+{
+    let raw = bytearray(Example());
+    foreach (let index in 0..len(Sections()))
+    {
+        binary.pack_into("<I", raw, Header().size + index * Program().size, 0);  // PT_NULL
+    }
+    foreach (let allowEmpty in (false, true))
+    {
+        t.raises(Host.ValueError, "no load segments", image.read_fixed_loads,
+            Host.single(bytes(raw)), dict(allow_empty_loads: allowEmpty));
+    }
+    let marker = image.FixedSection(".marker", 0, bytes());
+    let empty = image.elf_bytes(list(Host.single(marker)), dict(label: (marker.name, 0)), 0);
+    t.equal(image.read_fixed_loads(empty, allow_empty_loads: true).segments, tuple());
+}
+
+public Unit TestLoadValidation(Host.Case t)
+{
+    let original = Example();
+    t.raises(Host.ValueError, "truncated", image.read_fixed_loads,
+        Host.single(original[Host.slice(0, 63)]));
+    foreach (let edit in (
+        (4, "<I", 7, "permissions"),              // p_flags
+        (8, "<Q", len(original), "extent"),      // p_offset
+        (16, "<Q", 0x2000, "extent"),            // p_vaddr
+        (40, "<Q", 12, "extent")))              // p_memsz
+    {
+        let (offset, format, replacement, reason) = edit;
+        let raw = bytearray(original);
+        binary.pack_into(format, raw, Header().size + offset, replacement);
+        t.raises(Host.ValueError, reason, image.read_fixed_loads, Host.single(bytes(raw)));
+    }
+    let sections = Sections();
+    sections.append(image.FixedSection(".conflict", sections[2].addr + 3, "!".encode()));
+    let conflicting = image.elf_bytes(sections, Symbols(), 0x1004);
+    ReadersReject(t, conflicting, "overlap");
+}
+
+public Unit TestNonLoadsAndFixedLoadDiagnosticOrder(Host.Case t)
+{
+    let raw = bytearray(Example());
+    binary.pack_into("<I", raw, Header().size + 4, 7);  // bad permissions
+    let second = Header().size + Program().size;
+    binary.pack_into("<Q", raw, second + 8, len(raw));  // bad extent takes priority
+    t.raises(Host.ValueError, "extent", image.read_fixed_loads, Host.single(bytes(raw)));
+    binary.pack_into("<II", raw, second, 0, 0xFFFFFFFF);  // PT_NULL ignores both
+    t.raises(Host.ValueError, "permissions", image.read_fixed_loads, Host.single(bytes(raw)));
+    binary.pack_into("<QQ", raw, Header().size + 32, 0, 0);
+    t.raises(Host.ValueError, "permissions", image.read_fixed_loads,
+        Host.single(bytes(raw)), dict(allow_empty_loads: true));
+    t.equal(image.read_only_section(bytes(raw), ".rodata").data, Sections()[2].data);
+}
+
+public Unit TestReadOnlySectionMatchesLoadedBytes(Host.Case t)
+{
+    let original = Example();
+    let ro = Sections()[2];
+    let data = image.read_only_section(original, ".rodata");
+    t.equal((data.addr, data.data), (ro.addr, ro.data));
+    foreach (let name in (".text", ".data", ".missing"))
+    {
+        t.raises(Host.ValueError, "", image.read_only_section, (original, name));
+    }
+    let raw = bytearray(original);
+    // A different file offset is valid if the loaded bytes still agree.
+    binary.pack_into("<Q", raw, Header().size + 2 * Program().size + 8, len(raw));
+    raw.extend(ro.data);
+    t.equal(image.read_only_section(bytes(raw), ".rodata"), data);
+    raw[-1] ^= 1;
+    t.raises(Host.ValueError, "substitutes", image.read_only_section, (bytes(raw), ".rodata"));
+}
+
+public Unit TestEmptyLoadAndZeroFilledTail(Host.Case t)
+{
+    let ro = Sections()[2];
+    let marker = image.FixedSection(".marker", ro.addr + 1, bytes());
+    let raw = image.elf_bytes(list((ro, marker)), dict(mark: (marker.name, marker.addr)), 0);
+    t.equal(image.read_only_section(raw, ".rodata").data, ro.data);
+    // Turning the marker into a zero-filled byte now changes the loaded data.
+    let changed = bytearray(raw);
+    binary.pack_into("<Q", changed, Header().size + Program().size + 40, 1);  // p_memsz
+    t.raises(Host.ValueError, "overlap", image.read_only_section, (bytes(changed), ".rodata"));
+}
+
+public Unit TestInvalidSectionNames(Host.Case t)
+{
+    let original = Example();
+    t.raises(Host.ValueError, "NUL", image.read_only_section, (original, ".rodata\0.symtab"));
+    let shoff = Header().unpack_from(original)[6];
+    let strings = Section().unpack_from(original, shoff + 6 * Section().size);
+    let unterminated = bytearray(original);
+    unterminated[strings[4] + strings[5] - 1] = 1;
+    t.raises(Host.ValueError, "string table", image.read_only_section,
+        (bytes(unterminated), ".rodata"));
+    let invalid = bytearray(original);
+    binary.pack_into("<I", invalid, shoff + Section().size, strings[5]);
+    t.raises(Host.ValueError, "outside the string table", image.read_only_section,
+        (bytes(invalid), ".rodata"));
+    let duplicate = bytearray(original);
+    let roName = Section().unpack_from(original, shoff + 3 * Section().size)[0];
+    binary.pack_into("<I", duplicate, shoff + Section().size, roName);
+    t.raises(Host.ValueError, "exactly one", image.read_only_section,
+        (bytes(duplicate), ".rodata"));
+}
+
+public Unit TestExecutableImageReusesOnlyExecutableLoadsInAddressOrder(Host.Case t)
+{
+    let sections = Sections();
+    let (text, data, ro) = sections;
+    let later = image.FixedSection(".more", 0x4000, bytes((0x73, 0, 0, 0xFF)), executable: true);
+    sections.insert(0, later);
+    let raw = image.elf_bytes(sections, Symbols(), later.addr);
+    let loads = image.read_fixed_loads(raw);
+    let program = loads.executable_image();
+    t.equal(program.regions, ((text.addr, text.data), (later.addr, later.data)));
+    t.check(Host.is_(program.regions[0][1], loads.segments[0].data));
+    t.check(Host.is_(program.regions[1][1], loads.segments[-1].data));
+    t.equal(program.word(text.addr), 0x13);
+    t.equal(program.word(loads.entry), 0xFF000073);
+    foreach (let pc in (0x1008, ro.addr, data.addr, 0x3FFC))
+    {
+        t.check(program.word(pc) == None);
+    }
+}
+
+public Unit TestInstructionLookupRespectsRegionBoundaries(Host.Case t)
+{
+    let later = bytes((0x73, 0, 0, 0, 0xFF));
+    let program = image.ExecutableImage(((0x1000, Sections()[0].data), (0x1010, later)));
+    t.equal(program.word(0x1000), 0x13);
+    t.equal(program.word(0x1004), 0x8067);
+    t.equal(program.word(0x1010), 0x73);
+    foreach (let pc in (0xFFC, 0x1002, 0x1008, 0x100C, 0x1014))
+    {
+        t.check(program.word(pc) == None);
+    }
+    let last = Host.shl(1, 64) - 4;
+    let final = image.ExecutableImage(Host.single((last - 1, bytes((0, 0x13, 0, 0, 0)))));
+    t.equal(final.word(last), 0x13);
+    t.check(final.word(last - 1) == None);
+    t.check(final.word(last + 4) == None);
+}

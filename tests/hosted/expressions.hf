@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+module ExpressionTests;
+import Host;
+import asm;
+import dialect;
+import qualification;
+import sys;
+
+public Unit TestFrozenExpressionResults(Host.Case t)
+{
+    // All operator pairs, signed arithmetic, first errors and deferred faults.
+    let report = qualification._check_expressions();
+    t.equal((report["accepted"], report["refused"]), (9092, 2816));
+}
+
+public Unit TestFrameCostRestoredAfterGroupAndReduction(Host.Case t)
+{
+    // An outer level, a binary operator and parentheses leave limit - 5 prefixes.
+    let prefix = "+" * (sys.getrecursionlimit() - 5);
+    let group = "(" + prefix + "1)";
+    let isa = dialect.Dialect(dict());
+    let source = ".byte 1 + " + group + " + ";
+    let unit = asm.Assembler(source + group, isa: isa);
+    t.equal(unit.assemble()[0][0].data, bytes(Host.single(3)));
+    let deeper = asm.Assembler(source + "-" + group, isa: isa);
+    t.raises(dialect.AsmError, "nested too deeply", deeper.assemble);
+}
+
+public Unit TestLongestPrefixKeepsUnmatchedSuffix(Host.Case t)
+{
+    let text = "0x" + "F" * 2048;
+    t.equal(asm._lex(text + ">>0b+٠٢"),
+        (("hex", text), ("op", ">>"), ("dec", "0"), ("name", "b"), ("op", "+"), ("dec", "٠٢")));
+    t.raises(Host.ValueError, "cannot read '<1'", asm._lex, Host.single(text + "<1"));
+}
+
+public Unit TestWholeLiteralValidatedBeforeEncoding(Host.Case t)
+{
+    let literal = ".ascii \"" + chr(0xD800) + "\"";
+    let options = dict(isa: dialect.Dialect(dict()));
+    t.raises(dialect.AsmError, "expected a quoted string", asm.Assembler,
+        Host.single(literal + " \"second\""), options);
+    t.raises(dialect.AsmError, "surrogates not allowed", asm.Assembler,
+        Host.single(literal), options);
+}
+
+public Unit TestStringRunsAndCharacterEscapesMatch(Host.Case t)
+{
+    let run = "雪" * 2048;
+    let source = ".ascii \"" + run + "\\n\\0\\q\"\n.byte '\\n', '\\0', '\\q'";
+    let unit = asm.Assembler(source, isa: dialect.Dialect(dict()));
+    t.equal(unit.assemble()[0][0].data, run.encode() + "\n\0q".encode() * 2);
+}
