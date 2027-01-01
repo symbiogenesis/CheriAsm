@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: Apache-2.0
+module QualificationTests;
+import Host;
+import asm;
+import dialect;
+import encoding;
+import generate;
+import hf;
+import qualification;
+import re;
+
+private Unit BothOutcomes(Host.Case t, Host.Any report)
+{
+    t.check(int(report["accepted"]) > 0);
+    t.check(int(report["refused"]) > 0);
+}
+
+// Restore the original binding before checking another independently frozen corpus.
+private Unit DetectChange(Host.Case t, Host.Any run, Text binding, Int value, Text reason)
+{
+    let mocks = t.enter(Host.ExitStack());
+    mocks.enter_context(Host.patch.object(encoding, binding, return_value: value));
+    t.raises(Host.ValueError, reason, run);
+    mocks.close();
+}
+
+public Unit TestQualificationRequiresExactHoldFastCheckout(Host.Case t)
+{
+    let revision = hf.SCRIPTS.joinpath("holdfast-revision").read_bytes();
+    t.check(re.fullmatch("[0-9a-f]{40}\n".encode(), revision) != None);
+    let newline = "\n".encode();
+    let path = Host.Path.cwd();
+    let short = revision[Host.slice(None, -1)];
+    foreach (let malformed in ("G".encode() + revision[Host.slice(1, None)], short,
+                               revision + newline, revision[Host.slice(None, 20)] + newline))
+    {
+        t.raises(Host.ValueError, "revision pin", hf._checked_revision, (path, malformed));
+    }
+    let git = t.enter(Host.patch.object(hf.subprocess, "check_output"));
+    foreach (let head in (newline + "0".encode() * 40 + newline, "subdir/\n".encode() + revision))
+    {
+        git.return_value = head;
+        t.raises(Host.ValueError, "checkout root", hf._checked_revision, (path, revision));
+    }
+    foreach (let status in ("M  tools/source.py\n", "?? tools/new.py\n", " M tools/source.py\n"))
+    {
+        git.side_effect = (newline + revision, status.encode());
+        t.raises(Host.ValueError, "uncommitted", hf._checked_revision, (path, revision));
+    }
+    git.side_effect = (newline + revision, bytes());
+    t.equal(hf._checked_revision(path, revision), short.decode());
+}
+
+public Unit TestCheckedInBindingsAndImmediateSequences(Host.Case t)
+{
+    let artifacts = dict();
+    foreach (let name in generate.OUTPUTS)
+    {
+        artifacts[name] = generate.output_path(name).read_bytes();
+    }
+    foreach (let name in generate.SOURCES)
+    {
+        let target = if (Host.contains(generate.PURE, name)) "_encoding.py"
+                     else "_{}.py".format(Host.Path(name).stem);
+        let digest = qualification._digest(generate.HOLDFAST.joinpath(name).read_bytes());
+        t.check(Host.contains(artifacts[target], "# {} sha256 {}\n".format(name, digest).encode()));
+    }
+    t.enter(Host.patch.object(generate, "render", return_value: artifacts));
+    foreach (let name in artifacts)
+    {
+        let stale = dict(artifacts);
+        stale[name] += "\n".encode();
+        t.raises(Host.ValueError, "stale HoldFast", generate.check, (Host.Path.cwd(), stale));
+    }
+    qualification._check_immediates();
+}
+
+public Unit TestFieldCorpusDetectsMissingValidation(Host.Case t)
+{
+    let report = qualification._check_fields();
+    t.equal((report["accepted"], report["refused"]), (2047, 6451));
+    t.enter(Host.patch.object(dialect, "_validate", return_value: None));
+    t.raises(Host.ValueError, "field validation changed", qualification._check_fields);
+}
+
+private Int TableEntry(Host.Any args)
+{
+    let lookup = Host.getattr(encoding, args[0]);
+    return if (len(args) == 2) lookup(args[1]) else lookup(args[1], args[2]);
+}
+
+public Unit TestLookupChecksDetectAlteredTransitions(Host.Case t)
+{
+    let checks = qualification._qualification;
+    let baseline = Host.packed(TableEntry);
+    let wrong = Host.Mock(return_value: -1);
+    checks.CheckScannerRoles(baseline);
+    checks.CheckSlotKinds(baseline);
+    checks.CheckTransitions(baseline);
+    t.raises(Host.ValueError, "scanner alphabet mismatch", checks.CheckScannerRoles, Host.single(wrong));
+    t.raises(Host.ValueError, "slot kind evaluator mismatch", checks.CheckSlotKinds, Host.single(wrong));
+    t.raises(Host.ValueError, "operator mismatch", checks.CheckTransitions, Host.single(wrong));
+    t.enter(Host.patch.object(encoding, "LexStep", return_value: -1));
+    t.raises(Host.ValueError, "lexer transition mismatch", checks.CheckTransitions, Host.single(baseline));
+}
+
+public Unit TestSignedGuardOracleRejectsChangedMatching(Host.Case t)
+{
+    let report = qualification._check_guards();
+    BothOutcomes(t, report);
+    t.check(int(report["matched"]) > 0);
+    DetectChange(t, qualification._check_guards, "Permit", 0, "guard validation changed");
+}
+
+public Unit TestRegisterAndOperandPlans(Host.Case t)
+{
+    t.equal(qualification._check_registers()["names"], 223);
+    t.raises(Host.ValueError, "register evaluator mismatch", qualification._check_registers,
+             Host.single(Host.Mock(return_value: 0)));
+    let mocks = t.enter(Host.ExitStack());
+    mocks.enter_context(Host.patch.dict(dialect.REGISTERS, dict(cfp: 9)));
+    t.raises(Host.ValueError, "register tables changed", qualification._check_registers);
+    mocks.close();
+    let report = qualification._check_operands();
+    t.equal((report["accepted"], report["refused"]), (477, 194));
+    DetectChange(t, qualification._check_operands, "MemoryOperand", 1, "operand result changed");
+    foreach (let packed in (1, 4096 * 97))
+    {
+        t.raises(Host.ValueError, "invalid register entry", dialect._bank,
+                 Host.single(Host.Mock(return_value: packed)));
+    }
+    t.equal(dialect._slot_kinds(8), ("imm", "reg"));
+    t.equal(dialect._slot_kinds(9), Host.single("reg"));
+    t.equal(dialect._slot_kinds(10), ("reg", "reg", "imm"));
+    t.equal(dialect._slot_kinds(11), tuple());
+    foreach (let invalid in (0, 12))
+    {
+        t.raises(Host.ValueError, "invalid HoldFast slot kind", dialect._slot_kinds,
+                 Host.single(invalid));
+    }
+}
+
+public Unit TestSymbolBindingAndDataEmission(Host.Case t)
+{
+    BothOutcomes(t, qualification._check_assembly());
+    foreach (let edit in (("DataBits", 0), ("AssignmentIndex", 0), ("PaddingWords", 1)))
+    {
+        DetectChange(t, qualification._check_assembly, edit[0], edit[1], "assembly result changed");
+    }
+}
+
+public Unit TestLayoutLimitsAndScannerDiagnostics(Host.Case t)
+{
+    let layout = set(("Place", "PlaceAligned", "Directive", "NameCount", "ExprStep", "ExprUnary"));
+    let directives = set(("Directive", "NameCount", "ScanStep", "ScanEnd", "LiteralBounds"));
+    let scanner = set(("ScanStep", "ScanEnd"));
+    foreach (let pair in ((qualification._check_layout, layout),
+                          (qualification._check_directives, directives),
+                          (qualification._check_scanner, scanner)))
+    {
+        let (run, names) = pair;
+        BothOutcomes(t, run());
+        t.raises(Host.RuntimeError, "assembly evaluator mismatch", qualification._compare_assembly,
+                 (Host.Mock(return_value: -1), run, names));
+    }
+    DetectChange(t, qualification._check_layout, "PowerOfTwo", 1, "layout result changed");
+    DetectChange(t, qualification._check_scanner, "ScanEnd", 5, "scanner result changed");
+}
+
+private List<Host.Any> CallArguments(Host.Any spy, Int index)
+{
+    let values = list();
+    foreach (let item in spy.call_args_list) { values.append(item.args[index]); }
+    return values;
+}
+
+public Unit TestSelectedScannerIsUsedForBothCommentsAndFields(Host.Case t)
+{
+    let scan = Host.Mock(side_effect: asm._groups);
+    let isa = dialect.Dialect(dict(), _scanner: scan);
+    let unit = asm.Assembler(".asciz \"x,#\", \"y\" // ignored", isa: isa);
+    t.equal(unit.items[0].payload, "x,#\0y\0".encode());
+    t.equal(CallArguments(scan, 1), list((true, false)));
+}
+
+public Unit TestLabelsAndOperandNamesShareTheExpressionAlphabet(Host.Case t)
+{
+    foreach (let code in tuple(range(128)) + (0xA0, 0x3BB, 0x660, 0xD800))
+    {
+        let c = chr(code);
+        let starts = c.isascii() && (c.isalpha() || Host.contains("_.$", c));
+        let continues = starts || "0" <= c <= "9";
+        t.equal(asm.LABEL_RE.fullmatch(c + ":") != None, starts);
+        t.equal(asm._MEMORY.fullmatch("(" + c + ")") != None, continues);
+        t.equal(asm._INDEX.fullmatch("x1[" + c + "]") != None, continues);
+    }
+}
+
+public Unit TestExpressionLexerPreservesSpellingAndDiagnostics(Host.Case t)
+{
+    BothOutcomes(t, qualification._check_lexer());
+    t.equal(asm._lex("0x+٠٢"), (("dec", "0"), ("name", "x"), ("op", "+"), ("dec", "٠٢")));
+    t.raises(Host.ValueError, "lexer result changed", qualification._check_lexer,
+             Host.single(Host.Mock(return_value: tuple())));
+}
+
+public Unit TestSelectedLexerIsUsedForConstantDependenciesAndValues(Host.Case t)
+{
+    let lexer = Host.Mock(side_effect: asm._lex);
+    let isa = dialect.Dialect(dict(), _lexer: lexer);
+    let unit = asm.Assembler(".equ x, y+1\n.equ y, 3\n.word x", isa: isa);
+    t.equal(unit.assemble()[0][0].data, bytes((4, 0, 0, 0)));
+    let expressions = CallArguments(lexer, 0);
+    t.equal(expressions[Host.slice(None, 2)], list(("y+1", "3")));
+    t.check(Host.contains(expressions, "x"));
+}
+
+public Unit TestStringDecoderAndRefusal(Host.Case t)
+{
+    qualification._check_literals();
+    // The negative control caches deliberately incorrect escape values.
+    t.cleanup(asm._literal_escape.cache_clear);
+    DetectChange(t, qualification._check_literals, "Unescape", 0, "quoted string result changed");
+    let literal = Host.Mock(side_effect: (bytes(), "hi".encode(), None));
+    let isa = dialect.Dialect(dict(), _literal: literal);
+    let unit = asm.Assembler(".asciz \"1\", \"2\"", isa: isa);
+    t.equal(unit.items[0].payload, "\0hi\0".encode());
+    t.raises(dialect.AsmError, "expected a quoted string", asm.Assembler,
+             Host.single(".ascii \"3\""), dict(isa: isa));
+    t.equal(literal.call_count, 3);
+}
+
+public Unit TestElfWriterPreservesCompleteRecords(Host.Case t)
+{
+    t.equal(qualification._check_writer()["images"], 513);
+    t.raises(Host.RuntimeError, "ELF evaluator mismatch", qualification._compare_elf,
+             Host.single(Host.Mock(return_value: 0)), dict(writer: true));
+    DetectChange(t, qualification._check_writer, "SymbolRecord", 0, "ELF writer result changed");
+}
+
+public Unit TestElfReadersPreserveResultsAndRefusalOrder(Host.Case t)
+{
+    BothOutcomes(t, qualification._check_readers());
+    DetectChange(t, qualification._check_readers, "Carrier", 0, "ELF reader result changed");
+    t.raises(Host.RuntimeError, "ELF evaluator mismatch", qualification._compare_elf,
+             Host.single(Host.Mock(return_value: 0)), dict(writer: false));
+}
+
+public Unit TestFixedPseudosPreserveExpansionAndDiagnosticOrder(Host.Case t)
+{
+    qualification._check_pseudos();
+    t.raises(Host.ValueError, "pseudoinstruction evaluator mismatch", qualification._check_pseudos,
+             Host.single(Host.Mock(return_value: 0)));
+    foreach (let invalid in (0, 0x123, 0x10000, 0x1117, 0x1440, 0x1180))
+    {
+        t.raises(Host.ValueError, "HoldFast", asm._fixed, Host.single(invalid));
+    }
+}
+
+public Unit TestRepeatedPseudoinstructionsHaveDistinctOperandLists(Host.Case t)
+{
+    let unit = asm.Assembler("", isa: dialect.Dialect(dict()));
+    foreach (let pair in (("nop", list((0, 0, 0))), ("ret", list((0, 1, 0)))))
+    {
+        let (name, expected) = pair;
+        let item = asm.AssemblyItem("insn", 1, ".text", text: name);
+        let first = unit._expand(item, 0);
+        first[0][1].clear();
+        t.equal(unit._expand(item, 4)[0][1], expected);
+    }
+}
+
+public Unit TestPlanMismatchAndBrokenRegisterDependenciesAreDetected(Host.Case t)
+{
+    let wrong = Host.Mock(return_value: encoding.Load(1));
+    t.raises(Host.ValueError, "li evaluator mismatch", qualification._check_immediates,
+             Host.single(wrong));
+    let steps = list(Host.single(("addiw", list((7, 7, 1)))));
+    t.raises(Host.ValueError, "uninitialized", qualification._replay, Host.single(steps));
+    foreach (let invalid in (0, 8, Host.shl(1, 23 * 8)))
+    {
+        t.raises(Host.ValueError, "HoldFast", asm._instructions, (7, invalid));
+    }
+}
+
+public Unit TestGeneratedBindingIsTheOnlyDefaultPackingPath(Host.Case t)
+{
+    let mocks = t.enter(Host.ExitStack());
+    let fit = mocks.enter_context(Host.patch.object(encoding, "Fit", wraps: encoding.Fit));
+    let insert = mocks.enter_context(Host.patch.object(encoding, "Insert", wraps: encoding.Insert));
+    let operands = list((1, 0, 2));
+    let word = t.isa.encode("lc", operands, 0);
+    t.equal(fit.call_count, 3);
+    let count = insert.call_count;
+    t.check(count >= 3);
+    t.check(dialect.matches_encoding(t.isa.table["lc"], word));
+    t.check(insert.call_count > count);
+    mocks.close();
+    t.enter(Host.patch.object(encoding, "Fit", return_value: 32));
+    t.raises(dialect.AsmError, "outside", t.isa.encode, ("lc", operands, 0));
+}
+
+public Unit TestTableIdentityIsConsumerSpecific(Host.Case t)
+{
+    let raw = Host.TABLE.read_bytes();
+    t.check(Host.contains(qualification._load("FreeHold", raw).table, "addi"));
+    foreach (let pair in (("HoldFast", raw), ("FreeHold", raw + "\n".encode())))
+    {
+        t.raises(Host.ValueError, "reviewed table", qualification._load, pair);
+    }
+}
+
+// The selected planner ignores its operands. Keep packing the observed result normally.
+private Int ZeroPlan(Host.Any args)
+{
+    return if (args[0] == "Load") encoding.Load(0) else encoding.Address(false, 0, true);
+}
+
+private Int Pack(Text name, Int a, Int b, Host.Any c, Host.Any d, Int e)
+{
+    return Host.getattr(encoding, name)(a, b, c, d, e);
+}
+
+public Unit TestDirectAssemblerUsesSelectedPlannerForLayoutAndEmission(Host.Case t)
+{
+    let program = "li x7, 0x74268ffdefff\nla c8, . + 2048";
+    let planner = Host.Mock(side_effect: Host.packed(ZeroPlan));
+    let selected = hf._EvaluatedDialect(t.isa.table, Pack, planner);
+    let result = hf.assemble(selected, program);
+    t.equal(result, hf.assemble(t.isa, "li x7, 0\nla c8, ."));
+    t.check(result != hf.assemble(t.isa, program));
+    t.equal(set(CallArguments(planner, 0)), set(("Load", "Address")));
+}
+
+public Unit TestBoundaryInputsAndIndependentReadback(Host.Case t)
+{
+    let row = t.isa.table["beq"];
+    let cases = qualification._boundaries(row.slots[-1]);
+    foreach (let value in (-4096, 2, 32, 2048, 4094)) { t.check(cases[value]); }
+    foreach (let value in (-4098, -1, 1, 4096)) { t.check(!cases[value]); }
+    let args = list((1, 2, qualification.PC - 4096));
+    let word = t.isa.encode("beq", args, qualification.PC);
+    hf._read_back(row, word, args);
+    t.raises(Host.ValueError, "read back", hf._read_back, (row, word ^ Host.shl(1, 31), args));
+}
+
+public Unit TestChangedEncoderFailsBothWordAndElfChecks(Host.Case t)
+{
+    let row = t.isa.table["addi"];
+    let reference = dialect.Dialect(dict(addi: row));
+    let changed = dialect.Dialect(dict(addi: Host.replace(row, word: row.word ^ 1)));
+    t.raises(Host.ValueError, "addi", qualification._sweep, (reference, reference, changed));
+    t.raises(qualification.ELFMismatch, "", qualification._check_elf,
+             (reference, reference, changed, "addi x14, x0, 8"));
+    t.raises(Host.ValueError, "empty", qualification._sweep,
+             (dialect.Dialect(dict()), reference, changed));
+}
+
+public Unit TestProofsRequireOneMatchingModule(Host.Case t)
+{
+    foreach (let text in ("", "module Elf;", "module Encoding;\nmodule Encoding;"))
+    {
+        t.raises(Host.ValueError, "proof module", hf._prove, ("", bytes(), text.encode()));
+    }
+}
+
+public Unit TestNegativeControlRejectsAnUnrelatedFailureOrSurvival(Host.Case t)
+{
+    let inputs = dict();
+    inputs["encoding.hf"] = hf.HOLDFAST.joinpath("encoding.hf").read_bytes();
+    inputs["proofs/encoding.hf"] = hf.PROOFS.joinpath("encoding.hf").read_bytes();
+    let isa = dialect.Dialect(dict());
+    let mutated = Host.Mock();
+    mutated.call.return_value = 4096;
+    t.enter(Host.patch.object(hf, "_prepare_pure", return_value: (mutated, "test")));
+    let replay = t.enter(Host.patch.object(hf, "_prove"));
+    let args = (Host.Path.cwd(), isa, isa, inputs);
+    replay.side_effect = Host.RuntimeError("compiler unavailable");
+    t.raises(Host.RuntimeError, "compiler unavailable", qualification._controls, args);
+    replay.side_effect = None;
+    t.raises(Host.ValueError, "proof accepted", qualification._controls, args);
+}

@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: Apache-2.0
+module HoldFastTests;
+import Host;
+import hf;
+import dialect;
+import image;
+import assemble_holdfast;
+import support;
+
+public Unit TestExplicitCheckoutRequired(Host.Case t)
+{
+    t.raises(Host.ValueError, "missing HoldFast", hf.with_holdfast, (dialect.Dialect(dict()), t.root));
+}
+
+public Unit TestNativeArgumentConversionRejectsWrapping(Host.Case t)
+{
+    let span = Host.shl(1, 64);
+    hf._check_abi((0, 32, 1, false, false, span - 1));
+    foreach (let value in (-1, span, span + 1, span * span, false))
+    {
+        foreach (let args in ((0, 32, 1, false, false, value), (value, 32, 1, true, false, 0)))
+        {
+            t.raises(dialect.AsmError, "u64", hf._check_abi, Host.single(args));
+        }
+    }
+    t.raises(Host.ValueError, "Boolean", hf._check_abi, Host.single((0, 32, 1, 1, false, 0)));
+}
+
+public Unit TestNativeOperandIsOneVectorAndOneCall(Host.Case t)
+{
+    let (_, slot) = t.isa.table["cjal"].slots;
+    let fields = hf._geometry(slot);
+    t.equal(len(fields), len(slot.pieces) * 3);
+    t.check(len(fields) > 3);
+    t.check(Host.is_(fields, hf._geometry(slot)));
+
+    let spy = Host.Mock(return_value: 3);
+    let selected = hf._NativeDialect(t.isa.table, spy);
+    t.equal(selected._insert_operand(3, slot, -2), 3);
+    spy.assert_called_once_with(fields, 3, Host.shl(1, slot.width), 2, true, true, 2);
+
+    let limit = Host.shl(1, 32);
+    foreach (let item in ((limit, "outside"), (limit + 1, "bit slice")))
+    {
+        let (result, reason) = item;
+        let candidate = Host.replace(selected, pack: Host.Mock(return_value: result));
+        t.raises((dialect.AsmError, Host.ValueError), reason, candidate._insert_operand,
+                 (3, slot, Host.shl(1, 21)));
+    }
+}
+
+public Unit TestSplitJumpFieldsDetectAPermutedImmediate(Host.Case t)
+{
+    let row = t.isa.table["cjal"];
+    let (rd, target) = row.slots;
+    // Rotate bits 1..4. An all-ones value alone cannot distinguish the two layouts.
+    let pieces = list(target.pieces);
+    pieces.remove((24, 21, 4, 1));
+    let changed = Host.replace(target, pieces: tuple(pieces) + ((24, 24, 1, 1), (23, 21, 4, 2)));
+    let altered = Host.replace(row, slots: (rd, changed));
+    let candidate = dialect.Dialect(dict(t.isa.table, cjal: altered));
+    t.raises(Host.ValueError, "cjal", hf.check, (t.isa, candidate, "ret"));
+    t.raises(Host.ValueError, "cjal", hf.check, (t.isa, t.isa, "ret"), dict(native: candidate));
+}
+
+public Unit TestComparisonDetectsSharedFieldErrors(Host.Case t)
+{
+    // Both encoders agree if the shared field plan omits every slice.
+    let table = dialect.Dialect(dict(addi: t.isa.table["addi"]));
+    t.enter(Host.patch.object(dialect.Slot, "_fields", Host.PropertyMock(return_value: tuple())));
+    t.raises(Host.ValueError, "read back", hf.check, (table, table, "ret"));
+}
+
+public Unit TestComparisonDetectsChangedWordsAndRefusals(Host.Case t)
+{
+    let row = t.isa.table["addi"];
+    let (rd, rs, immediate) = row.slots;
+    let unsigned = Host.replace(immediate, signed: false);
+    foreach (let changed in (Host.replace(row, word: row.word ^ 1),
+                             Host.replace(row, slots: (rd, rs, unsigned))))
+    {
+        let candidate = dialect.Dialect(dict(t.isa.table, addi: changed));
+        t.raises(Host.ValueError, "addi", hf.check, (t.isa, candidate, "ret"));
+    }
+}
+
+public Unit TestRequestedEncoderWritesTheElf(Host.Case t)
+{
+    // A distinct legal bit pattern exposes a silent return to the bootstrap dialect.
+    let changed = Host.replace(t.isa.table["addi"], word: 0x1B);
+    let selected = dialect.Dialect(dict(t.isa.table, addi: changed));
+    let source = t.root.joinpath("input.s");
+    let output = t.root.joinpath("out.elf");
+    source.write_bytes("addi x14, x0, 8".encode());
+    let args = list((str(source), "--table", str(Host.TABLE), "-o", str(output),
+                     "--holdfast-root", str(t.root)));
+    foreach (let backend in ("with_holdfast", "with_native"))
+    {
+        let options = if (backend == "with_native") list(Host.single("--native")) else list();
+        let mocks = t.enter(Host.ExitStack());
+        let encoder = mocks.enter_context(Host.patch.object(assemble_holdfast, backend,
+                                                            return_value: selected));
+        output.write_bytes("old".encode());
+        assemble_holdfast.main(args + options);
+        encoder.assert_called_once();
+        let loads = image.read_fixed_loads(output.read_bytes());
+        t.equal(loads.executable_image().word(loads.entry), 0x0080071B);
+        mocks.close();
+    }
+}
+
+public Unit TestInvalidRequestsPreserveInputsAndOutput(Host.Case t)
+{
+    let extra = ((list(("--native", "--prove")), "not allowed"),
+                 (list(), "missing HoldFast toolchain"));
+    support.CheckInvalidRequests(t, assemble_holdfast.main,
+                                 list(("--holdfast-root", str(t.root))), extra);
+}

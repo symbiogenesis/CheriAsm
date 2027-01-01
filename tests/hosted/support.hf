@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+module Support;
+import Host;
+import dialect;
+import json;
+
+public dialect.Dialect LoadSingleRow(Host.Path path, Text name, Host.Any row)
+{
+    let rows = dict();
+    rows[name] = row;
+    let table = dict(header: dict(version: 1, admitted: 1), rows: rows);
+    path.write_text(json.dumps(table), encoding: "utf-8");
+    return dialect.load(path);
+}
+
+// A linked checkout stores its Git directory in a file.
+public Unit RequireCheckout(Host.Case t)
+{
+    let git = Host.ROOT.joinpath(".git");
+    if (!git.is_file() && !git.is_dir()) { t.skip("requires a Git checkout"); }
+}
+
+// Reject malformed requests without creating or overwriting files.
+public Unit CheckInvalidRequests(Host.Case t, Host.Any command, List<Text> options, Host.Any extra)
+{
+    let source = t.root.joinpath("input.s");
+    let table = t.root.joinpath("table.json");
+    let output = t.root.joinpath("out.elf");
+    source.write_bytes("ret".encode());
+    let contents = Host.TABLE.read_bytes();
+    table.write_bytes(contents);
+    let args = list((str(source), "--table", str(table))) + options;
+    let requests = list((
+        (source, list(), "output must differ"),
+        (table, list(), "output must differ"),
+        (output, list(("--section-limit", "0")), "must be positive"),
+        (output, list(("--sec", "16")), "unrecognized arguments")
+    ));
+    foreach (let item in extra) { requests.append((output, item[0], item[1])); }
+    foreach (let existing in (false, true))
+    {
+        if (existing) { output.write_bytes("keep".encode()); }
+        foreach (let request in requests)
+        {
+            let (target, flags, reason) = request;
+            let errors = Host.StringIO();
+            let redirects = t.enter(Host.ExitStack());
+            redirects.enter_context(Host.redirect_stderr(errors));
+            let argv = args + list(("-o", str(target))) + flags;
+            let failure = t.raises(Host.SystemExit, "", command, Host.single(argv));
+            redirects.close();
+            t.equal(failure.code, 2);
+            t.check(Host.contains(errors.getvalue(), reason));
+            t.equal(source.read_bytes(), "ret".encode());
+            t.equal(table.read_bytes(), contents);
+            if (existing) { t.equal(output.read_bytes(), "keep".encode()); }
+            else { t.check(!Host.getattr(output, "exists")()); }
+        }
+    }
+}

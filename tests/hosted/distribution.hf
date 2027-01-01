@@ -1,0 +1,233 @@
+// SPDX-License-Identifier: Apache-2.0
+module Distribution;
+import Host;
+import asm;
+import cli;
+import dialect;
+import image;
+import pin;
+import support;
+import sync;
+import hashlib;
+import json;
+import subprocess;
+import sys;
+
+private Text Revision() { return "a" * 40; }
+
+private Host.Any Modules()
+{
+    return ("pin.py", "image.py", "dialect.py", "asm.py", "__init__.py");
+}
+
+// Create a package and matching inventory independently of the Git exporter.
+private (Host.Path, Host.Path) Snapshot(Host.Path tools, Map<Text, Bytes> contents)
+{
+    let package = tools.joinpath("cheriasm");
+    package.mkdir(parents: true);
+    let manifest = tools.joinpath("cheriasm-pin.json");
+    let files = dict();
+    foreach (let name in contents)
+    {
+        let data = contents[name];
+        package.joinpath(name).write_bytes(data);
+        files[name] = hashlib.sha256(data).hexdigest();
+    }
+    let metadata = dict(repository: pin.REPOSITORY, revision: Revision(), files: files);
+    manifest.write_text(json.dumps(metadata), encoding: "utf-8");
+    return (package, manifest);
+}
+
+private Unit CommandError(Host.Case t, List<Text> command, Text reason)
+{
+    let failed = subprocess.run(command, cwd: Host.ROOT, text: true, capture_output: true, check: false);
+    t.equal(failed.returncode, 2, failed.stderr);
+    t.check(Host.contains(failed.stderr, reason), failed.stderr);
+    t.check(!Host.contains(failed.stderr, "Traceback"), failed.stderr);
+}
+
+public Unit TestDialectsAreIndependent(Host.Case t)
+{
+    let raw = json.loads(Host.TABLE.read_bytes());
+    let first = dialect.load(Host.TABLE);
+    let second = support.LoadSingleRow(t.root.joinpath("small.json"), "add", raw["rows"]["add"]);
+    t.equal(set(second.table), set(("add", "fence")));
+    t.equal(len(first.table), 934);
+    t.raises(dialect.AsmError, "no instruction", asm.Assembler("ret", isa: second).assemble);
+    t.equal(asm.Assembler("ret", isa: first).assemble()[0][0].data, bytes((0x67, 0x80, 0, 0)));
+}
+
+public Unit TestBadTables(Host.Case t)
+{
+    let path = t.root.joinpath("bad.json");
+    let row = json.loads(Host.TABLE.read_bytes())["rows"]["add"];
+    let slots = list(row["slots"]);
+    slots[0] = dict(slots[0], align: 3);
+    let refusals = (
+        ("word", Host.shl(1, 32)),
+        ("mask", 0),
+        ("mask", 0xFFFFFFFF),
+        ("signature", Host.single("reg")),
+        ("requires", Host.single(("ne", "missing", Host.single(0)))),
+        ("requires", Host.single(("unknown", "rd", Host.single(0)))),
+        ("slots", slots)
+    );
+    foreach (let refusal in refusals)
+    {
+        let (field, value) = refusal;
+        let changed = dict(row);
+        changed[field] = value;
+        t.raises(Host.ValueError, "invalid instruction add", support.LoadSingleRow,
+                 (path, "add", changed));
+    }
+    foreach (let invalid in (
+        "{\"header\":{\"version\":1,\"version\":2}}",
+        "{\"header\":{\"version\":2},\"rows\":{}}",
+        "{\"header\":{\"version\":1,\"admitted\":1},\"rows\":{\"fence\":{}}}",
+        "{\"header\":{\"version\":1,\"admitted\":1},\"rows\":{}}"
+    ))
+    {
+        path.write_text(invalid, encoding: "utf-8");
+        t.raises(Host.ValueError, "", dialect.load, Host.single(path));
+    }
+}
+
+public Unit TestSourceExportsAndQuotedComments(Host.Case t)
+{
+    let source = ".globl a, b # c\n.global\td // e\n.data\na: .asciz \"a,#//b\" # c";
+    let unit = asm.Assembler(source, isa: t.isa);
+    t.equal(unit.global_symbols, set(("a", "b", "d")));
+    t.equal(unit.assemble()[0][1].data, "a,#//b\0".encode());
+}
+
+public Unit TestCliWritesOnlyOnSuccess(Host.Case t)
+{
+    let output = t.root.joinpath("test.elf");
+    let command = list((sys.executable, "-B", "-m", "cheriasm", "examples/copy.s",
+                        "--table", str(Host.TABLE), "-o", str(output)));
+    subprocess.run(command, cwd: Host.ROOT, check: true);
+    let contents = output.read_bytes();
+    let loads = image.read_fixed_loads(contents);
+    t.equal(loads.segments[1].data, "CheriAsm\0".encode());
+    CommandError(t, command + list(("--section-limit", "4")), "bounded section size");
+    t.equal(output.read_bytes(), contents);
+}
+
+public Unit TestCliRejectsAmbiguousOptionsAndProtectsInputs(Host.Case t)
+{
+    support.CheckInvalidRequests(t, cli.main, list(), tuple());
+}
+
+public Unit TestSyncCliRejectsShortRevisionBeforeWriting(Host.Case t)
+{
+    let command = list((sys.executable, "scripts/sync.py", str(t.root), "--revision", "abc1234"));
+    CommandError(t, command, "full Git commit ID");
+    t.check(!any(t.root.iterdir()));
+}
+
+public Unit TestOfflinePinRequiresCompleteUnambiguousInventory(Host.Case t)
+{
+    let names = Modules() + Host.single("py.typed");
+    let (package, manifest) = Snapshot(t.root, dict.fromkeys(names, bytes()));
+    let text = manifest.read_text(encoding: "utf-8");
+    t.equal(pin.verify(t.root), Revision());
+
+    package.joinpath("py.typed").write_bytes("changed".encode());
+    t.raises(Host.ValueError, "package differs", pin.verify, Host.single(t.root));
+    package.joinpath("py.typed").write_bytes(bytes());
+    foreach (let key in ("revision", "asm.py"))
+    {
+        let label = "\"" + key + "\":";
+        let duplicate = text.replace(label, label + " \"other\", " + label);
+        manifest.write_text(duplicate, encoding: "utf-8");
+        t.raises(Host.ValueError, "duplicate key", pin.verify, Host.single(t.root));
+    }
+
+    package.joinpath("asm.py").unlink();
+    let data = json.loads(text);
+    data["files"].pop("asm.py");
+    manifest.write_text(json.dumps(data), encoding: "utf-8");
+    t.raises(Host.ValueError, "package differs", pin.verify, Host.single(t.root));
+}
+
+public Unit TestVerifiedPathsCopyCompleteSnapshots(Host.Case t)
+{
+    let modules = Modules() + Host.single("__main__.py");
+    foreach (let version in ("old", "typed"))
+    {
+        let names = if (version == "old") modules else Host.single("py.typed") + modules;
+        let tools = t.root.joinpath(version);
+        let contents = dict();
+        foreach (let name in names) { contents[name] = name.encode(); }
+        let (package, manifest) = Snapshot(tools, contents);
+        package.joinpath("__pycache__").mkdir();
+
+        let paths = pin.verified_paths(tools);
+        let expected = list(Host.single(manifest));
+        foreach (let name in sorted(names)) { expected.append(package.joinpath(name)); }
+        t.equal(paths, tuple(expected));
+        let copy = tools.joinpath("copy");
+        foreach (let path in paths)
+        {
+            let target = copy.joinpath(path.relative_to(tools));
+            target.parent.mkdir(parents: true, exist_ok: true);
+            target.write_bytes(path.read_bytes());
+        }
+        t.equal(pin.verify(copy), Revision());
+        copy.joinpath("cheriasm", names[0]).write_bytes("changed".encode());
+        t.raises(Host.ValueError, "package differs", pin.verified_paths, Host.single(copy));
+    }
+}
+
+public Unit TestPinOnlyWorksWithoutAnInstallOrACachedPackage(Host.Case t)
+{
+    support.RequireCheckout(t);
+    let revision = sync.git("rev-parse", "HEAD").decode().strip();
+    let command = (sys.executable, "-I", str(Host.ROOT.joinpath("scripts/sync.py")),
+                   str(t.root), "--revision", revision, "--pin-only");
+    subprocess.run(command, cwd: t.root, check: true);
+    let manifest = t.root.joinpath("cheriasm-pin.json");
+    t.equal(tuple(t.root.iterdir()), Host.single(manifest));
+    let original = manifest.read_bytes();
+    let data = json.loads(original);
+    t.equal(data["revision"], revision);
+    t.check(Host.contains(data["files"], "py.typed"));
+    sync.sync(t.root, revision, check: true, pin_only: true);
+
+    manifest.write_bytes("{}\n".encode());
+    t.raises(Host.ValueError, "Git blobs", sync.sync, (t.root, revision),
+             dict(check: true, pin_only: true));
+    t.equal(manifest.read_bytes(), "{}\n".encode());
+    sync.sync(t.root, revision, pin_only: true);
+    sync.sync(t.root, revision);
+    t.equal(manifest.read_bytes(), original);
+    t.equal(pin.verify(t.root), revision);
+    let local = t.root.joinpath("cheriasm/asm.py");
+    local.write_bytes("local change".encode());
+    sync.sync(t.root, revision, pin_only: true);
+    t.equal(local.read_bytes(), "local change".encode());
+}
+
+public Unit TestSnapshotChecksMembershipAndGitBlobs(Host.Case t)
+{
+    support.RequireCheckout(t);
+    let revision = sync.git("rev-parse", "HEAD").decode().strip();
+    sync.sync(t.root, revision);
+    sync.sync(t.root, revision, check: true);
+    t.equal(pin.verify(t.root), revision);
+    let package = t.root.joinpath("cheriasm");
+    let extra = package.joinpath("extra.py");
+    extra.write_bytes(bytes());
+    t.raises(Host.ValueError, "package differs", pin.verify, Host.single(t.root));
+    extra.unlink();
+    let local = package.joinpath("asm.py");
+    local.write_bytes("changed".encode());
+    t.raises(Host.ValueError, "package differs", sync.sync, (t.root, revision));
+    t.equal(local.read_bytes(), "changed".encode());
+    let manifest = t.root.joinpath("cheriasm-pin.json");
+    let data = json.loads(manifest.read_bytes());
+    data["files"]["asm.py"] = hashlib.sha256(local.read_bytes()).hexdigest();
+    manifest.write_text(json.dumps(data), encoding: "utf-8");
+    t.equal(pin.verify(t.root), revision);
+    t.raises(Host.ValueError, "Git blobs", sync.sync, (t.root, revision), dict(check: true));
+}
