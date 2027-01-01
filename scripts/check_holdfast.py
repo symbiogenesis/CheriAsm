@@ -28,7 +28,7 @@ lazy from scripts import qualify_holdfast
 
 PROOFS = SCRIPTS.parent / "tests/proofs"
 EXAMPLES = SCRIPTS.parent / "examples"
-THEOREMS = ("fit_spec", "insert_spec", "insert_fields", "insert_bound")
+THEOREMS = ("fit_spec", "unsigned_width", "insert_spec", "insert_fields", "insert_bound")
 PC = 0x8000_18E0
 COMMAND_ERRORS = (OSError, RuntimeError, ValueError, dialect.AsmError, subprocess.SubprocessError)
 
