@@ -18,8 +18,8 @@ Use these checks when you change the bindings or their inputs.
 
 ## Prerequisites
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/0f9243480a2cdd1ed988f92738842f195b56ee5c)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/0f9243480a2cdd1ed988f92738842f195b56ee5c/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/5b6cc5a2e5b05e3ed40c17df49ccb700a1063332)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/5b6cc5a2e5b05e3ed40c17df49ccb700a1063332/tools/README.md#native-tooling).
 The scripts import Python code from that checkout. Use HoldFast's pinned
 Python 3.15.3. On Windows, the generator runs the native parsers in WSL
 automatically. On Linux or inside WSL, use HoldFast's locked Python
