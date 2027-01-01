@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+expected_trace = [
+    "branch-round-trip", "unaligned", "short-vector", "comment", "comma", "decoded",
+    "escaped-bytes", "tokenized", "token-classes", "bad-tag", "bad-state",
+]
+
+# Pass alignment 1 to Fit, allowing an odd displacement.
+[mutation]
+function = "Pack"
+edits = [{ before = "alignment", after = "1u64", occurrence = 3 }]

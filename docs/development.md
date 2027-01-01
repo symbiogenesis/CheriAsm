@@ -110,9 +110,9 @@ Ruff checks annotations, imports, API usage and common correctness issues.
 Run `uv run --locked ruff format` to apply formatting. All ty rules are errors.
 Both tools use the minimum Python version from [`pyproject.toml`](../pyproject.toml).
 
-The last command checks the generated bindings, runs the hosted API and
-tooling tests, then runs the native manifest with proof replay and mutation
-testing. See [testing with HoldFast](holdfast.md#run-the-tests) for smaller
+The last command checks the generated bindings and runs the hosted API
+and tooling tests, the span client and the native manifest with proof replay
+and mutation testing. See [testing with HoldFast](holdfast.md#run-the-tests) for smaller
 checks and [binding generation](holdfast.md#regenerate-or-compare-the-bindings)
 to update generated files. Run the [pure proof and native comparison](holdfast.md#compare-native-packing)
 when changing the encoder, and [qualify both downstream tables](qualification.md)

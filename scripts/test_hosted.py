@@ -29,7 +29,7 @@ if __name__ == "__main__":
 from cheriasm import __main__ as cli
 from cheriasm import _encoding as encoding
 from cheriasm import asm, dialect, image, pin
-from scripts import assemble_holdfast, sync
+from scripts import assemble_holdfast, sync, test_spans
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
 from scripts import qualify_holdfast as qualification
@@ -171,13 +171,21 @@ def main() -> None:
     modules = {p.stem: p for p in sorted(SUITES.glob("*.hf"))}
     helpers = modules.pop("support", None)
     selected = args.suite or list(modules)
-    if not selected or set(selected) - modules.keys():
-        parser.error(f"available suites are {sorted(modules)}")
+    if args.all:
+        selected.append("spans")
+    available = {*modules, "spans"}
+    if not selected or set(selected) - available:
+        parser.error(f"available suites are {sorted(available)}")
     passed = skipped = 0
     with TemporaryDirectory() as folder:
         output = Path(folder)
-        support = _load(helpers, root, output, None) if helpers else None
+        support = _load(helpers, root, output, None) if helpers and selected != ["spans"] else None
         for name in selected:
+            if name == "spans":
+                sys.stdout.flush()
+                test_spans.run(root)
+                passed += 1
+                continue
             module = _load(modules[name], root, output, support)
             tests = [fn for key, fn in vars(module).items() if key.startswith("Test")]
             if not tests:
