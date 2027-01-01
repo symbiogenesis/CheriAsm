@@ -2,6 +2,16 @@
 module Dialect;
 import Host;
 
+public Text Diagnostic(Text detail, Maybe<Text> source, Maybe<Int> line)
+{
+    if (source == None)
+    {
+        return if (line == None) detail else "line {}: {}".format(line, detail);
+    }
+    if (line == None) { return "{}: {}".format(source, detail); }
+    return "{}:{}: {}".format(source, line, detail);
+}
+
 // Declaration order supplies the one-based tags consumed by SlotKinds.
 // Empty labels use the operand's table name in diagnostics.
 public Map<Text, Text> Kinds()
@@ -9,6 +19,24 @@ public Map<Text, Text> Kinds()
     return dict(reg: "register", vreg: "vector register", vm: "vector mask",
                 csr: "CSR address", scr: "special capability register",
                 imm: "", sym: "displacement", mem: "", mem0: "", index: "", v0: "");
+}
+
+public Map<Text, Int> Tags()
+{
+    let Map<Text, Int> tags = dict();
+    foreach (let name in Host.KINDS) { tags[name] = len(tags) + 1; }
+    return tags;
+}
+
+public Map<Text, Host._Items<Text>> Shapes()
+{
+    let Map<Text, Host._Items<Text>> shapes = dict();
+    foreach (let pair in Host._TAGS.items())
+    {
+        let (name, tag) = pair;
+        shapes[name] = SlotKinds(tag);
+    }
+    return shapes;
 }
 
 // A zero entry terminates a bank. Preserve declaration order for ABI names.
@@ -139,24 +167,54 @@ public Unit Validate(Host.Row row)
     }
 }
 
-// Decode each row only through the host's strict JSON shape and scalar checks.
+// Narrow the JSON tree one level at a time. Booleans must never pass as integers.
+private Map<Text, Host.Value> ObjectFields(Host.Value value)
+{
+    if (!isinstance(value, dict)) { Host._invalid("expected a JSON object"); }
+    return value;
+}
+
+private List<Host.Value> ArrayItems(Host.Value value)
+{
+    if (!isinstance(value, list)) { Host._invalid("expected a JSON array"); }
+    return value;
+}
+
+private Text ReadText(Host.Value value)
+{
+    if (!isinstance(value, str)) { Host._expected(value, str); }
+    return value;
+}
+
+private bool ReadBool(Host.Value value)
+{
+    if (!isinstance(value, bool)) { Host._expected(value, bool); }
+    return value;
+}
+
+private Int ReadInt(Host.Value value)
+{
+    if (!isinstance(value, int) || isinstance(value, bool)) { Host._expected(value, int); }
+    return value;
+}
+
 private Host.Slot DecodeSlot(Host.Value value)
 {
-    let item = Host._object(value);
-    let kind = Host._scalar(item["kind"], str);
-    let name = Host._scalar(item["name"], str);
-    let width = Host._scalar(item["width"], int);
-    let signed = Host._scalar(item["signed"], bool);
-    let align = Host._scalar(item["align"], int);
+    let item = ObjectFields(value);
+    let kind = ReadText(item["kind"]);
+    let name = ReadText(item["name"]);
+    let width = ReadInt(item["width"]);
+    let signed = ReadBool(item["signed"]);
+    let align = ReadInt(item["align"]);
     var List<Host._Piece> pieces = list();
-    foreach (let part in Host._array(item["pieces"]))
+    foreach (let part in ArrayItems(item["pieces"]))
     {
         // Unpacking probes at most five values. Check each scalar before
         // reporting a length error, including the first surplus coordinate.
         let List<Int> coordinates = list();
-        foreach (let index in Host._array(part))
+        foreach (let index in ArrayItems(part))
         {
-            coordinates.append(Host._scalar(index, int));
+            coordinates.append(ReadInt(index));
             if (len(coordinates) > 4) { break; }
         }
         let (hi, lo, top, bottom) = coordinates;
@@ -167,31 +225,31 @@ private Host.Slot DecodeSlot(Host.Value value)
 
 private Host.Require DecodeGuard(Host.Value value, Text guard)
 {
-    let (kind, operand, values) = Host._array(value);
-    let mode = Host._scalar(kind, str);
-    let name = Host._scalar(operand, str);
+    let (kind, operand, values) = ArrayItems(value);
+    let mode = ReadText(kind);
+    let name = ReadText(operand);
     var List<Int> choices = list();
-    foreach (let choice in Host._array(values)) { choices.append(Host._scalar(choice, int)); }
+    foreach (let choice in ArrayItems(values)) { choices.append(ReadInt(choice)); }
     return Host.Require(mode, name, tuple(choices), guard);
 }
 
 public Host.Row DecodeRow(Host.Value value)
 {
-    let item = Host._object(value);
-    let guard = Host._scalar(item["guard"], str);
-    let ctor = Host._scalar(item["ctor"], str);
-    let site = Host._scalar(item["site"], str);
-    let word = Host._scalar(item["word"], int);
-    let mask = Host._scalar(item["mask"], int);
+    let item = ObjectFields(value);
+    let guard = ReadText(item["guard"]);
+    let ctor = ReadText(item["ctor"]);
+    let site = ReadText(item["site"]);
+    let word = ReadInt(item["word"]);
+    let mask = ReadInt(item["mask"]);
     var List<Text> signature = list();
-    foreach (let kind in Host._array(item["signature"]))
+    foreach (let kind in ArrayItems(item["signature"]))
     {
-        signature.append(Host._scalar(kind, str));
+        signature.append(ReadText(kind));
     }
     var List<Host.Slot> slots = list();
-    foreach (let field in Host._array(item["slots"])) { slots.append(DecodeSlot(field)); }
+    foreach (let field in ArrayItems(item["slots"])) { slots.append(DecodeSlot(field)); }
     var List<Host.Require> guards = list();
-    foreach (let condition in Host._array(item["requires"]))
+    foreach (let condition in ArrayItems(item["requires"]))
     {
         guards.append(DecodeGuard(condition, guard));
     }
@@ -202,15 +260,15 @@ public Host.Row DecodeRow(Host.Value value)
 
 public (Int, Int, Map<Text, Host.Value>) Header(Host.Value decoded)
 {
-    let raw = Host._object(decoded);
-    let header = Host._object(raw["header"]);
-    let rows = Host._object(raw["rows"]);
-    return (Host._scalar(header["version"], int), Host._scalar(header["admitted"], int), rows);
+    let raw = ObjectFields(decoded);
+    let header = ObjectFields(raw["header"]);
+    let rows = ObjectFields(raw["rows"]);
+    return (ReadInt(header["version"]), ReadInt(header["admitted"]), rows);
 }
 
-public Host.Dialect DecodeTable(Host.Path path, Int version, Int admitted,
-                                Map<Text, Host.Value> rows)
+public Host.Dialect DecodeTable(Host.Path path, Host.Value decoded)
 {
+    let (version, admitted, rows) = Host._header(path, decoded);
     let error = Host._encoding.TableHeader(max(version, 0), max(admitted, 0), len(rows),
                                            Host._contains(rows, "fence"));
     if (error == 1)
@@ -347,6 +405,11 @@ public Int Displacement(Int target, Int pc)
     return Signed(Host._encoding.Displacement(target < 0, abs(target), pc < 0, abs(pc)));
 }
 
+public Int AddressPlan(Int delta, bool strict)
+{
+    return Host._encoding.Address(delta < 0, abs(delta), strict);
+}
+
 public Int InsertOperand(Int word, Host.Slot slot, Int operand)
 {
     let span = slot._span;
@@ -386,6 +449,9 @@ public Int Encode(Host.Dialect isa, Text mnemonic, Host._Operands operands, Int 
         if (len(row._guards) != 0) { CheckGuards(row, mnemonic, slot, operand); }
         word = isa._insert_operand(word, slot, operand);
     }
-    if (word < 0 || word >= 4_294_967_296) { Host._overflow(mnemonic, word); }
+    if (word < 0 || word >= 4_294_967_296)
+    {
+        Host._overflow("{} encoded outside 32 bits: {:#x}".format(mnemonic, word));
+    }
     return word;
 }

@@ -28,10 +28,7 @@ class AsmError(Exception):
         self.detail = detail
         self.source = source
         self.line = line
-        location = source
-        if line is not None:
-            location = f"{source}:{line}" if source is not None else f"line {line}"
-        super().__init__(f"{location}: {detail}" if location is not None else detail)
+        super().__init__(_dialect.Diagnostic(detail, source, line))
 
 
 def _invalid(detail: str) -> Never:
@@ -42,8 +39,8 @@ def _fail(error: AsmError) -> Never:
     raise error
 
 
-def _overflow(mnemonic: str, word: int) -> Never:
-    raise AssertionError(f"{mnemonic} encoded outside 32 bits: {word:#x}")
+def _overflow(message: str) -> Never:
+    raise AssertionError(message)
 
 
 def _integer(value: object) -> bool:
@@ -121,8 +118,8 @@ CSRS: Final = _bank(_encoding.ControlRegister)
 SCRS: Final = _bank(_encoding.SpecialRegister)
 ABI_NAMES: Final = tuple(_bank(_encoding.AbiRegister))
 KINDS: Final = _dialect.Kinds()
-_TAGS: Final = frozendict((kind, index) for index, kind in enumerate(KINDS, start=1))
-_SHAPES: Final = frozendict((spec, _slot_kinds(tag)) for spec, tag in _TAGS.items())
+_TAGS: Final = frozendict(_dialect.Tags())
+_SHAPES: Final = frozendict(_dialect.Shapes())
 
 # Only immutable results are cached. Failed field checks leave no entry.
 _slot_start = lru_cache(maxsize=512)(_dialect.SlotStart)
@@ -156,7 +153,7 @@ class Dialect:
         return _load_plan(bits)
 
     def _address_plan(self, delta: int, strict: bool) -> int:
-        return _encoding.Address(delta < 0, abs(delta), strict)
+        return _dialect.AddressPlan(delta, strict)
 
     def _insert_operand(self, word: int, slot: Slot, operand: int) -> int:
         return _dialect.InsertOperand(word, slot, operand)
@@ -166,23 +163,8 @@ class Dialect:
         return _dialect.Encode(self, mnemonic, operands, pc)
 
 
-def _object(value: Value) -> dict[str, Value]:
-    if not isinstance(value, dict):
-        raise ValueError("expected a JSON object")
-    return value
-
-
-def _array(value: Value) -> list[Value]:
-    if not isinstance(value, list):
-        raise ValueError("expected a JSON array")
-    return value
-
-
-def _scalar[T](value: object, expected: type[T]) -> T:
-    # JSON true and false must never stand in for integers.
-    if not isinstance(value, expected) or (expected is int and isinstance(value, bool)):
-        raise ValueError(f"expected {expected.__name__}, got {type(value).__name__}")
-    return value
+def _expected(value: Value, expected: type) -> Never:
+    raise ValueError(f"expected {expected.__name__}, got {type(value).__name__}")
 
 
 def _row(path: Path, name: str, value: Value) -> Row:
@@ -192,11 +174,13 @@ def _row(path: Path, name: str, value: Value) -> Row:
         raise ValueError(f"{path}: invalid instruction {name}: {error}") from error
 
 
-def load(path: Path) -> Dialect:
-    """Load one versioned instruction set independently of other assemblers."""
-    decoded = _json.load(path)
+def _header(path: Path, decoded: Value) -> tuple[int, int, dict[str, Value]]:
     try:
-        version, admitted, rows = _dialect.Header(decoded)
+        return _dialect.Header(decoded)
     except (ValueError, KeyError) as error:
         raise ValueError(f"{path} has an invalid dialect header") from error
-    return _dialect.DecodeTable(path, version, admitted, rows)
+
+
+def load(path: Path) -> Dialect:
+    """Load one versioned instruction set independently of other assemblers."""
+    return _dialect.DecodeTable(path, _json.load(path))
