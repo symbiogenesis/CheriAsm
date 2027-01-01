@@ -1,0 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+module InvalidBranchIndex;
+
+// A fifth piece cannot be read from a four-piece B-format displacement.
+public definition u64 BadIndex(Vec<u64, 4> fields) =>
+    At(fields, FSucc(FSucc(FSucc(FSucc(FZero<0>())))));

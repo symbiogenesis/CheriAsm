@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+module BranchReader;
+
+// In ascending bit order the displacement supplies [4:1, 10:5, 11, 12].
+// The B-format word stores them at [8, 25, 7, 31] respectively. Keep
+// these four fields together and require every selector to have bound 4.
+private definition Vec<u64, 4> Chunks(u64 lo, u64 mid, u64 extra, u64 sign) =>
+    VCons(lo, VCons(mid, VCons(extra, VCons(sign, VNil<u64>()))));
+
+private definition u64 Chunk(Vec<u64, 4> fields, Fin<4> index) => At(fields, index);
+
+private definition Vec<u64, 4> ToBranchOrder(Vec<u64, 4> fields) =>
+    Chunks(Chunk(fields, FSucc(FSucc(FZero<1>()))),
+           Chunk(fields, FZero<3>()),
+           Chunk(fields, FSucc(FZero<2>())),
+           Chunk(fields, FSucc(FSucc(FSucc(FZero<0>())))));
+
+private definition Vec<u64, 4> FromBranchOrder(Vec<u64, 4> fields) =>
+    Chunks(Chunk(fields, FSucc(FZero<2>())),
+           Chunk(fields, FSucc(FSucc(FZero<1>()))),
+           Chunk(fields, FZero<3>()),
+           Chunk(fields, FSucc(FSucc(FSucc(FZero<0>())))));
+
+// Reconstruct from the four chunks in displacement order, with zero
+// in bit 0. This specification is erased before C lowering.
+private definition u64 Displacement(Vec<u64, 4> fields) =>
+    Chunk(fields, FZero<3>()).WrappingShiftLeft(1usize) |
+    Chunk(fields, FSucc(FZero<2>())).WrappingShiftLeft(5usize) |
+    Chunk(fields, FSucc(FSucc(FZero<1>()))).WrappingShiftLeft(11usize) |
+    Chunk(fields, FSucc(FSucc(FSucc(FZero<0>())))).WrappingShiftLeft(12usize);
+
+// Decode without referring to the encoder's field table or using Insert.
+public u64 ReadBranch(u64 word)
+    ~> none
+    ensures result == Displacement(FromBranchOrder(Chunks(
+        word.ShiftRight(7usize) & 1u64,
+        word.ShiftRight(8usize) & 15u64,
+        word.ShiftRight(25usize) & 63u64,
+        word.ShiftRight(31usize) & 1u64)))
+{
+    let lo = word.ShiftRight(8usize) & 15u64;
+    let mid = word.ShiftRight(25usize) & 63u64;
+    let extra = word.ShiftRight(7usize) & 1u64;
+    let sign = word.ShiftRight(31usize) & 1u64;
+    return lo.WrappingShiftLeft(1usize) | mid.WrappingShiftLeft(5usize) |
+           extra.WrappingShiftLeft(11usize) | sign.WrappingShiftLeft(12usize);
+}
+
+public lemma BranchRoundTrip(u64 lo, u64 mid, u64 extra, u64 sign)
+    ensures ToBranchOrder(Chunks(lo, mid, extra, sign)) == Chunks(extra, lo, mid, sign)
+    ensures FromBranchOrder(ToBranchOrder(Chunks(lo, mid, extra, sign))) ==
+            Chunks(lo, mid, extra, sign)
+proof
+{
+    let fields = Chunks(lo, mid, extra, sign);
+    assert ToBranchOrder(fields) == Chunks(extra, lo, mid, sign);
+    assert FromBranchOrder(ToBranchOrder(fields)) == fields;
+}
