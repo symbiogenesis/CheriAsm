@@ -4,6 +4,7 @@ include examples/*.s examples/*.json
 include scripts/qualify_holdfast.py scripts/generate_holdfast.py
 include scripts/sync.py scripts/check_holdfast.py scripts/assemble_holdfast.py
 include scripts/_sync.py scripts/_comparison.py scripts/_qualification.py
+include scripts/_runner.py scripts/_span_test.py
 include scripts/test_hosted.py scripts/test_spans.py holdfast.tests.toml
 include scripts/holdfast-revision scripts/bindings.hf
 include src/holdfast/*.hf

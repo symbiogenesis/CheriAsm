@@ -17,7 +17,13 @@ from typing import Never, cast
 SCRIPTS = Path(__file__).resolve().parent
 HOLDFAST = SCRIPTS.parent / "src/holdfast"
 PACKAGE = SCRIPTS.parent / "src/cheriasm"
-SCRIPT_HOSTS = {"sync": "sync", "comparison": "check_holdfast", "qualification": "qualify_holdfast"}
+SCRIPT_HOSTS = {
+    "sync": "sync",
+    "comparison": "check_holdfast",
+    "qualification": "qualify_holdfast",
+    "runner": "test_hosted",
+    "span_test": "test_spans",
+}
 HOSTED = {
     "asm": "asm",
     "dialect": "dialect",

@@ -1,0 +1,48 @@
+// SPDX-License-Identifier: Apache-2.0
+module ToolingTests;
+import Host;
+import hf;
+import json;
+import span_test;
+import subprocess;
+
+private Host.Any Result(Host.Any events)
+{
+    return Host.Mock(returncode: 0, stdout: bytes(), stderr: json.dumps(events).encode());
+}
+
+public Unit TestSpanFailuresRequireMatchingTraces(Host.Case t)
+{
+    t.enter(Host.patch.object(hf, "_native_compiler", return_value: "cc"));
+    let run = t.enter(Host.patch.object(subprocess, "run"));
+    let candidate = Host.Mock();
+    candidate.lower.return_value.c_source = "";
+    let labels = list(("first", "unaligned"));
+    let args = (t.root, candidate, "", labels);
+    let clean = Result((("first", true), ("unaligned", true)));
+    let missed = Result((("first", true), ("unaligned", false)));
+
+    run.side_effect = (None, clean, None, clean);
+    t.equal(span_test.Observe(t.root, candidate, "", labels), None);
+    run.side_effect = (None, missed, None, missed);
+    t.equal(span_test.Observe(t.root, candidate, "", labels), "unaligned");
+    run.side_effect = (None, clean, None, missed);
+    t.raises(Host.ValueError, "failures differ", span_test.Observe, args);
+    run.side_effect = (None, Result((("unaligned", false), ("first", true))));
+    t.raises(Host.ValueError, "unexpected span output", span_test.Observe, args);
+    run.side_effect = (None, Host.Mock(returncode: 1, stderr: "crash".encode()));
+    t.raises(Host.RuntimeError, "span client failed.*crash", span_test.Observe, args);
+}
+
+public Unit TestMutationRequiresTheIntendedObservation(Host.Case t)
+{
+    foreach (let failure in ((false, "runtime", "unaligned"), (true, "proof", "unaligned"),
+                              (true, "runtime", "comment")))
+    {
+        let (passed, detection, detail) = failure;
+        let mutant = dict(detection: detection, detail: detail);
+        let report = dict(passed: passed, detail: "", mutants: Host.single(mutant));
+        t.raises(Host.AssertionError, "misaligned-displacement", span_test.CheckMutation,
+                 Host.single(report));
+    }
+}

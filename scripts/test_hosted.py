@@ -28,7 +28,7 @@ if __name__ == "__main__":
 from cheriasm import __main__ as cli
 from cheriasm import _encoding as encoding
 from cheriasm import asm, dialect, image, pin
-from scripts import assemble_holdfast, sync, test_spans
+from scripts import _runner, _span_test, assemble_holdfast, sync, test_spans
 from scripts import check_holdfast as hf
 from scripts import generate_holdfast as generate
 from scripts import qualify_holdfast as qualification
@@ -97,6 +97,7 @@ HOST = SimpleNamespace(
     TABLE=TABLE,
     Path=Path,
     ValueError=ValueError,
+    AssertionError=AssertionError,
     RuntimeError=RuntimeError,
     SystemExit=SystemExit,
     Mock=Mock,
@@ -129,6 +130,7 @@ IMPORTS = {
     "generate": generate,
     "qualification": qualification,
     "sync": sync,
+    "span_test": _span_test,
     "sys": sys,
     "json": json,
     "tomllib": tomllib,
@@ -141,6 +143,25 @@ IMPORTS = {
 
 def _load(path: Path, root: Path, output: Path, support: ModuleType | None) -> ModuleType:
     return generate.load_hosted(path, root, output, dict(IMPORTS, support=support))
+
+
+_run_spans = test_spans.run
+_members = vars
+_invalid = generate._invalid
+
+
+def _run_case(label: str, test: Callable[[Case], object]) -> bool:
+    try:
+        with ExitStack() as stack:
+            if test(Case(stack)) is not None:
+                raise AssertionError("hosted cases must return Unit")
+    except Skip as exc:
+        sys.stdout.write(f"SKIP {label} {exc}\n")
+        return False
+    except Exception as error:
+        error.add_note(f"Hosted case {label}")
+        raise
+    return True
 
 
 def main() -> None:
@@ -156,52 +177,8 @@ def main() -> None:
     hf._checked_revision(root, (ROOT / "scripts/holdfast-revision").read_bytes())
     if args.all:
         generate.check_checkout(root)
-    modules = {p.stem: p for p in sorted(SUITES.glob("*.hf"))}
-    helpers = modules.pop("support", None)
-    selected = args.suite or list(modules)
-    if args.all:
-        selected.append("spans")
-    available = {*modules, "spans"}
-    if not selected or set(selected) - available:
-        parser.error(f"available suites are {sorted(available)}")
-    passed = skipped = 0
     with TemporaryDirectory() as folder:
-        output = Path(folder)
-        support = _load(helpers, root, output, None) if helpers and selected != ["spans"] else None
-        for name in selected:
-            if name == "spans":
-                sys.stdout.flush()
-                test_spans.run(root)
-                passed += 1
-                continue
-            module = _load(modules[name], root, output, support)
-            tests = [fn for key, fn in vars(module).items() if key.startswith("Test")]
-            if not tests:
-                raise ValueError(f"no hosted tests in {name}")
-            for test in tests:
-                try:
-                    with ExitStack() as stack:
-                        if test(Case(stack)) is not None:
-                            raise AssertionError("hosted cases must return Unit")
-                except Skip as exc:
-                    skipped += 1
-                    sys.stdout.write(f"SKIP {name}.{test.__name__} {exc}\n")
-                except Exception as error:
-                    error.add_note(f"Hosted case {name}.{test.__name__}")
-                    raise
-                else:
-                    passed += 1
-            sys.stdout.write(f"{name} ran {len(tests)} cases\n")
-    sys.stdout.write(f"{passed} passed, {skipped} skipped\n")
-    if args.all:
-        # tools/run.py forwards Windows arguments unchanged to WSL from the HoldFast root.
-        manifest = (ROOT / "holdfast.tests.toml").relative_to(root, walk_up=True).as_posix()
-        sys.stdout.flush()
-        subprocess.run(
-            [sys.executable, "-B", "tools/run.py", "holdfast", "test", manifest, "--all"],
-            cwd=root,
-            check=True,
-        )
+        _runner.Run(parser, root, Path(folder), args.suite, args.all)
 
 
 if __name__ == "__main__":
