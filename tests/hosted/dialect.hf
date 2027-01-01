@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+module DialectTests;
+import Host;
+import asm;
+import dialect;
+import json;
+import support;
+
+// One aligned signed displacement reserves instruction bits 0 and 1.
+// Arrays here cross a JSON boundary, so tuples describe the table rows.
+private Map<Text, Host.Any> Target()
+{
+    return dict(kind: "sym", name: "target", width: 3, signed: true, align: 2,
+        pieces: Host.single((1, 0, 2, 1)));
+}
+
+private dialect.Dialect Load(Host.Case t, Map<Text, Host.Any> fields)
+{
+    let row = dict(ctor: "BRANCH", site: "branch.sail", word: 0, mask: 0xFFFFFFFC,
+        signature: Host.single("sym"), slots: Host.single(Target()), guard: "");
+    row["requires"] = tuple();
+    row.update(fields);
+    return support.LoadSingleRow(t.root.joinpath("table.json"), "branch", row);
+}
+
+private Unit Reject(Host.Case t, Map<Text, Host.Any> fields, Text reason)
+{
+    t.raises(Host.ValueError, reason, Load, (t, fields));
+}
+
+public Unit TestHeaderErrorPriority(Host.Case t)
+{
+    let path = t.root.joinpath("table.json");
+    foreach (let example in (
+        (-1, 0, "requires dialect table version 1"),
+        (2, 1, "requires dialect table version 1"),
+        (1, -1, "inconsistent instruction count"),
+        (1, 2, "inconsistent instruction count"),
+        (1, 1, "generated fence duplicates")))
+    {
+        let (version, count, reason) = example;
+        let header = dict(version: version, admitted: count);
+        path.write_text(json.dumps(dict(header: header, rows: dict(fence: dict()))),
+            encoding: "utf-8");
+        t.raises(Host.ValueError, reason, dialect.load, Host.single(path));
+    }
+}
+
+public Unit TestPieceChecksCoordinatesBeforeReportingLength(Host.Case t)
+{
+    foreach (let piece in (Host.single(false), (1, 0, 2, 1, false)))
+    {
+        let slot = dict(Target(), pieces: Host.single(piece));
+        Reject(t, dict(slots: Host.single(slot)), "expected int");
+    }
+}
+
+public Unit TestFenceMatchesOnlyAuthoredPattern(Host.Case t)
+{
+    let isa = Load(t, dict());
+    let row = isa.table["fence"];
+    foreach (let pred in 0..16)
+    {
+        foreach (let succ in 0..16)
+        {
+            let expected = Host.shl(pred, 24) | Host.shl(succ, 20) | 15;
+            t.equal(isa.encode("fence", list((pred, succ)), 0), expected);
+            t.check(dialect.matches_encoding(row, expected));
+        }
+    }
+    foreach (let bit in list(range(20)) + list(range(28, 33)))
+    {
+        t.check(!dialect.matches_encoding(row, 15 ^ Host.shl(1, bit)));
+    }
+    t.check(!dialect.matches_encoding(row, 15 - Host.shl(1, 32)));
+}
+
+public Unit TestRowChecksPrecedeFieldErrors(Host.Case t)
+{
+    let unnamed = dict(Target(), name: "", width: 0);
+    let duplicate = dict(Target(), align: -1);
+    foreach (let pair in (
+        (dict(word: -1), "invalid fixed bits"),
+        (dict(word: 1), "invalid fixed bits"),
+        (dict(mask: -1), "invalid fixed bits"),
+        (dict(mask: Host.shl(1, 32)), "invalid fixed bits"),
+        (dict(mask: 0xFFFFFFFF, signature: Host.single("unknown"), slots: tuple()),
+            "operand signature"),
+        (dict(slots: Host.single(unnamed)), "ambiguous operand name"),
+        (dict(slots: (Target(), duplicate), signature: ("sym", "sym")), "ambiguous operand name")))
+    {
+        Reject(t, pair[0], pair[1]);
+    }
+    foreach (let condition in (
+        ("other", "target", Host.single(2)),
+        ("in", "missing", Host.single(2)),
+        ("ne", "target", tuple())))
+    {
+        let fields = dict();
+        fields["requires"] = Host.single(condition);
+        Reject(t, fields, "invalid operand constraint");
+    }
+}
+
+public Unit TestMalformedFieldsHaveInstructionContext(Host.Case t)
+{
+    let malformed = dict();
+    malformed["requires"] = dict();
+    let boolean = dict();
+    boolean["requires"] = Host.single(("ne", "target", Host.single(false)));
+    foreach (let fields in (
+        dict(ctor: 1), dict(site: None), dict(guard: list()), malformed, boolean,
+        dict(slots: Host.single(dict(Target(), pieces: Host.single((1, false, 2, 1))))),
+        dict(slots: Host.single(dict(Target(), pieces: Host.single((1, 0, 2))))),
+        dict(slots: Host.single(dict(Target(), signed: 1))),
+        dict(slots: dict(), signature: "", mask: 0xFFFFFFFF)))
+    {
+        Reject(t, fields, "invalid instruction branch");
+    }
+}
+
+public Unit TestSharedSlotGeometryPreservesNameChecks(Host.Case t)
+{
+    Load(t, dict());
+    foreach (let name in ("target", ""))
+    {
+        let other = dict(Target(), name: name, pieces: Host.single((3, 2, 2, 1)));
+        Reject(t, dict(mask: 0xFFFFFFF0, slots: (Target(), other), signature: ("sym", "sym")),
+            "ambiguous operand");
+    }
+}
+
+public Unit TestTableGeometryRequiresDisjointCompleteFields(Host.Case t)
+{
+    // The largest possible pair of coverage masks must survive packing.
+    let wide = dict(Target(), width: 32, align: 1, pieces: Host.single((31, 0, 31, 0)));
+    let isa = Load(t, dict(slots: Host.single(wide), mask: 0));
+    t.equal(isa.encode("branch", Host.single(-1), 0), 0xFFFFFFFF);
+    foreach (let pair in (
+        (dict(align: 3), "width or alignment"),
+        (dict(width: 33), "width or alignment"),
+        (dict(width: -1), "width or alignment"),
+        (dict(pieces: Host.single((0, -1, 2, 1))), "invalid bit slice"),
+        (dict(pieces: Host.single((1, 0, 2, 2))), "invalid bit slice"),
+        (dict(pieces: ((1, 0, 2, 1), (2, 2, 0, 0))), "overlapping"),
+        (dict(pieces: ((1, 1, 2, 2), (0, 0, 2, 2))), "overlapping"),
+        (dict(pieces: ((1, 1, 2, 2), (1, 1, 1, 1))), "overlapping"),
+        (dict(pieces: Host.single((1, 1, 2, 2))), "incomplete operand")))
+    {
+        let slot = Host.merge(Target(), pair[0]);
+        Reject(t, dict(slots: Host.single(slot)), pair[1]);
+    }
+    Reject(t, dict(mask: 0), "incomplete instruction");
+}
+
+public Unit TestSignedTargetGuardUsesDisplacementInBothDirections(Host.Case t)
+{
+    let fields = dict(guard: "target == -2");
+    fields["requires"] = Host.single(("in", "target", Host.single(-2)));
+    let isa = Load(t, fields);
+    let word = isa.encode("branch", Host.single(98), 100);
+    t.equal(word, 3);
+    t.check(dialect.matches_encoding(isa.table["branch"], word));
+    t.check(!dialect.matches_encoding(isa.table["branch"], 1));
+    t.raises(dialect.AsmError, "when", isa.encode, ("branch", Host.single(102), 100));
+}
+
+public Unit TestGuardsCompareExactSignedValuesBeforeMasking(Host.Case t)
+{
+    let fields = dict(guard: "selected displacement");
+    fields["requires"] = (("in", "target", (-2, 2, -2, 8, Host.shl(1, 80))),
+        ("ne", "target", Host.single(2)));
+    let isa = Load(t, fields);
+    let row = isa.table["branch"];
+    foreach (let pc in (-Host.shl(1, 180), 0, Host.shl(1, 180)))
+    {
+        t.equal(isa.encode("branch", Host.single(pc - 2), pc), 3);
+        foreach (let delta in (-4, 0, 1, 2, 6, 16, Host.shl(1, 81)))
+        {
+            t.raises(dialect.AsmError, "selected displacement", isa.encode,
+                ("branch", Host.single(pc + delta), pc));
+        }
+        foreach (let delta in (8, Host.shl(1, 80)))
+        {
+            t.raises(dialect.AsmError, "outside", isa.encode,
+                ("branch", Host.single(pc + delta), pc));
+        }
+    }
+    foreach (let n in 0..4) { t.equal(dialect.matches_encoding(row, n), n == 3); }
+}
+
+public Unit TestExclusionCannotAcceptFailedFieldRead(Host.Case t)
+{
+    let fields = dict(guard: "target != 0");
+    fields["requires"] = Host.single(("ne", "target", Host.single(0)));
+    let row = Load(t, fields).table["branch"];
+    t.check(dialect.matches_encoding(row, 3));
+    t.enter(Host.patch.object(dialect._encoding, "Insert", return_value: Host.shl(1, 32)));
+    t.check(!dialect.matches_encoding(row, 3));
+}
+
+public Unit TestGuardsReadIndependentSlotsOfMemoryOperand(Host.Case t)
+{
+    // The sign bit lies below the base register, the remaining offset bit above.
+    let offset = dict(Target(), kind: "imm", name: "offset", pieces: ((0, 0, 2, 2), (2, 2, 1, 1)));
+    let base = dict(kind: "reg", name: "base", width: 1, signed: false, align: 1,
+        pieces: Host.single((1, 1, 0, 0)));
+    let fields = dict(mask: 0xFFFFFFF8, signature: Host.single("mem"), slots: (offset, base));
+    fields["requires"] = (("ne", "base", Host.single(0)), ("in", "offset", (-4, 2)));
+    let isa = Load(t, fields);
+    let row = isa.table["branch"];
+    let accepted = list();
+    foreach (let n in 0..8)
+    {
+        if (dialect.matches_encoding(row, n)) { accepted.append(n); }
+    }
+    t.equal(accepted, list((3, 6)));
+    t.equal(isa.encode("branch", list((-4, 1)), 0), 3);
+    t.equal(isa.encode("branch", list((2, 1)), 0), 6);
+    t.raises(dialect.AsmError, "base", isa.encode, ("branch", list((2, 0)), 0));
+}
+
+public Unit TestAlignedDisplacementBounds(Host.Case t)
+{
+    foreach (let bounds in ((true, -4, 2), (false, 0, 6)))
+    {
+        let (signed, low, high) = bounds;
+        let isa = Load(t, dict(slots: Host.single(dict(Target(), signed: signed))));
+        foreach (let delta in range(low, high + 1, 2))
+        {
+            t.equal(isa.encode("branch", Host.single(100 + delta), 100), Host.shr(delta, 1) & 3);
+        }
+        foreach (let delta in (low - 2, high + 2))
+        {
+            t.raises(dialect.AsmError, "outside \\[{}, {}\\]".format(low, high), isa.encode,
+                ("branch", Host.single(100 + delta), 100));
+        }
+        t.raises(dialect.AsmError, "not a multiple of 2", isa.encode,
+            ("branch", Host.single(100 + low + 1), 100));
+    }
+}
+
+public Unit TestHugeOperandDiagnosticsKeepSourceContext(Host.Case t)
+{
+    let isa = Load(t, dict());
+    foreach (let pair in (
+        ("1 << 15000", "\\(15001 bits\\) is outside"),
+        ("(1 << 15000) + 1", "\\(15001 bits\\) is not a multiple"),
+        ("4", "4 is outside \\[-4, 2\\]")))
+    {
+        let (operand, reason) = pair;
+        let unit = asm.Assembler("branch " + operand, "bad.s", isa: isa, text_base: 0);
+        t.raises(dialect.AsmError, "bad\\.s:1: branch: displacement " + reason, unit.assemble);
+    }
+}
+
+public Unit TestEncoderRejectsWrongArityAndBooleans(Host.Case t)
+{
+    let isa = Load(t, dict());
+    t.raises(dialect.AsmError, "operands", isa.encode, ("branch", list(), 0));
+    t.raises(dialect.AsmError, "integer", isa.encode, ("branch", Host.single(false), 0));
+    t.raises(dialect.AsmError, "integer", isa.encode, ("branch", Host.single(0), false));
+    t.check(!dialect.matches_encoding(isa.table["branch"], false));
+}

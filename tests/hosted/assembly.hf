@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: Apache-2.0
+module AssemblyTests;
+import Host;
+import asm;
+import dialect;
+import image;
+import binary;
+import sys;
+
+public Unit TestForwardDependenciesAndRepeatedUsesAreIterative(Host.Case t)
+{
+    let depth = sys.getrecursionlimit() + 1;
+    let chain = list();
+    foreach (let i in 0..depth)
+    {
+        chain.append(".equ n{}, n{} + 1".format(i, i + 1));
+    }
+    chain.append(".equ n{}, 7".format(depth));
+    chain.append(".set n0, n0 + n0");
+    chain.append(".word n0");
+    let unit = asm.Assembler("\n".join(chain), isa: t.isa);
+    t.equal(unit.assemble()[0][0].data, binary.pack("<I", 2 * (depth + 7)));
+}
+
+public Unit TestCycleDiagnosticDiscardsAcyclicPrefix(Host.Case t)
+{
+    let source = ".equ base, 2\n.equ left, right + base\n.equ mid, left\n.equ right, mid";
+    let unit = asm.Assembler(source, "cycle.s", isa: t.isa);
+    let failure = t.raises(dialect.AsmError, "", unit.assemble);
+    t.equal(str(failure), "cycle.s:2: cyclic constant definition: left -> mid -> right -> left");
+}
+
+public Unit TestFenceLettersAndExpressionFallback(Host.Case t)
+{
+    foreach (let pair in (
+        ("fence", (15, 15)),
+        ("fence iiirw, WoOo", (11, 5)),
+        ("fence IOFlag, w + 1", (6, 9))))
+    {
+        let (text, operands) = pair;
+        let unit = asm.Assembler(text, isa: t.isa, externals: dict(IOFlag: 6, w: 8));
+        let word = t.isa.encode("fence", list(operands), asm.TEXT_BASE);
+        t.equal(unit.assemble()[0][0].data, binary.pack("<I", word), text);
+    }
+    let bad = asm.Assembler("fence iorw", isa: t.isa);
+    t.raises(dialect.AsmError, "two ordering sets", bad.assemble);
+}
+
+public Unit TestInstructionWords(Host.Case t)
+{
+    foreach (let pair in (
+        ("addi\tt0, t1, -1", 0xFFF30293),
+        ("lc ct2, 16(cs1)", 0x0104A38F),
+        ("cld cra, csp[x3 << 2]", 0x0431308B),
+        ("cspecialrw cx1, mtcc, cx2", 0x03C100DB),
+        ("csrr t0, mstatus", 0x300022F3),
+        ("fence iorw, rw", 0x0F30000F),
+        (".equ RSET, 3\nfence IORW, RSET", 0x0F30000F),
+        ("vadd.vv v1, v2, v3", 0x022180D7),
+        ("vadd.vv v1, v2, v3, v0.t", 0x002180D7),
+        ("vadc.vvm v1, v2, v3, v0", 0x402180D7),
+        ("beq ra, sp, . + 128", 0x08208063),
+        ("bltu ra, sp, . - 64", 0xFC20E0E3)))
+    {
+        let (source, word) = pair;
+        let (sections, _, _) = asm.Assembler(source, isa: t.isa, text_base: 0x80).assemble();
+        t.equal(sections[0].data, binary.pack("<I", word), source);
+    }
+}
+
+public Unit TestOperandGuardsInBothDirections(Host.Case t)
+{
+    foreach (let rowCase in (
+        ("lc", (1, 0, 2), (0, 0, 2), 0x0001208F, 0x0001200F),
+        ("vkeccak.vi", (1, 2, 12), (1, 2, 13), 0x00C1208B, 0x00D1208B)))
+    {
+        let (name, good, bad, word, forbidden) = rowCase;
+        let row = t.isa.table[name];
+        t.equal(t.isa.encode(name, list(good), 0), word, name);
+        t.check(dialect.matches_encoding(row, word));
+        t.equal(forbidden & row.mask, row.word);
+        t.check(!dialect.matches_encoding(row, forbidden));
+        t.raises(dialect.AsmError, "when", t.isa.encode, (name, list(bad), 0));
+    }
+}
+
+public Unit TestPurecapRelocationAndReturn(Host.Case t)
+{
+    let unit = asm.Assembler("la ct0, payload\nret\n.data\npayload: .byte 7",
+        isa: t.isa, text_base: 0x1000, data_base: 0x1800);
+    let (sections, symbols, entry) = unit.assemble();
+    t.equal(entry, 0x1000);
+    t.equal(symbols, dict(payload: (".data", 0x1800)));
+    // The signed low 12 bits require rounding the upper immediate up.
+    t.equal(sections[0].data, binary.pack("<III", 0x00001297, 0x800292DB, 0x00008067));
+    let sites = list();
+    foreach (let site in unit.sites) { sites.append((site.opcode, site.source)); }
+    t.equal(sites, list((("auipcc", 1), ("cincoffsetimm", 1), ("cjalr", 2))));
+}
+
+public Unit TestLayoutRelaxation(Host.Case t)
+{
+    let source = "li t0, target\ntarget: _start: ecall";
+    let (sections, symbols, entry) = asm.Assembler(source, isa: t.isa).assemble();
+    t.equal(entry, asm.TEXT_BASE + 12);
+    t.equal(symbols["target"], (".text", entry));
+    t.equal(len(sections[0].data), 16);
+    let oscillating = "li t0, 0x100000000 * ((tail >> 2) & 1)\ntail:";
+    let unit = asm.Assembler(oscillating, "loop.s", isa: t.isa);
+    let failure = t.raises(dialect.AsmError, "did not settle", unit.assemble);
+    t.equal(failure.source, "loop.s");
+    t.check(failure.line == None);
+    t.equal(str(failure), "loop.s: " + failure.detail);
+}
+
+public Unit TestLaRequiresRepresentableDisplacementAfterLayout(Host.Case t)
+{
+    // The two signed fields cover a range shifted down by half a page.
+    let lower = -0x80000000 - 2048;
+    let upper = 0x80000000 - 2049;
+    foreach (let displacement in (lower, upper))
+    {
+        let source = "la ct0, . + " + str(displacement);
+        let unit = asm.Assembler(source, isa: t.isa, text_base: 0x100000000);
+        t.equal(len(unit.assemble()[0][0].data), 8);
+    }
+    foreach (let displacement in (lower - 1, upper + 1))
+    {
+        let source = "la ct0, . + " + str(displacement);
+        let unit = asm.Assembler(source, isa: t.isa, text_base: 0x100000000);
+        t.raises(dialect.AsmError, "outside PC-relative range", unit.assemble);
+    }
+    // The provisional target of zero is out of range. Check the actual label.
+    asm.Assembler("la ct0, end\nend:", isa: t.isa, text_base: 0x100000000).assemble();
+}
+
+public Unit TestAlignmentSitesAndData(Host.Case t)
+{
+    foreach (let alignment in (".align 4", ".p2align 4", ".balign 16"))
+    {
+        let source = "nop\n{0}\nret\n.data\n.asciz \"a,b\", \"c\"\n{0}\n.byte 9".format(alignment);
+        let unit = asm.Assembler(source, "dir/pad.s", isa: t.isa);
+        let expected = list();
+        foreach (let i in 0..4)
+        {
+            let line = if (i == 0) 1 else 2;
+            expected.append(asm.Site("pad#{:05d}".format(i), asm.TEXT_BASE + 4 * i,
+                "addi", 0x13, line, ".text"));
+        }
+        expected.append(asm.Site("pad#00004", asm.TEXT_BASE + 16, "cjalr", 0x8067, 3, ".text"));
+        foreach (let attempt in 0..2)
+        {
+            let (sections, _, _) = unit.assemble();
+            t.equal(unit.sites, expected, alignment);
+            t.equal(sections[0].data, binary.pack("<5I", 0x13, 0x13, 0x13, 0x13, 0x8067));
+            t.equal(sections[1].data, "a,b\0c\0".encode() + bytes(10) + "\t".encode());
+        }
+    }
+}
+
+public Unit TestForwardConstantsReassignmentAndImports(Host.Case t)
+{
+    let source = ".data\n.word total, count\n.equ total, factor * imported + 1\n"
+        + ".set count, 3\n.word count\n.set count, count + 4\n.word count\n"
+        + ".equ here, .\n.dword here, end - here\nend:\n.equ factor, 5\n";
+    let unit = asm.Assembler(source, isa: t.isa, externals: dict(imported: 8));
+    let (sections, symbols, _) = unit.assemble();
+    let here = asm.DATA_BASE + 16;
+    t.equal(sections[1].data, binary.pack("<4I2Q", 41, 3, 3, 7, here, 16));
+    t.equal(symbols, dict(end: (".data", here + 16)));
+    t.equal(unit.constants, dict(imported: (8, ""), count: (7, ".data"),
+        here: (here, ".data"), total: (41, ".data"), factor: (5, ".data")));
+}
+
+public Unit TestInterleavedSectionsUseFinalOffsetsAndZeroFill(Host.Case t)
+{
+    let source = "_start: beq zero, zero, done\n.data\n.byte 1\n.space 3\n.word ., .\n"
+        + ".text\n.zero 4\ndone: ret\n.data\n.ascii \"end\"\n.balign 8\n.space 2\n";
+    let unit = asm.Assembler(source, isa: t.isa, text_base: 0x100, data_base: 0x200);
+    let ((text, data), symbols, entry) = unit.assemble();
+    t.equal(entry, 0x100);
+    t.equal(symbols["done"], (".text", 0x108));
+    t.equal(text.data, binary.pack("<3I", 0x463, 0, 0x8067));
+    t.equal(data.data, binary.pack("<3I", 1, 0x204, 0x208) + "end".encode() + bytes(3));
+    let addresses = list();
+    foreach (let site in unit.sites) { addresses.append(site.address); }
+    t.equal(addresses, list((0x100, 0x108)));
+    t.equal(unit.assemble(record_sites: false), (list((text, data)), symbols, entry));
+}
+
+public Unit TestSourceMapOnlyExposedOnSuccess(Host.Case t)
+{
+    let unit = asm.Assembler("nop\n.align 8\nret", isa: t.isa);
+    let expected = unit.assemble();
+    t.equal(len(unit.sites), 65);
+    t.equal(unit.assemble(record_sites: false), expected);
+    t.equal(unit.sites, list());
+    t.equal(unit.assemble(), expected);
+    t.equal(len(unit.sites), 65);
+    let bad = asm.Assembler(".equ n, 2048\nnop\naddi t0, t0, n", isa: t.isa);
+    t.raises(dialect.AsmError, "outside", bad.assemble);
+    t.equal(bad.sites, list());
+    t.equal(bad.constants, dict());
+}
+
+public Unit TestMissingAlignmentInstructionIdentifiesDirective(Host.Case t)
+{
+    let isa = dialect.Dialect(dict(add: t.isa.table["add"]));
+    let unit = asm.Assembler(".word 0\n.align 4", "pad.s", isa: isa);
+    t.raises(dialect.AsmError, "pad\\.s:2: \\.align: no instruction addi", unit.assemble);
+}
+
+// Parsing and layout can both report source diagnostics.
+private Unit AssembleLine(Host.Case t, Text source, Text name)
+{
+    asm.Assembler(source, name, isa: t.isa, externals: dict(base: 8)).assemble();
+}
+
+public Unit TestStructuredDiagnosticsPreserveDisplayText(Host.Case t)
+{
+    // A composite name can itself look like a line reference.
+    let name = "harness:10: part.s";
+    foreach (let pair in (
+        (".word 1,,2", "missing operand"),
+        (".space -1", "negative item size"),
+        ("beq t1, t2, missing", "no symbol missing"),
+        ("addi a0, a1, 2048", "addi: imm 2048 is outside [-2048, 2047]")))
+    {
+        let (line, detail) = pair;
+        let failure = t.raises(dialect.AsmError, "", AssembleLine, (t, "nop\n" + line, name));
+        t.equal((failure.source, failure.line, failure.detail), (name, 2, detail), line);
+        t.equal(str(failure), name + ":2: " + detail);
+    }
+    let missing = t.raises(dialect.AsmError, "", t.isa.encode, ("missing", list(), 0));
+    t.equal((missing.source, missing.line, missing.detail), (None, None, "no instruction missing"));
+    t.equal(str(missing), missing.detail);
+}
+
+public Unit TestOperandSyntaxCheckedBeforeSizingLaterItems(Host.Case t)
+{
+    let unit = asm.Assembler("addi a0, x99, 1\n.space 100", "bad.s", isa: t.isa, section_limit: 8);
+    t.raises(dialect.AsmError, "bad\\.s:1: no register x99", unit.assemble);
+}
+
+public Unit TestDiagnosticsIdentifySourceLine(Host.Case t)
+{
+    foreach (let pair in (
+        ("addi x1, x1, 2048", "outside"),
+        ("beq x1, x2, . + 3", "multiple"),
+        ("vadd.vv v1, v2, v3, v1.t", "vector mask"),
+        ("vadc.vvm v1, v2, v3, v1", "mask register spelled v0"),
+        ("csrr t0, misspelt", "no symbol"),
+        (".equ val, 1, 2", "takes a name and a value"),
+        (".equ val, 1 / 0", "invalid constant expression"),
+        (".equ val, val", "cyclic constant"),
+        (".set base, 3", "imported"),
+        ("start: nop", "duplicate symbol"),
+        (".equ start, 1", "duplicate symbol"),
+        (".balign 0", "alignment"),
+        (".space -1", "negative"),
+        (".align 4, 1", "explicit fill"),
+        (".balign 2", "whole 32-bit instructions"),
+        (".word 1,", "missing operand"),
+        (".word 1,,2", "missing operand"),
+        (".word (2", "unbalanced parenthesis"),
+        (".word 0x_", "invalid integer"),
+        (".word 1__2", "invalid integer"),
+        (".word " + "-" * 2000 + "1", "nested too deeply"),
+        (".asciz \"unterminated", "unterminated"),
+        (".ascii \"one\" \"two\"", "quoted string"),
+        (".space 1, 2", "no fill value"),
+        (".data ignored", "takes no operands"),
+        (".globl 9", "symbol names"),
+        (".set ., 0", "takes a name"),
+        (".: nop", "location counter"),
+        (".half", "at least one value"),
+        (".asciz", "at least one string")))
+    {
+        let (line, reason) = pair;
+        t.raises(dialect.AsmError, "bad\\.s:2: .*" + reason, AssembleLine,
+            (t, "start: .byte 0\n" + line, "bad.s"));
+    }
+}
+
+public Unit TestQuotedDelimitersAndIntegerSeparators(Host.Case t)
+{
+    let source = " .data\n.asciz \"a\\\",#()//\", \"é\" # ignored \"\n"
+        + ".byte ',', '(', 01_2, 0x_f, 0b1_0\n";
+    let (sections, _, _) = asm.Assembler(source, isa: t.isa).assemble();
+    t.equal(sections[1].data, "a\",#()//\0é\0,(".encode() + bytes((12, 15, 2)));
+}
+
+public Unit TestOperandAndCommentDelimiters(Host.Case t)
+{
+    foreach (let comment in (" # text // more", " // text # more", " # unmatched '"))
+    {
+        t.equal(asm.without_comment("ret" + comment), "ret ");
+    }
+    t.equal(asm.without_comment("li x1, 8 / 2"), "li x1, 8 / 2");
+    t.equal(asm.split_operands(" a0,\tt0, -1 "), list(("a0", "t0", "-1")));
+    t.equal(asm.split_operands("a, (b, c), d"), list(("a", "(b, c)", "d")));
+    foreach (let text in (",a", "a, ", "a,,b", "a, (b), "))
+    {
+        t.raises(Host.ValueError, "missing operand", asm.split_operands, Host.single(text));
+    }
+}
+
+public Unit TestSiteWordIsAnUnsigned32BitInteger(Host.Case t)
+{
+    foreach (let word in (0, 1, 0x80000000, 0xFFFFFFFF))
+    {
+        let site = asm.Site("example#00000", 0, "addi", word, 1, ".text");
+        t.equal(site.word, word);
+    }
+    foreach (let invalid in (-1, 0x100000000, Host.shl(1, 128), false, true, "0", None))
+    {
+        t.raises(Host.ValueError, "unsigned 32-bit integer", asm.Site,
+            ("example#00000", 0, "addi", invalid, 1, ".text"));
+    }
+}
+
+public Unit TestLastAddressAndSmallestSectionLimit(Host.Case t)
+{
+    let last = Host.shl(1, 64) - 1;
+    foreach (let bases in ((0, last), (last, 0)))
+    {
+        let (textBase, dataBase) = bases;
+        foreach (let limit in (None, 1, sys.maxsize))
+        {
+            let unit = asm.Assembler(".byte 1\n.data\n.byte 2", isa: t.isa,
+                text_base: textBase, data_base: dataBase, section_limit: limit);
+            let ((text, data), _, _) = unit.assemble();
+            t.equal((text.addr, data.addr), bases);
+            t.equal(bytes(text.data), bytes(Host.single(1)));
+            t.equal(bytes(data.data), bytes(Host.single(2)));
+        }
+    }
+    let beyond = asm.Assembler(".data\n.half 0", isa: t.isa, data_base: last);
+    t.raises(dialect.AsmError, "64-bit address", beyond.assemble);
+}
+
+public Unit TestInvalidPlacementAndLimits(Host.Case t)
+{
+    foreach (let limit in (0, -1, true, false, "1"))
+    {
+        t.raises(Host.ValueError, "section limit", asm.Assembler, Host.single("nop"),
+            dict(isa: t.isa, section_limit: limit));
+    }
+    foreach (let base in (-1, Host.shl(1, 64), Host.shl(1, 128), false, true, "0", None))
+    {
+        t.raises(Host.ValueError, "section bases", asm.Assembler, Host.single("nop"),
+            dict(isa: t.isa, text_base: base));
+        t.raises(Host.ValueError, "section bases", asm.Assembler, Host.single("nop"),
+            dict(isa: t.isa, data_base: base));
+    }
+    // Check the limit before the bases, even when both are invalid.
+    t.raises(Host.ValueError, "section limit", asm.Assembler, Host.single("nop"),
+        dict(isa: t.isa, text_base: -1, data_base: -1, section_limit: 0));
+    let overflow = asm.Assembler("nop", isa: t.isa, text_base: Host.shl(1, 64) - 3);
+    t.raises(dialect.AsmError, "64-bit address", overflow.assemble);
+    let huge = asm.Assembler(".byte 0\n.space " + str(sys.maxsize), "huge.s", isa: t.isa);
+    t.raises(dialect.AsmError, "huge\\.s:2: section exceeds the host", huge.assemble);
+}
+
+public Unit TestSignedExpressionsAndPrecedence(Host.Case t)
+{
+    let text = ".data\n.dword -13/5, -13%5, 13/-5, 13%-5, -13/-5, -13%-5\n"
+        + ".dword 21/3%4, 8-3+4, 2<<3+1, 2+3*4, 1|3^3&1, ~-2, -~2, 10-(-4-2)";
+    let unit = asm.Assembler(text, isa: t.isa, section_limit: 112);
+    let (sections, _, _) = unit.assemble();
+    t.equal(binary.unpack("<14q", sections[1].data),
+        (-3, 2, -3, -2, 2, -3, 3, 9, 32, 14, 3, 1, 3, 16));
+}
+
+public Unit TestExpressionCacheDoesNotCaptureResolvedValues(Host.Case t)
+{
+    let text = ".data\n.set n, 1\n.byte n+., n+.\n.set n, 8\n.byte n+., n+.";
+    foreach (let base in (0, 10))
+    {
+        let unit = asm.Assembler(text, isa: t.isa, data_base: base);
+        let (sections, _, _) = unit.assemble();
+        t.equal(sections[1].data, bytes((base + 1, base + 2, base + 10, base + 11)));
+    }
+}
+
+public Unit TestNumericDataWrapsAtEachWidth(Host.Case t)
+{
+    foreach (let pair in (("byte", 1), ("half", 2), ("word", 4), ("dword", 8)))
+    {
+        let (directive, width) = pair;
+        let span = Host.shl(1, 8 * width);
+        let source = ".{} {}, {}, {}, .".format(directive, -span, -span - 1, span + 1);
+        let unit = asm.Assembler(source, isa: t.isa, text_base: 2);
+        let expected = bytearray();
+        foreach (let n in (0, span - 1, 1, 2 + 3 * width))
+        {
+            expected.extend(n.to_bytes(width, "little"));
+        }
+        t.equal(unit.assemble()[0][0].data, bytes(expected), directive);
+    }
+}
+
+public Unit TestExpressionFaultOrderAndForwardValues(Host.Case t)
+{
+    let unit = asm.Assembler(".equ quotient, 8 / divisor\n.data\n.byte quotient\ndivisor:",
+        isa: t.isa, data_base: 1);
+    let (sections, _, _) = unit.assemble();
+    t.equal(sections[1].data, bytes(Host.single(4)));
+    foreach (let pair in (
+        ("1 / 0 unknown", "invalid constant expression: division by zero"),
+        ("1 / 0 ?", "cannot read '?'"),
+        ("1 << -2", "invalid constant expression: negative shift count"),
+        ("1 << 129", "left shift exceeds the bounded expression width"),
+        ("1 << 128 >> 128", "constant exceeds the bounded expression width"),
+        ("~(1 << 128)", "constant exceeds the bounded expression width")))
+    {
+        let (expr, message) = pair;
+        let bad = asm.Assembler(".word " + expr, isa: t.isa, section_limit: 4);
+        let failure = t.raises(dialect.AsmError, "", bad.assemble);
+        t.equal(failure.detail, message, expr);
+    }
+}
+
+public Unit TestExpressionDepthCountsPendingOperators(Host.Case t)
+{
+    let expression = "2" + " + 1" * 3000;
+    let unit = asm.Assembler(".word " + expression, isa: t.isa, section_limit: 4);
+    t.equal(unit.assemble()[0][0].data, binary.pack("<I", 3002));
+    let depth = sys.getrecursionlimit();
+    foreach (let prefix in ("-" * depth, "(" * (depth / 2)))
+    {
+        let nested = prefix + "1" + ")" * prefix.count("(");
+        let bad = asm.Assembler(".word " + nested, isa: t.isa);
+        t.raises(dialect.AsmError, "nested too deeply", bad.assemble);
+    }
+}
+
+public Unit TestResourceBounds(Host.Case t)
+{
+    let unit = asm.Assembler("nop\n.data\n.space 4", isa: t.isa, section_limit: 4);
+    let ((text, data), _, _) = unit.assemble();
+    t.equal((len(text.data), len(data.data)), (4, 4));
+    foreach (let source in (
+        "nop\nnop", ".space 5", ".align 3", ".word 1 << 129", ".word (1 << 127) * 2"))
+    {
+        let bad = asm.Assembler(source, isa: t.isa, section_limit: 4);
+        t.raises(dialect.AsmError, "bounded", bad.assemble);
+    }
+}
+
+public Unit TestFileOutputAndSitePublication(Host.Case t)
+{
+    let source = t.root.joinpath("input.s");
+    let elf = t.root.joinpath("output.elf");
+    source.write_text("nop\n.data\n.half 7", encoding: "utf-8");
+    t.raises(Host.ValueError, "output must differ", asm.assemble_file,
+        (source, source), dict(isa: t.isa));
+    let sites = list();
+    t.equal(asm.assemble_file(source, elf, sites, isa: t.isa), 6);
+    let original = elf.read_bytes();
+    t.equal(image.read_fixed_loads(original).entry, asm.TEXT_BASE);
+    source.write_text("nop\nbad_opcode", encoding: "utf-8");
+    t.raises(dialect.AsmError, "input\\.s:2: no instruction", asm.assemble_file,
+        (source, elf, sites), dict(isa: t.isa));
+    t.equal(elf.read_bytes(), original);
+    let expected = asm.Site("input#00000", asm.TEXT_BASE, "addi", 0x13, 1, ".text");
+    t.equal(sites, list(Host.single(expected)));
+}
