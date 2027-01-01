@@ -2,7 +2,7 @@
 
 Edit the [HoldFast sources](../src/holdfast) to change how CheriAsm
 assembles code. The wheel and [pinned Git snapshots](consumers.md)
-include the five generated runtime modules. The three generated
+include the six generated runtime modules. The five generated
 development modules stay in the source distribution. Ordinary assembly needs only
 Python. See [how the assembler works](internals.md) for the role of each
 module.
@@ -47,7 +47,8 @@ From CheriAsm, run the binding comparison and both suites together.
 uv run --locked --python 3.15.3 python -B -X dev -W error scripts/test_hosted.py --holdfast-root ../HoldFast --all
 ```
 
-By default the launcher runs the [hosted cases](../tests/hosted).
+By default the [HoldFast runner](../src/holdfast/runner.hf) discovers and
+runs the [hosted cases](../tests/hosted).
 Use `--suite image` to run a single module. Write a case as a
 `public Unit TestName(Host.Case t)` function. The launcher compiles
 the trusted sources to temporary modules with the same surface emitter
@@ -61,7 +62,7 @@ mutation, replace `--all` with `--suite spans`. The hosted HoldFast client
 calls the compiled encoder and a separately compiled [branch reader](../tests/native/branch.hf)
 through HoldFast's generated exports. It checks all 4,096 aligned branch
 displacements, scanner and literal boundaries, every escape byte and
-lexer class, and malformed fields and lexer tables. The [launcher](../scripts/test_spans.py)
+lexer class, and malformed fields and lexer tables. The [span harness](../src/holdfast/span_test.hf)
 checks the [expected trace](../tests/native/spans.toml) at `-O0` and `-O2`.
 It also checks that ignoring alignment in `Pack` fails the `unaligned` observation.
 This suite requires the [native compiler](#compare-native-packing) and proof
@@ -111,13 +112,16 @@ and [downstream comparisons](qualification.md) are separate checks.
 | Scan source, evaluate expressions, expand instructions, settle layout and emit sections | [asm.hf](../src/holdfast/asm.hf) | [_asm.py](../src/cheriasm/_asm.py) |
 | Decode and validate table rows, check guards, encode and match words | [dialect.hf](../src/holdfast/dialect.hf) | [_dialect.py](../src/cheriasm/_dialect.py) |
 | Write ELF files, read physical loads and verify section bytes | [image.hf](../src/holdfast/image.hf) | [_image.py](../src/cheriasm/_image.py) |
+| Reject duplicate JSON keys in tables and pins | [objects.hf](../src/holdfast/objects.hf) | [_objects.py](../src/cheriasm/_objects.py) |
 | Verify the offline manifest and package inventory | [pin.hf](../src/holdfast/pin.hf) | [_pin.py](../src/cheriasm/_pin.py) |
 | Export or check a Git snapshot | [sync.hf](../src/holdfast/sync.hf) | [_sync.py](../scripts/_sync.py) |
-| Compare encoders and read back bits | [comparison.hf](../src/holdfast/comparison.hf) | [_comparison.py](../scripts/_comparison.py) |
-| Generate qualification inputs and check frozen results | [qualification.hf](../src/holdfast/qualification.hf) | [_qualification.py](../scripts/_qualification.py) |
+| Check the compiler revision, replay proofs and compare encoders | [comparison.hf](../src/holdfast/comparison.hf) | [_comparison.py](../scripts/_comparison.py) |
+| Run qualification, check frozen results and build the report | [qualification.hf](../src/holdfast/qualification.hf) | [_qualification.py](../scripts/_qualification.py) |
+| Select suites, run cases and dispatch the native manifest | [runner.hf](../src/holdfast/runner.hf) | [_runner.py](../scripts/_runner.py) |
+| Lower the span reader and compare native observations | [span_test.hf](../src/holdfast/span_test.hf) | [_span_test.py](../scripts/_span_test.py) |
 | Change a pure rule such as field insertion or alignment | Modules listed in `PURE` in the [generator](../scripts/generate_holdfast.py) | [_encoding.py](../src/cheriasm/_encoding.py) |
 
-The first seven modules use HoldFast's experimental hosted functions.
+The first ten modules use HoldFast's experimental hosted functions.
 The development parser reads their syntax. `toolchain.surface_host.emit`
 checks names, scope and assignment syntax and emits Python. The generator
 binds `Host` to the matching [Python API module](../src/cheriasm) or [script](../scripts). These
@@ -126,7 +130,17 @@ Run `uv run --locked ty check` to check the generated types alongside the
 API. This syntax-only path skips HoldFast elaboration, ownership checks,
 effect checks and proof generation.
 
-For the pure modules, the generator calls HoldFast's `check_source` and
+The Python modules provide the public classes and signatures, translate
+exceptions, manage resources and bind host services such as the JSON
+decoder, caches and native library. The generated functions use these
+services through `Host`.
+
+The [binding driver](../scripts/bindings.hf) runs directly from source.
+The [generator](../scripts/generate_holdfast.py) compiles it into a
+temporary directory on each run. This lets a clean checkout regenerate
+all bindings even if the generated modules are absent or stale.
+
+For the pure modules, the driver calls HoldFast's `check_source` and
 passes the checked functions to `toolchain.pure_host.emit`. They operate on
 natural numbers and Booleans. The generator builds spelling tables from
 functions that take no arguments and return `Nat`. For example,
@@ -140,8 +154,8 @@ that check and in the native suite. The bindings omit it.
 
 ## Regenerate or compare the bindings
 
-The first command compares all eight generated files byte for byte. Remove `--check`
-to regenerate them. Each file records the SHA-256 of its HoldFast inputs.
+The first command compares all eleven generated files byte for byte.
+Remove `--check` to regenerate them. Each file records the SHA-256 of its HoldFast inputs.
 Commit changed outputs with their sources so consumers can verify them
 through the [package inventory](consumers.md#update-and-check-the-pin).
 
