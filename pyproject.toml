@@ -74,7 +74,9 @@ select = [
 "scripts/_span_test.py" = ["C408", "E501", "UP032"]
 "scripts/_runner.py" = ["C408", "E501", "UP032", "UP034"]
 "scripts/_sync.py" = ["C408", "E501", "PIE808", "UP012", "UP032", "UP034"]
-"scripts/_comparison.py" = ["C408", "C410", "E501", "PERF401", "PIE808", "UP032", "UP034"]
+"scripts/_comparison.py" = [
+    "C408", "C410", "E501", "PERF401", "PIE808", "UP012", "UP018", "UP032", "UP034",
+]
 "scripts/_qualification.py" = [
     "C405", "C408", "C410", "E501", "PERF401", "PIE808", "PLC0206", "RUF005", "UP012",
     "UP018", "UP032", "UP034",

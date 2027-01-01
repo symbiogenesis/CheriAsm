@@ -11,6 +11,7 @@ if __name__ == "__main__":
 
 from cheriasm import dialect
 from cheriasm.__main__ import AssemblyArgs, assemble, assembly_parser
+from scripts import _comparison
 from scripts.check_holdfast import COMMAND_ERRORS, check_proof_support, with_holdfast, with_native
 from scripts.generate_holdfast import add_holdfast_root
 
@@ -24,11 +25,7 @@ class _Args(AssemblyArgs):
 def main(argv: Sequence[str] | None = None) -> None:
     parser = assembly_parser(__doc__)
     add_holdfast_root(parser)
-    modes = parser.add_mutually_exclusive_group()
-    modes.add_argument("--native", action="store_true", help="use the compiled u64 encoder")
-    modes.add_argument(
-        "--prove", action="store_true", help="check the pure encoder with Rocq first"
-    )
+    _comparison.AddModes(parser)
     args = parser.parse_args(argv, namespace=_Args())
     check_proof_support(parser, prove=args.prove)
 

@@ -56,11 +56,7 @@ class _Args(argparse.Namespace):
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("tools", type=Path)
-    parser.add_argument("--revision", required=True)
-    parser.add_argument("--check", action="store_true", help="compare without writing")
-    parser.add_argument(
-        "--pin-only", action="store_true", help="write or check only cheriasm-pin.json"
-    )
+    _sync.AddOptions(parser)
     args = parser.parse_args(namespace=_Args())
     try:
         sync(args.tools.resolve(), args.revision, check=args.check, pin_only=args.pin_only)
