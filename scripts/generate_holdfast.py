@@ -13,7 +13,7 @@ from types import ModuleType
 SCRIPTS = Path(__file__).resolve().parent
 HOLDFAST = SCRIPTS.parent / "src/holdfast"
 PACKAGE = SCRIPTS.parent / "src/cheriasm"
-SCRIPT_HOSTS = {"sync": "sync"}
+SCRIPT_HOSTS = {"sync": "sync", "comparison": "check_holdfast"}
 HOSTED = ("asm", "dialect", "image", "pin", *SCRIPT_HOSTS)
 PURE = (
     "encoding.hf",

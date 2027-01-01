@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: Apache-2.0
+module Comparison;
+import Host;
+
+// Keep oversized integers away from both the static evaluator and ctypes.
+public Unit CheckAbi(Host._Arguments values)
+{
+    if (len(values) != 6) { Host._invalid("unknown native encoder signature"); }
+    foreach (let i in 0..6)
+    {
+        let value = values[i];
+        if (i == 3 || i == 4)
+        {
+            if (!isinstance(value, bool)) { Host._invalid("expected a Boolean flag"); }
+        }
+        else if (!Host.dialect._integer(value) || value < 0 || value >= 18_446_744_073_709_551_616)
+        {
+            Host.dialect._fail(Host.dialect.AsmError("Pack argument {} is outside u64".format(i)));
+        }
+    }
+}
+
+public Bytes Geometry(Host.dialect.Slot slot)
+{
+    let fields = bytearray();
+    foreach (let piece in slot.pieces)
+    {
+        let (_, low, top, bottom) = piece;
+        fields.extend((low, bottom, top - bottom + 1));
+    }
+    return bytes(fields);
+}
+
+public Int InsertNative(Host._NativeDialect isa, Int word, Host.dialect.Slot slot, Int operand)
+{
+    if (operand.bit_length() > 64) { Host.dialect._fail(Host.dialect._refusal(slot, operand)); }
+    let result = isa.pack(Host._geometry(slot), word, Host._shl(1, slot.width), slot.align,
+                          slot.signed, operand < 0, abs(operand));
+    if (result == 4_294_967_296) { Host.dialect._fail(Host.dialect._refusal(slot, operand)); }
+    if (result < 0 || result >= 4_294_967_296) { Host._invalid("HoldFast rejected a bit slice"); }
+    return result;
+}
+
+public Int InsertEvaluated(Host._HoldFastDialect isa, Int initial,
+                           Host.dialect.Slot slot, Int operand)
+{
+    if (operand.bit_length() > 64) { Host.dialect._fail(Host.dialect._refusal(slot, operand)); }
+    let span = Host._shl(1, slot.width);
+    let value = isa.call("Fit", span, slot.align, slot.signed, operand < 0, abs(operand));
+    if (value == span) { Host.dialect._fail(Host.dialect._refusal(slot, operand)); }
+    if (value < 0 || value >= span) { Host._invalid("invalid HoldFast bit pattern"); }
+    var word = initial;
+    foreach (let field in slot._fields)
+    {
+        let (source, radix, destination) = field;
+        word = isa.call("Insert", word, value, source, radix, destination);
+        if (word < 0 || word >= 4_294_967_296) { Host._invalid("HoldFast rejected a bit slice"); }
+    }
+    return word;
+}
+
+public Maybe<Bytes> MatchingElf(Host._Encoders encoders, Text source)
+{
+    let expected = Host.assemble(encoders[0], source);
+    foreach (let i in 1..len(encoders))
+    {
+        if (Host.assemble(encoders[i], source) != expected) { return None; }
+    }
+    return expected;
+}
+
+// Try the high end for row checks and small nonzero values for slot sweeps.
+public List<Int> SampleOperands(Host.dialect.Row row, bool upper)
+{
+    var List<Int> operands = list();
+    foreach (let slot in row.slots)
+    {
+        var value = slot.align;
+        if (upper) { value = Host._shl(1, slot.width - int(slot.signed)) - slot.align; }
+        foreach (let guard in row._guards)
+        {
+            if (guard.operand == slot.name && guard.kind == "in")
+            {
+                value = if (upper) guard.values[-1] else guard.values[0];
+            }
+        }
+        operands.append(if (slot.kind == "sym") value + Host.PC else value);
+    }
+    return operands;
+}
+
+// Recover every bit directly from the original slices. Sharing the encoder's
+// field plan here would hide omissions made by all three implementations.
+public Unit ReadBack(Host.dialect.Row row, Int word, List<Int> operands)
+{
+    if (!Host.dialect.matches_encoding(row, word))
+    {
+        Host._invalid("word violates the row mask or guard");
+    }
+    foreach (let pair in zip(row.slots, operands, strict: true))
+    {
+        let (slot, given) = pair;
+        var actual = 0;
+        foreach (let piece in slot.pieces)
+        {
+            let (high, low, _, bottom) = piece;
+            foreach (let offset in 0..(high - low + 1))
+            {
+                actual |= Host._shl(Host._shr(word, low + offset) & 1, bottom + offset);
+            }
+        }
+        if (slot.signed && actual >= Host._shl(1, slot.width - 1))
+        {
+            actual -= Host._shl(1, slot.width);
+        }
+        let expected = if (slot.kind == "sym") given - Host.PC else given;
+        if (actual != expected)
+        {
+            Host._invalid("{} read back as {}, expected {}".format(slot.name, actual, expected));
+        }
+    }
+}
+
+public Maybe<List<Host._Outcome>> Mismatch(Host._Encoders encoders, Text name,
+                                         List<Int> operands, bool permitted)
+{
+    var List<Host._Outcome> words = list();
+    foreach (let isa in encoders) { words.append(Host._outcome(isa, name, operands)); }
+    let word = words[0];
+    if (len(set(words)) != 1 || isinstance(word, int) != permitted) { return words; }
+    if (isinstance(word, int)) { ReadBack(encoders[0].table[name], word, operands); }
+    return None;
+}
+
+private Unit Compare(Host._Encoders encoders, Text name, List<Int> operands, bool accept)
+{
+    let words = Mismatch(encoders, name, operands, accept);
+    if (words != None)
+    {
+        Host._invalid("{} {}: expected refusal={}, got {}".format(name, operands, !accept, words));
+    }
+}
+
+public Int Check(Host._Encoders encoders, Text source)
+{
+    let table = encoders[0].table;
+    foreach (let name in table) { Compare(encoders, name, SampleOperands(table[name], true), true); }
+    var count = len(table);
+    let span = 18_446_744_073_709_551_616;
+    foreach (let value in (-2049, -2048, -1, 0, 8, 2047, 2048,
+                           span - 1, span, span + 8, -(span + 1), span * span))
+    {
+        Compare(encoders, "addi", list((14, 0, value)), -2048 <= value <= 2047);
+        count += 1;
+    }
+    foreach (let reg in (-1, 0, 1, 31, 32))
+    {
+        Compare(encoders, "cincoffset", list((11, 11, reg)), 0 <= reg < 32);
+        count += 1;
+    }
+    foreach (let delta in (-4098, -4096, -2048, -2, -1, 0, 2, 31, 32, 2048, 4094, 4096))
+    {
+        Compare(encoders, "beq", list((5, 7, Host.PC + delta)),
+                delta % 2 == 0 && -4096 <= delta <= 4094);
+        count += 1;
+    }
+    // Exercise each encoded displacement bit in isolation, including the sign bit.
+    foreach (let name in ("beq", "cjal"))
+    {
+        let signBit = if (name == "beq") 12 else 20;
+        foreach (let bit in 1..(signBit + 1))
+        {
+            let value = Host._shl(1, bit);
+            let target = if (bit == signBit) Host.PC - value else Host.PC + value;
+            let args = if (name == "beq") list((5, 7, target)) else list((1, target));
+            Compare(encoders, name, args, true);
+            count += 1;
+        }
+    }
+    foreach (let delta in (-1_048_578, -1, 1_048_574, 1_048_576))
+    {
+        Compare(encoders, "cjal", list((1, Host.PC + delta)), delta == 1_048_574);
+        count += 1;
+    }
+    if (MatchingElf(encoders, source) == None)
+    {
+        Host._invalid("HoldFast ELF bytes differ from the generated bindings");
+    }
+    return count;
+}
