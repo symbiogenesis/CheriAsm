@@ -14,7 +14,6 @@ from collections.abc import Callable
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
 from functools import cached_property
-from importlib.machinery import SourceFileLoader
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -141,18 +140,7 @@ IMPORTS = {
 
 
 def _load(path: Path, root: Path, output: Path, support: ModuleType | None) -> ModuleType:
-    # Keep the emitted code available to tracebacks only for the duration of the run.
-    try:
-        source = generate.emit_hosted(root, path.read_bytes())
-    except (ValueError, subprocess.CalledProcessError) as error:
-        error.add_note(f"While compiling {path}")
-        raise
-    target = output / f"{path.stem}.py"
-    target.write_text(source, encoding="utf-8")
-    module = ModuleType(path.stem)
-    vars(module).update(IMPORTS, support=support)
-    SourceFileLoader(path.stem, str(target)).exec_module(module)
-    return module
+    return generate.load_hosted(path, root, output, dict(IMPORTS, support=support))
 
 
 def main() -> None:
