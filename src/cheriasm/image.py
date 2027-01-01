@@ -39,6 +39,9 @@ EHDR_SIZE, PHDR_SIZE = _ELF_HEADER.size, _PROGRAM_HEADER.size
 SHDR_SIZE, SYM_SIZE = _SECTION_HEADER.size, 24
 _contains = contains
 _repr = repr
+_bisect_right = bisect_right
+_slice = slice
+_index32 = _image.Index32
 
 
 class _Header(NamedTuple):
@@ -73,15 +76,8 @@ def _integer(value: object) -> bool:
     return type(value) is int
 
 
-def _slice[T: (bytes, memoryview)](data: T, start: int, end: int) -> T:
-    return data[start:end]
-
-
-def _index32(index: int) -> int:
-    """Keep the struct packing exception for out-of-range table indices."""
-    if index < 0 or not _encoding.TableIndex(index):
-        raise struct.error("'I' format requires 0 <= number <= 4294967295")
-    return index
+def _packing_error(message: str) -> Never:
+    raise struct.error(message)
 
 
 @dataclass(frozen=True)
@@ -115,8 +111,7 @@ class ExecutableImage:
     regions: tuple[tuple[int, bytes], ...]
 
     def word(self, pc: int) -> int | None:
-        index = bisect_right(self.regions, pc, key=_REGION_ADDRESS)
-        return _image.Instruction(self, pc, index)
+        return _image.Instruction(self, pc)
 
 
 class _SectionFlags:
@@ -190,7 +185,7 @@ def write_elf(
     *,
     global_symbols: Set[str] | None = None,
 ) -> None:
-    path.write_bytes(elf_bytes(sections, symbols, entry, global_symbols=global_symbols))
+    _image.WriteElf(path, sections, symbols, entry, global_symbols)
 
 
 def read_only_section(blob: bytes, name: str) -> Section:
