@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from pathlib import Path
 from typing import Final, Literal, Never
+lazy import argparse
 
 from . import _asm, _encoding, dialect, image
 from .dialect import AsmError
@@ -268,7 +269,15 @@ _IMMEDIATE_FORMS: Final = tuple(divmod(_encoding.ImmediateForm(tag), 4) for tag 
 
 
 _instructions = _asm.Instructions
+_assembly_parser = _asm.AssemblyParser
 _command = _asm.Command
+
+
+def _typed_argument(
+    parser: argparse.ArgumentParser, convert: type[Path] | type[int]
+) -> Callable[..., argparse.Action]:
+    # HoldFast reserves the argument label `type`.
+    return partial(parser.add_argument, type=convert)
 
 
 def materialize_immediate(rd: int, value: int, out: list[Instr]) -> None:

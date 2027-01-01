@@ -905,6 +905,19 @@ public List<Host.Instr> Materialize(Int rd, Int value)
     return Instructions(rd, Host.dialect._load_plan(bits));
 }
 
+// Both assembly commands share the same options and section budget.
+public Host.argparse.ArgumentParser AssemblyParser(Maybe<Text> description, Int limit)
+{
+    let parser = Host.argparse.ArgumentParser(description: description, allow_abbrev: false);
+    let path = Host._typed_argument(parser, Host.Path);
+    path("source", help: "UTF-8 assembly file");
+    path("--table", required: true, help: "generated dialect table (version 1)");
+    path("-o", "--output", required: true, help: "output ELF file");
+    Host._typed_argument(parser, int)("--section-limit", default: limit,
+                                      help: "maximum bytes per section (default %(default)s)");
+    return parser;
+}
+
 // Check both inputs before loading a table or selecting a development encoder.
 public Unit Command(Host.Path source, Host.Path table, Host.Path output, Int limit,
                     Maybe<Host._Select> select)
