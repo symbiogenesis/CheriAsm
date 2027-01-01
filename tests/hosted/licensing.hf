@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+module Licensing;
+import Host;
+import support;
+import subprocess;
+import sys;
+import tomllib;
+
+public Unit TestPackageMetadataMatchesPolicy(Host.Case t)
+{
+    support.RequireCheckout(t);
+    let policy = tomllib.loads(Host.ROOT.joinpath("licensing.toml").read_text(encoding: "utf-8"));
+    let metadata = tomllib.loads(Host.ROOT.joinpath("pyproject.toml").read_text(encoding: "utf-8"));
+    let project = metadata["project"];
+    t.equal(policy["mode"], "reuse");
+    t.equal(policy["mirror"], "LICENSE");
+    t.equal(project["license"], policy["default"]);
+    t.equal(sorted(project["license-files"]), list(("LICENSE", "NOTICE")));
+    let notice = Host.ROOT.joinpath("NOTICE").read_text(encoding: "utf-8");
+    t.check(Host.contains(notice.splitlines(), "Copyright " + policy["copyright"]));
+}
+
+public Unit TestRepositoryPolicy(Host.Case t)
+{
+    support.RequireCheckout(t);
+    let command = (sys.executable, "-B", "-W", "error", "-m", "markguard", "check");
+    let result = subprocess.run(command, cwd: Host.ROOT, capture_output: true, text: true, check: false);
+    t.equal(result.returncode, 0, result.stdout + result.stderr);
+}
