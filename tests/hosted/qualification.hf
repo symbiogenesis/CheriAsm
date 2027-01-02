@@ -49,6 +49,7 @@ public Unit TestQualificationRequiresExactHoldFastCheckout(Host.Case t)
     }
     git.side_effect = (newline + revision, bytes());
     t.equal(hf._checked_revision(path, revision), short.decode());
+    t.check(Host.contains(git.call_args.args[0], hf.CODEC));
 }
 
 public Unit TestCheckedInBindingsAndImmediateSequences(Host.Case t)
@@ -80,6 +81,7 @@ public Unit TestQualificationPinsAllBindingsAndRejectsChangedInputs(Host.Case t)
     let checks = qualification._qualification;
     let consumers = dict(FreeHold: t.root.joinpath("free"), HoldFast: t.root);
     let paths = checks.Paths(t.root, consumers);
+    t.equal(paths[hf.CODEC], t.root.joinpath("stdlib/core/uint32-codec/UInt32Codec.hf"));
     foreach (let name in consumers)
     {
         t.equal(paths[name], consumers[name].joinpath("tools/generated/dialect-table.json"));
@@ -454,6 +456,7 @@ public Unit TestNegativeControlRejectsAnUnrelatedFailureOrSurvival(Host.Case t)
     t.raises(Host.RuntimeError, failure, qualification._controls, args);
     replay.side_effect = Host.RuntimeError(failure + " No applicable tactic");
     inputs["bounded.hf"] = hf.HOLDFAST.joinpath("bounded.hf").read_bytes();
+    inputs[hf.CODEC] = "test codec".encode();
     let native = Host.Mock();
     t.enter(Host.patch.object(hf, "_compile_native", return_value: (native, dict())));
     native.encode.return_value = 19;

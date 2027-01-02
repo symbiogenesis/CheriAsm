@@ -15,9 +15,9 @@ public Text CheckedRevision(Host.Path root, Bytes pin)
     {
         Host._invalid("expected a HoldFast checkout root at " + revision);
     }
-    if (Host._git(root, "status", "--porcelain=v1", "--untracked-files=normal", "--", "tools"))
+    if (Host._git(root, "status", "--porcelain=v1", "--untracked-files=normal", "--", "tools", Host.CODEC))
     {
-        Host._invalid("HoldFast tools contain uncommitted changes");
+        Host._invalid("HoldFast tools or instruction codec contain uncommitted changes");
     }
     return revision;
 }
@@ -181,6 +181,8 @@ public Unit BindSpans(Host.ctypes.CDLL loaded)
     let writable = Host.ctypes.POINTER(Host.ctypes.c_char);
     loaded.hf_Pack.argtypes = list((immutable, word, word, word, word, flag, flag, word));
     loaded.hf_Pack.restype = word;
+    loaded.hf_ReadLittleEndian32.argtypes = list((immutable, word));
+    loaded.hf_ReadLittleEndian32.restype = Host.ctypes.c_uint;
     loaded.hf_Scan.argtypes = list((immutable, word, word, flag));
     loaded.hf_Scan.restype = word;
     loaded.hf_DecodeLiteral.argtypes = list((writable, word));
@@ -189,28 +191,58 @@ public Unit BindSpans(Host.ctypes.CDLL loaded)
     loaded.hf_Tokenize.restype = word;
 }
 
-// Verify the source and lowering receipt before appending any span exports.
-public (Host.ctypes.CDLL, Map<Text, Text>) BuildNative(Host.Path root, Bytes bounded, Text cc,
-                                                      Host.Path directory)
+// Check each lowering receipt before appending that module's span exports.
+private Text Lower(Host.Path root, Host.Path target, Bytes source, Bytes exports)
 {
     let lowering = Host.import_module("toolchain.sync_lowering");
-    let source = directory.joinpath("bounded.c");
-    let library = directory.joinpath("encoder.so");
-    let program = directory.joinpath("bounded.hf");
-    program.write_bytes(bounded);
-    let receipt = lowering.lower_file(root.resolve(), program, output_c: source);
-    let lowered = source.read_bytes();
+    let program = target.with_suffix(".hf");
+    program.write_bytes(source);
+    let receipt = lowering.lower_file(root.resolve(), program, output_c: target);
+    let lowered = target.read_bytes();
     let digest = Host.generate.digest(lowered);
-    if (receipt["source_sha256"] != Host.generate.digest(bounded) || receipt["lowered_c_sha256"] != digest)
+    if (receipt["source_sha256"] != Host.generate.digest(source) || receipt["lowered_c_sha256"] != digest)
     {
         Host._invalid("HoldFast lowering differs from its receipt");
     }
+    target.write_bytes(lowered + exports);
+    return digest;
+}
+
+public Bytes CodecExport()
+{
+    let hosted = Host.import_module("toolchain.hosted");
+    let reader = hosted.span_export("ReadLittleEndian32", result: "u32");
+    if (!isinstance(reader, str) || !reader) { Host._invalid("missing HoldFast word export"); }
+    return reader.encode();
+}
+
+public (Host.ctypes.CDLL, Map<Text, Text>) BuildNative(Host.Path root, Bytes bounded, Bytes codec,
+                                                      Text cc, Host.Path directory)
+{
+    let source = directory.joinpath("bounded.c");
+    let reader = directory.joinpath("UInt32Codec.c");
+    let library = directory.joinpath("encoder.so");
     let exports = SpanExports().encode();
-    source.write_bytes(lowered + exports);
-    let loaded = Host._build_library(cc, source, library);
+    let decoder = CodecExport();
+    let digest = Lower(root, source, bounded, exports);
+    let codecDigest = Lower(root, reader, codec, decoder);
+    let loaded = Host._build_library(cc, source, reader, library);
     let artifacts = dict(lowered_c: digest, exports: Host.generate.digest(exports),
+                         codec_c: codecDigest, codec_export: Host.generate.digest(decoder),
                          library: Host.generate.digest(library.read_bytes()));
     return (loaded, artifacts);
+}
+
+// Core.UInt32Codec requires four readable bytes. Never pass a short slice to C.
+public Int ReadWord(Host.ctypes.CDLL loaded, Bytes data)
+{
+    if (len(data) != 4) { Host._invalid("expected a four-byte instruction"); }
+    let word = loaded.hf_ReadLittleEndian32(data, len(data));
+    if (!isinstance(word, int) || !Host.dialect._integer(word) || word < 0 || word >= 4_294_967_296)
+    {
+        Host._invalid("expected a u32 from ReadLittleEndian32");
+    }
+    return word;
 }
 
 public Bytes CheckSpans(Host.ctypes.CDLL loaded)
@@ -358,7 +390,23 @@ public Int InsertEvaluated(Host._HoldFastDialect isa, Int initial,
 public Bytes Assemble(Host.dialect.Dialect isa, Text source)
 {
     let unit = Host.asm.Assembler(source, isa: isa, section_limit: Host.DEFAULT_SECTION_LIMIT);
-    let (sections, symbols, entry) = unit.assemble(record_sites: false);
+    let (sections, symbols, entry) = unit.assemble(record_sites: isinstance(isa, Host._NativeDialect));
+    if (isinstance(isa, Host._NativeDialect))
+    {
+        // The encoders share a section writer. Independently read back its emitted words.
+        let Map<Text, Host.image.Section> byName = dict();
+        foreach (let section in sections) { byName[section.name] = section; }
+        foreach (let site in unit.sites)
+        {
+            let owner = byName[site.section];
+            let start = site.address - owner.addr;
+            if (start < 0 || start + 4 > len(owner.data) ||
+                isa.read_word(bytes(owner.data[Host._slice(start, start + 4)])) != site.word)
+            {
+                Host._invalid("instruction byte mismatch at {}".format(site.site_id));
+            }
+        }
+    }
     return Host._elf_bytes(sections, symbols, entry);
 }
 

@@ -19,6 +19,8 @@ public Text Prepare(Host.Path root, Host.Path output, Host.Any compiled)
     let reader = hosted.span_export("ReadBranch", Host._single("u64"),
                                     spans: 0, result: "u64");
     output.joinpath("branch.c").write_text(branch.lower().c_source + reader, encoding: "utf-8");
+    let codec = root.joinpath(Host.hf.CODEC).read_bytes();
+    Host.hf._comparison.Lower(root, output.joinpath("UInt32Codec.c"), codec, Host.hf._comparison.CodecExport());
     let byteArg = Host._single("u8");
     let escaped = hosted.span_export("CheckEscapedByte", byteArg, writable: true, result: "bool");
     let token = hosted.span_export("CheckTokenByte", byteArg, writable: true, spans: 2, result: "bool");
@@ -65,7 +67,7 @@ public Maybe<Text> Observe(Host.Path output, Host.CheckedCase candidate, Text ex
     foreach (let opt in ("-O0", "-O2"))
     {
         Host.subprocess.run((cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
-                             opt, encoder, reader, "-o", library), check: true, timeout: 60);
+                             opt, encoder, reader, output.joinpath("UInt32Codec.c"), "-o", library), check: true, timeout: 60);
         results.append(Failures(client, library, opt, expected));
     }
     if (results[0] != results[1])

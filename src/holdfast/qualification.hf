@@ -1059,7 +1059,7 @@ public Unit Controls(Host.Path root, Host.dialect.Dialect reference,
     // Require a successful build and the changed word before comparing images.
     let bounded = Change(inputs["bounded.hf"], "field.SaturatingMul(wordUnit)".encode(),
                          "field.SaturatingMul(1u64)".encode());
-    let (native, _) = Host.hf._compile_native(reference, root, bounded);
+    let (native, _) = Host.hf._compile_native(reference, root, bounded, inputs[Host.hf.CODEC]);
     if (native.encode("addi", list((14, 0, 8)), Host.PC) != 19 + 14 + 8)
     {
         Host._fail("changed native field placement was not exercised");
@@ -1096,6 +1096,7 @@ public Map<Text, Host.Path> Paths(Host.Path root, Map<Text, Host.Path> consumers
         let (name, base) = pair;
         paths[name] = base.joinpath("tools/generated/dialect-table.json");
     }
+    paths[Host.hf.CODEC] = root.joinpath(Host.hf.CODEC);
     foreach (let name in Host.ELF_DIGESTS) { paths[name] = Host.hf.EXAMPLES.joinpath(name); }
     foreach (let path in Host._runtime_paths()) { paths[path.name] = path; }
     foreach (let name in Host.generate.OUTPUTS) { paths[name] = Host.generate.output_path(name); }
@@ -1177,7 +1178,7 @@ public Host.Summary Qualify(Host.Path root, Host.Path freehold)
     let Map<Text, Text> proofs = dict();
     Prove(proofs, data, "Elf", elfText);
     Prove(proofs, data, "Encoding", gallina);
-    let (native, artifacts) = Host.hf._compile_native(first, root, data["bounded.hf"]);
+    let (native, artifacts) = Host.hf._compile_native(first, root, data["bounded.hf"], data[Host.hf.CODEC]);
     let vectors = CheckNativeVector(native);
 
     let (layout, layoutText) = Host.hf._evaluator(root, data["layout.hf"]);
