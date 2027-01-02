@@ -21,21 +21,22 @@ python3 -B scripts/check_holdfast.py --qualify --holdfast-root ../HoldFast --fre
 Qualification requires Git and the checkout root at the exact
 [HoldFast revision](../scripts/holdfast-revision). Before loading the
 compiler and again at completion, it checks the commit and rejects
-staged, modified or untracked files under `tools/`. Ignored build
+staged, modified or untracked files under `tools/` or changes to the
+[standard library instruction codec](holdfast.md#prerequisites). Ignored build
 caches are allowed. The report records the commit and pin digest.
 
 Capture standard output and require exit status zero. A successful run
 writes a `cheriasm-packing/11` JSON report. The input digests include
 the pure, hosted and bounded sources, the [binding driver](../scripts/bindings.hf),
-both Python emitters and all eleven generated modules. The report also
-records translation, proof, native artifact and ELF digests, proof names,
-coverage and control results.
+the standard library word codec, both Python emitters and all eleven
+generated modules. The report also records translation, proof, native
+artifact and ELF digests, proof names, coverage and control results.
 
 ## Update a pin or table
 
 Review compiler and tool changes before updating
 [`scripts/holdfast-revision`](../scripts/holdfast-revision). Write the
-full lowercase Git commit ID with one trailing LF and update both revision
+full lowercase Git commit ID with one trailing LF and update all revision
 links in the [prerequisites](holdfast.md#prerequisites).
 [Regenerate the bindings](holdfast.md#regenerate-or-compare-the-bindings)
 and run the [tests](development.md#development-checks) and `--qualify`
@@ -74,6 +75,11 @@ diagnostics must match.
 It reads back each accepted word bit by bit against the table and compares
 complete ELF bytes and executable entries for [copy.s](../examples/copy.s), [packing.s](../examples/packing.s)
 and [immediate.s](../examples/immediate.s).
+
+The compiled `Core.UInt32Codec` reads back each native instruction from
+the emitted section bytes. Its little-endian result must equal the word
+recorded at that site. The checkout supplies the codec source. Qualification
+records the lowering and export digests separately from the encoder's.
 
 The native vector checks include a full 32-bit field, a 32-slice bit
 reversal and malformed shifts, widths, lengths and destination conflicts.

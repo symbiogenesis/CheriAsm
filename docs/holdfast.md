@@ -20,8 +20,8 @@ Use these checks when you change the bindings or their inputs.
 
 ## Prerequisites
 
-Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/5b6cc5a2e5b05e3ed40c17df49ccb700a1063332)**
-with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/5b6cc5a2e5b05e3ed40c17df49ccb700a1063332/tools/README.md#native-tooling).
+Use a **trusted local [HoldFast checkout](https://github.com/symbiogenesis/HoldFast/tree/0ae85bf39d68b81be21705a1e174f1f6dc14abd1)**
+with its [native parser prerequisites](https://github.com/symbiogenesis/HoldFast/blob/0ae85bf39d68b81be21705a1e174f1f6dc14abd1/tools/README.md#native-tooling).
 The scripts import Python code from that checkout. Use HoldFast's pinned
 Python 3.15.3. On Windows, the generator runs the native parsers in WSL
 automatically. On Linux or inside WSL, use HoldFast's locked Python
@@ -29,8 +29,10 @@ environment. Run the commands from the CheriAsm root with HoldFast in a
 sibling directory.
 
 Check out the commit in [`scripts/holdfast-revision`](../scripts/holdfast-revision)
-and keep HoldFast's `tools/` clean. For an unpublished revision use a local
-clone containing that commit. The test launcher checks the pin before
+and keep HoldFast's `tools/` and
+[instruction codec](https://github.com/symbiogenesis/HoldFast/blob/0ae85bf39d68b81be21705a1e174f1f6dc14abd1/stdlib/core/uint32-codec/UInt32Codec.hf)
+clean. For an unpublished revision use a local clone containing that commit.
+The test launcher checks the pin before
 loading the compiler. Use uv 0.14.0 for the pinned HoldFast tools.
 
 On Linux or inside WSL, install the two locked opam switches. If running
@@ -60,9 +62,10 @@ Python semantics and make no proof claims.
 To run just the [span client](../tests/native/spans.hf) and its alignment
 mutation, replace `--all` with `--suite spans`. The hosted HoldFast client
 calls the compiled encoder and a separately compiled [branch reader](../tests/native/branch.hf)
-through HoldFast's generated exports. It checks all 4,096 aligned branch
-displacements, scanner and literal boundaries, every escape byte and
-lexer class, and malformed fields and lexer tables. The [span harness](../src/holdfast/span_test.hf)
+through HoldFast's generated exports. For all 4,096 aligned branch
+displacements, `Core.UInt32Codec.ReadLittleEndian32` reads the instruction
+bytes before the branch reader recovers the displacement. The suite also
+checks scanner and literal boundaries, every escape byte and lexer class, and malformed fields and lexer tables. The [span harness](../src/holdfast/span_test.hf)
 checks the [expected trace](../tests/native/spans.toml) at `-O0` and `-O2`.
 It also checks that ignoring alignment in `Pack` fails the `unaligned` observation.
 This suite requires the [native compiler](#compare-native-packing) and proof
@@ -150,7 +153,8 @@ The `Form` prefix in `immediate.hf` identifies opcodes used by `li` and `la`.
 
 [bounded.hf](../src/holdfast/bounded.hf) supplies the optional
 [native comparison](#compare-native-packing). It compiles to C11 during
-that check and in the native suite. The bindings omit it.
+that check and in the native suite. The bindings omit it and the
+standard library codec, so neither is required at runtime.
 
 ## Regenerate or compare the bindings
 
@@ -275,8 +279,12 @@ python3 -B scripts/check_holdfast.py --holdfast-root ../HoldFast --native --prov
 generated binding and evaluator comparisons. HoldFast lowers the bounded
 functions to C11 and generates the byte-span entry points. The adapter
 checks the source and output against the lowering receipt, compiles the
-combined unit and loads it through `ctypes`. The temporary directory is removed
-after loading. The adapter rejects arguments outside the unsigned 64-bit
+encoder and the standard library's `Core.UInt32Codec` as separate C units
+and loads the shared library through `ctypes`. In the native comparison,
+the codec reads each emitted four-byte slice back as a little-endian word
+and compares it with the recorded instruction. This checks the section
+writer shared by all three encoders, including executable padding.
+The temporary directory is removed after loading. The adapter rejects arguments outside the unsigned 64-bit
 range before conversion, so an oversized magnitude cannot wrap into a
 legal immediate. Each slot uses a cached vector of destination shifts,
 source shifts and widths. A single call fits the operand and inserts

@@ -13,7 +13,7 @@ private bool BranchRoundTrip(Host.Any native)
     {
         let word = native.hf_Pack(fields, len(fields), base, 8192, 2, true, delta < 0, abs(delta));
         if (word > 0xFFFFFFFF || (word & 0x01FFF07F) != base ||
-            native.hf_ReadBranch(word) != (delta & 8191))
+            native.hf_ReadBranch(native.hf_ReadLittleEndian32(word.to_bytes(4, "little"), 4)) != (delta & 8191))
         {
             return false;
         }

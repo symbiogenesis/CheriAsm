@@ -76,6 +76,25 @@ public Unit TestNativeAdapterRejectsInvalidSpansAndStatuses(Host.Case t)
     t.raises(Host.ValueError, "immutable vector", adapter.Pack, (native, bytearray(), args));
 }
 
+public Unit TestNativeInstructionReadback(Host.Case t)
+{
+    let reader = Host.Mock();
+    foreach (let size in (0, 1, 2, 3, 5))
+    {
+        t.raises(Host.ValueError, "four-byte instruction", hf._comparison.ReadWord,
+                 (reader, bytes(size)));
+    }
+    reader.hf_ReadLittleEndian32.assert_not_called();
+    let data = bytes((0, 1, 254, 255));
+    reader.hf_ReadLittleEndian32.return_value = 0xFFFE0100;
+    t.equal(hf._comparison.ReadWord(reader, data), 0xFFFE0100);
+    reader.hf_ReadLittleEndian32.assert_called_once_with(data, 4);
+    let wrong = Host.Mock(return_value: 0);
+    let native = hf._NativeDialect(t.isa.table, Host.Mock(return_value: 19), wrong);
+    t.raises(Host.ValueError, "instruction byte mismatch", hf.assemble, (native, "addi x0, x0, 0"));
+    wrong.assert_called_once_with(bytes((19, 0, 0, 0)));
+}
+
 public Unit TestNativeOperandIsOneVectorAndOneCall(Host.Case t)
 {
     let (_, slot) = t.isa.table["cjal"].slots;
@@ -85,7 +104,7 @@ public Unit TestNativeOperandIsOneVectorAndOneCall(Host.Case t)
     t.check(Host.is_(fields, hf._geometry(slot)));
 
     let spy = Host.Mock(return_value: 3);
-    let selected = hf._NativeDialect(t.isa.table, spy);
+    let selected = hf._NativeDialect(t.isa.table, spy, Host.Mock());
     t.equal(selected._insert_operand(3, slot, -2), 3);
     spy.assert_called_once_with(fields, 3, Host.shl(1, slot.width), 2, true, true, 2);
 

@@ -36,6 +36,7 @@ type _ProofUnit = tuple[str, bytes]
 _toolchain = generate.toolchain
 HOLDFAST = generate.HOLDFAST
 SCRIPTS = generate.SCRIPTS
+CODEC = "stdlib/core/uint32-codec/UInt32Codec.hf"
 _elf_bytes = image.elf_bytes
 _marks = re.compile(rb"[\x01-\x07]\x00*+")
 DEFAULT_SECTION_LIMIT = cli.DEFAULT_SECTION_LIMIT
@@ -129,6 +130,7 @@ _geometry = lru_cache(maxsize=512)(_comparison.Geometry)
 @dataclass(frozen=True)
 class _NativeDialect(dialect.Dialect):
     pack: Callable[[bytes, int, int, int, bool, bool, int], int]
+    read_word: Callable[[bytes], int]
 
     @override
     def _insert_operand(self, word: int, slot: dialect.Slot, operand: int) -> int:
@@ -137,7 +139,9 @@ class _NativeDialect(dialect.Dialect):
 
 def with_native(isa: dialect.Dialect, root: Path) -> dialect.Dialect:
     """Compile the u64 specialization and keep only the loaded Linux library in memory."""
-    native, _ = _compile_native(isa, root, (HOLDFAST / "bounded.hf").read_bytes())
+    native, _ = _compile_native(
+        isa, root, (HOLDFAST / "bounded.hf").read_bytes(), (root / CODEC).read_bytes()
+    )
     return native
 
 
@@ -146,8 +150,18 @@ _bind_spans = _comparison.BindSpans
 _native_compiler = _comparison.NativeCompiler
 
 
-def _build_library(cc: str, source: Path, library: Path) -> ctypes.CDLL:
-    command = [cc, "-std=c11", "-fPIC", "-shared", "-O2", str(source), "-o", str(library)]
+def _build_library(cc: str, source: Path, codec: Path, library: Path) -> ctypes.CDLL:
+    command = [
+        cc,
+        "-std=c11",
+        "-fPIC",
+        "-shared",
+        "-O2",
+        str(source),
+        str(codec),
+        "-o",
+        str(library),
+    ]
     subprocess.run(command, check=True, timeout=60)
     return ctypes.CDLL(str(library))
 
@@ -161,12 +175,12 @@ def _literal_bytes(text: str) -> tuple[bytes, bool]:
 
 
 def _compile_native(
-    isa: dialect.Dialect, root: Path, bounded: bytes
+    isa: dialect.Dialect, root: Path, bounded: bytes, codec: bytes
 ) -> tuple[_NativeDialect, dict[str, str]]:
     cc = _native_compiler()
     _toolchain(root)
     with TemporaryDirectory(prefix="cheriasm-native-") as tmp:
-        loaded, artifacts = _comparison.BuildNative(root, bounded, cc, Path(tmp))
+        loaded, artifacts = _comparison.BuildNative(root, bounded, codec, cc, Path(tmp))
 
     table = _comparison.CheckSpans(loaded)
 
@@ -183,6 +197,7 @@ def _compile_native(
     native = _NativeDialect(
         isa.table,
         pack,
+        partial(_comparison.ReadWord, loaded),
         _scanner=scan,
         _literal=partial(_comparison.Literal, loaded),
         _lexer=asm._cached_lexer(partial(_comparison.Lex, loaded, table)),
