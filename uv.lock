@@ -23,11 +23,11 @@ fanout = [
 [package.metadata.requires-dev]
 dev = [
     { name = "filelock", marker = "sys_platform == 'linux'", specifier = "==4.7.0" },
-    { name = "markguard", git = "https://github.com/symbiogenesis/MarkGuard.git?rev=386742c11ee5386097ae7e56fe457bf3054fd43e" },
+    { name = "markguard", git = "https://github.com/symbiogenesis/MarkGuard.git?rev=c2f9ebf7e4cd2dd235cc0249260cd2c6141531e3" },
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
-fanout = [{ name = "gitfanout", git = "https://github.com/symbiogenesis/GitFanout.git?rev=342f233928f83f38f8506756dc73a68ff6a1a281" }]
+fanout = [{ name = "gitfanout", git = "https://github.com/symbiogenesis/GitFanout.git?rev=b4c59dddc2b8d7a5b54c6d7ec21009e132f9ab7a" }]
 
 [[package]]
 name = "filelock"
@@ -41,12 +41,12 @@ wheels = [
 [[package]]
 name = "gitfanout"
 version = "0.1.0"
-source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=342f233928f83f38f8506756dc73a68ff6a1a281#342f233928f83f38f8506756dc73a68ff6a1a281" }
+source = { git = "https://github.com/symbiogenesis/GitFanout.git?rev=b4c59dddc2b8d7a5b54c6d7ec21009e132f9ab7a#b4c59dddc2b8d7a5b54c6d7ec21009e132f9ab7a" }
 
 [[package]]
 name = "markguard"
 version = "0.1.0"
-source = { git = "https://github.com/symbiogenesis/MarkGuard.git?rev=386742c11ee5386097ae7e56fe457bf3054fd43e#386742c11ee5386097ae7e56fe457bf3054fd43e" }
+source = { git = "https://github.com/symbiogenesis/MarkGuard.git?rev=c2f9ebf7e4cd2dd235cc0249260cd2c6141531e3#c2f9ebf7e4cd2dd235cc0249260cd2c6141531e3" }
 
 [[package]]
 name = "ruff"
